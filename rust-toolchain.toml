@@ -1,0 +1,5 @@
+# Windows GNU toolchain for this machine (WinLibs/MinGW-w64 linker).
+# Switch to "stable" if you have Visual Studio Build Tools (MSVC) installed.
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
+components = ["rustfmt", "clippy"]

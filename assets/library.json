@@ -1,0 +1,115 @@
+{
+  "characters": [
+    {
+      "id": "char_kaede",
+      "name": "KAEDE // DETECTIVE",
+      "tags": ["lead", "coat", "cyan", "noir"],
+      "data": {
+        "pose": "standing",
+        "palette": ["#00f0ff", "#0b1118", "#d6e6ee"],
+        "notes": "Long coat, sharp silhouette, holo HUD on left eye."
+      }
+    },
+    {
+      "id": "char_ren",
+      "name": "REN // ANALYST",
+      "tags": ["support", "glasses", "magenta"],
+      "data": {
+        "pose": "seated",
+        "palette": ["#ff00aa", "#111a24", "#cddde6"],
+        "notes": "Wire-frame glasses, tablet, calm posture."
+      }
+    },
+    {
+      "id": "char_sibyl",
+      "name": "SIBYL // ORACLE",
+      "tags": ["antagonist", "system", "hologram"],
+      "data": {
+        "pose": "floating",
+        "palette": ["#00f0ff", "#ffffff", "#071018"],
+        "notes": "Faceless holographic administrator. Use negative space."
+      }
+    }
+  ],
+  "backgrounds": [
+    {
+      "id": "bg_city_night",
+      "name": "NEO-TOKYO // NIGHT",
+      "tags": ["city", "rain", "neon", "wide"],
+      "data": {
+        "layers": ["sky", "skyline", "street", "rain", "holo-signs"],
+        "palette": ["#05080c", "#00f0ff", "#ff00aa"]
+      }
+    },
+    {
+      "id": "bg_interrogation",
+      "name": "INTERROGATION ROOM",
+      "tags": ["interior", "clinical", "grid"],
+      "data": {
+        "layers": ["walls", "table", "overhead-light", "scanlines"],
+        "palette": ["#0b1118", "#173040", "#cddde6"]
+      }
+    },
+    {
+      "id": "bg_dominator",
+      "name": "DOMINATOR // ALLEY",
+      "tags": ["action", "rain", "weapon"],
+      "data": {
+        "layers": ["alley", "puddle", "domininator-glow", "steam"],
+        "palette": ["#070b10", "#00f0ff", "#ff00aa"]
+      }
+    }
+  ],
+  "bubbles": [
+    {
+      "id": "bubble_round",
+      "name": "ROUND // CLEAN",
+      "tags": ["dialogue", "neutral"],
+      "data": { "shape": "ellipse", "tail": "smooth", "stroke": 2.0 }
+    },
+    {
+      "id": "bubble_shout",
+      "name": "SHOUT // BURST",
+      "tags": ["action", "loud"],
+      "data": { "shape": "burst", "tail": "jagged", "stroke": 2.5 }
+    },
+    {
+      "id": "bubble_whisper",
+      "name": "WHISPER // DASHED",
+      "tags": ["quiet", "intimate"],
+      "data": { "shape": "ellipse", "tail": "dashed", "stroke": 1.25 }
+    },
+    {
+      "id": "bubble_thought",
+      "name": "THOUGHT // CLOUD",
+      "tags": ["internal", "soft"],
+      "data": { "shape": "cloud", "tail": "bubbles", "stroke": 1.5 }
+    }
+  ],
+  "sound_effects": [
+    {
+      "id": "sfx_bang",
+      "name": "BANG",
+      "tags": ["impact", "gun", "loud"],
+      "data": { "style": "spiky", "rotation": -6.0, "intensity": 0.9 }
+    },
+    {
+      "id": "sfx_whoosh",
+      "name": "WHOOSH",
+      "tags": ["motion", "air"],
+      "data": { "style": "streak", "rotation": 12.0, "intensity": 0.5 }
+    },
+    {
+      "id": "sfx_zap",
+      "name": "ZAP",
+      "tags": ["electric", "tech"],
+      "data": { "style": "jagged", "rotation": 0.0, "intensity": 0.7 }
+    },
+    {
+      "id": "sfx_thud",
+      "name": "THUD",
+      "tags": ["impact", "body"],
+      "data": { "style": "blocky", "rotation": 0.0, "intensity": 0.6 }
+    }
+  ]
+}

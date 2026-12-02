@@ -1,0 +1,9 @@
+# SOLEMN4D // CARGO CONFIG
+# The Windows GNU toolchain (WinLibs MinGW-w64) is used as the linker because
+# the MSVC C++ Build Tools were not available on this machine.
+#
+# Path points to the extracted WinLibs gcc. If you move the toolchain, update
+# this path or set CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER instead.
+
+[target.x86_64-pc-windows-gnu]
+linker = "C:/Users/PRAISE/Documents/Code/Solemn4D/tools/mingw64/bin/gcc.exe"
