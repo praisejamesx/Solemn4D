@@ -1,10 +1,9 @@
 use std::fs;
 
-use eframe::egui::{self, Color32, Pos2, RichText, Sense};
-use solemn_engine::asset::{Asset, AssetLibrary};
+use eframe::egui::{self, Color32, FontId, Pos2, RichText, Sense};
+use solemn_engine::asset::AssetLibrary;
 use solemn_engine::canvas::Canvas;
-use solemn_engine::comic::{Bubble, BubbleShape, Page, Panel, SoundEffect};
-use solemn_engine::mcp::{McpClient, McpRequest};
+use solemn_engine::comic::{Bubble, BubbleShape, Page, Panel};
 use solemn_engine::project::Project;
 use solemn_engine::stroke::{BrushType, Point, Stroke as InkStroke};
 
@@ -26,11 +25,6 @@ enum Action {
     SaveProject,
     LoadProject,
     ThemeToggle,
-    PingMcp,
-    PoseGuide,
-    BubbleLayout,
-    Consistency,
-    ReloadLibrary,
 }
 
 pub struct SolemnApp {
@@ -45,16 +39,14 @@ pub struct SolemnApp {
     show_scanlines: bool,
     theme: theme::Theme,
     current_stroke: Option<InkStroke>,
-    mcp_endpoint: String,
-    mcp_status: String,
     status: String,
-    search: String,
     canvas_size: egui::Vec2,
     zoom: f32,
     pan: egui::Vec2,
     selected_panel_id: Option<String>,
     selected_bubble_id: Option<String>,
     is_text_editing: bool,
+    hover_button: Option<String>,
     action: Option<Action>,
 }
 
@@ -74,16 +66,14 @@ impl SolemnApp {
             show_scanlines: true,
             theme: theme::Theme::default(),
             current_stroke: None,
-            mcp_endpoint: "http://localhost:3000/mcp".to_string(),
-            mcp_status: "LINK OFFLINE".to_string(),
-            status: "READY".to_string(),
-            search: String::new(),
+            status: "SYSTEM READY".to_string(),
             canvas_size: egui::vec2(1080.0, 720.0),
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             selected_panel_id: None,
             selected_bubble_id: None,
             is_text_editing: false,
+            hover_button: None,
             action: None,
         }
     }
@@ -107,23 +97,10 @@ impl SolemnApp {
             Action::LoadProject => self.load_project(),
             Action::ThemeToggle => {
                 self.theme.variant = match self.theme.variant {
-                    theme::ThemeVariant::Dark => theme::ThemeVariant::Light,
                     theme::ThemeVariant::Light => theme::ThemeVariant::Dark,
+                    theme::ThemeVariant::Dark => theme::ThemeVariant::Light,
                 };
-                self.status = format!("THEME // {:?}", self.theme.variant);
-            }
-            Action::PingMcp => self.ping_mcp(),
-            Action::PoseGuide => self.call_mcp("pose_guide"),
-            Action::BubbleLayout => self.call_mcp("bubble_layout"),
-            Action::Consistency => self.call_mcp("consistency"),
-            Action::ReloadLibrary => {
-                match AssetLibrary::load("assets/library.json") {
-                    Ok(lib) => {
-                        self.library = lib;
-                        self.status = format!("LIBRARY // {} NODES", self.library.all_len());
-                    }
-                    Err(err) => self.status = format!("LOAD FAILED // {err}"),
-                }
+                self.status = format!("THEME SWITCHED // {:?}", self.theme.variant);
             }
         }
     }
@@ -218,235 +195,262 @@ impl SolemnApp {
         }
     }
 
-    fn ping_mcp(&mut self) {
-        let client = McpClient::new(self.mcp_endpoint.clone());
-        if client.health() {
-            self.mcp_status = "LINK ACTIVE".to_string();
-        } else {
-            self.mcp_status = "LINK OFFLINE".to_string();
+    fn draw_hud_bar(&self, ctx: &egui::Context, response: &egui::Response, painter: &egui::Painter) -> Option<Action> {
+        let bar_height = 70.0;
+        let screen_rect = ctx.screen_rect();
+        let bar_rect = egui::Rect::from_min_size(
+            egui::pos2(0.0, screen_rect.bottom() - bar_height),
+            egui::vec2(screen_rect.width(), bar_height),
+        );
+
+        // Bar background
+        painter.rect_filled(bar_rect, 0.0, self.theme.panel());
+
+        // Tech corner brackets
+        theme::hud_corner(&painter, bar_rect.shrink(4.0), 24.0, theme::CYAN_DIM);
+
+        // Horizontal scanline across bar
+        let mid_y = bar_rect.center().y;
+        let line = egui::Stroke::new(1.0_f32, theme::CYAN_DIM);
+        painter.line_segment(
+            [egui::pos2(bar_rect.left() + 20.0, mid_y), egui::pos2(bar_rect.right() - 20.0, mid_y)],
+            line,
+        );
+
+        // Title - SOLEMN4D in red
+        painter.text(
+            bar_rect.left_top() + egui::vec2(24.0, 14.0),
+            egui::Align2::LEFT_TOP,
+            "SOLEMN4D".to_string(),
+            FontId::new(22.0, egui::FontFamily::Monospace),
+            theme::PRIMARY_RED,
+        );
+        painter.text(
+            bar_rect.left_top() + egui::vec2(24.0, 38.0),
+            egui::Align2::LEFT_TOP,
+            "// COMIC STUDIO".to_string(),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            self.theme.muted(),
+        );
+
+        // HUD buttons
+        let btn_w = 110.0;
+        let btn_h = 36.0;
+        let btn_y = bar_rect.center().y - btn_h / 2.0;
+        let mut btn_x = bar_rect.left() + 280.0;
+        let mut clicked: Option<Action> = None;
+
+        let buttons = [
+            ("UNDO", Action::Undo),
+            ("CLEAR", Action::Clear),
+            ("EXPORT", Action::ExportSvg),
+            ("DEMO", Action::DemoComic),
+            ("SAVE", Action::SaveProject),
+            ("LOAD", Action::LoadProject),
+            ("MODE", Action::ThemeToggle),
+        ];
+
+        for (label, action) in buttons.iter() {
+            let btn_rect = egui::Rect::from_min_size(
+                egui::pos2(btn_x, btn_y),
+                egui::vec2(btn_w, btn_h),
+            );
+            let hovered = response.hover_pos().map_or(false, |p| btn_rect.contains(p));
+            let active = matches!(action, Action::ThemeToggle) && self.theme.variant == theme::ThemeVariant::Dark;
+
+            // Draw button
+            theme::hud_button(&painter, btn_rect, hovered || active, theme::CYAN_DIM);
+
+            // Button text
+            let text_color = if hovered || active { theme::PRIMARY_RED } else { self.theme.text() };
+            painter.text(
+                btn_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label.to_string(),
+                FontId::new(12.0, egui::FontFamily::Monospace),
+                text_color,
+            );
+
+            // Click detection
+            if hovered && response.drag_stopped() {
+                clicked = Some(action.clone());
+            }
+
+            btn_x += btn_w + 14.0;
         }
-        self.status = self.mcp_status.clone();
+
+        // Status - bottom right
+        painter.text(
+            bar_rect.right_bottom() - egui::vec2(24.0, 28.0),
+            egui::Align2::RIGHT_BOTTOM,
+            self.status.clone(),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            self.theme.text(),
+        );
+        painter.text(
+            bar_rect.right_bottom() - egui::vec2(24.0, 12.0),
+            egui::Align2::RIGHT_BOTTOM,
+            "LINK OFFLINE".to_string(),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            theme::CYAN_DIM,
+        );
+
+        // Stats - bottom left (right of buttons)
+        painter.text(
+            bar_rect.left_top() + egui::vec2(300.0, 28.0),
+            egui::Align2::LEFT_TOP,
+            format!("STROKES {:03}", self.canvas.len()),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            theme::CYAN_DIM,
+        );
+        painter.text(
+            bar_rect.left_top() + egui::vec2(300.0, 12.0),
+            egui::Align2::LEFT_TOP,
+            format!("ZOOM {:.0}x", self.zoom * 100.0),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            self.theme.muted(),
+        );
+
+        clicked
     }
 
-    fn call_mcp(&mut self, tool: &str) {
-        let request = McpRequest {
-            tool: tool.to_string(),
-            params: serde_json::json!({
-                "strokes": self.canvas.len(),
-                "brush": self.brush.label(),
-                "width": self.width,
-            }),
-        };
+    fn draw_tool_strip(&self, ctx: &egui::Context, painter: &egui::Painter) {
+        let strip_width = 160.0;
+        let strip_rect = egui::Rect::from_min_size(
+            egui::pos2(0.0, 70.0),
+            egui::vec2(strip_width, ctx.screen_rect().height() - 130.0),
+        );
 
-        let client = McpClient::new(self.mcp_endpoint.clone());
-        match client.call(&request) {
-            Ok(response) => {
-                self.process_mcp_response(tool, response);
-            }
-            Err(err) => {
-                self.mcp_status = "LINK OFFLINE".to_string();
-                self.status = format!("MCP FAILED // {err}");
-            }
-        }
-    }
+        painter.rect_filled(strip_rect, 0.0, self.theme.panel());
+        theme::hud_corner(&painter, strip_rect.shrink(4.0), 20.0, theme::CYAN_DIM);
 
-    fn process_mcp_response(&mut self, tool: &str, response: solemn_engine::mcp::McpResponse) {
-        if !response.ok {
-            self.mcp_status = "LINK ERROR".to_string();
-            self.status = format!("MCP {} FAILED", tool);
-            return;
-        }
+        // Header
+        painter.text(
+            strip_rect.left_top() + egui::vec2(12.0, 14.0),
+            egui::Align2::LEFT_TOP,
+            "TOOLS".to_string(),
+            FontId::new(12.0, egui::FontFamily::Monospace),
+            theme::CYAN,
+        );
 
-        let result = &response.result;
+        // Brush toggle
+        let brush_rect = egui::Rect::from_min_size(
+            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 40.0),
+            egui::vec2(strip_width - 24.0, 32.0),
+        );
+        let brush_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| brush_rect.contains(p));
+        let brush_active = self.tool == Tool::Brush;
+        theme::hud_button(&painter, brush_rect, brush_hovered || brush_active, theme::CYAN_DIM);
+        painter.text(
+            brush_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "BRUSH".to_string(),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            if brush_hovered || brush_active { theme::PRIMARY_RED } else { self.theme.text() },
+        );
 
-        match tool {
-            "pose_guide" => {
-                if let Some(panel_id) = result.get("panel_id").and_then(|v| v.as_str()) {
-                    if let Some(panel) = self.page.find_panel_mut(panel_id) {
-                        if let Some(x) = result.get("x").and_then(|v| v.as_f64()) {
-                            panel.x = x as f32;
-                        }
-                        if let Some(y) = result.get("y").and_then(|v| v.as_f64()) {
-                            panel.y = y as f32;
-                        }
-                        self.status = format!("POSE // {} UPDATED", panel_id);
-                        self.mcp_status = "LINK ACTIVE".to_string();
-                    }
-                }
-            }
-            "bubble_layout" => {
-                if let Some(bubble_id) = result.get("bubble_id").and_then(|v| v.as_str()) {
-                    if let Some(bubble) = self.page.find_bubble_mut(bubble_id) {
-                        if let Some(x) = result.get("x").and_then(|v| v.as_f64()) {
-                            bubble.x = x as f32;
-                        }
-                        if let Some(y) = result.get("y").and_then(|v| v.as_f64()) {
-                            bubble.y = y as f32;
-                        }
-                        self.status = format!("BUBBLE // {} UPDATED", bubble_id);
-                        self.mcp_status = "LINK ACTIVE".to_string();
-                    }
-                }
-            }
-            _ => {
-                self.status = format!("MCP {} COMPLETE", tool);
-                self.mcp_status = "LINK ACTIVE".to_string();
-            }
-        }
+        // Select toggle
+        let select_rect = egui::Rect::from_min_size(
+            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 78.0),
+            egui::vec2(strip_width - 24.0, 32.0),
+        );
+        let select_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| select_rect.contains(p));
+        let select_active = self.tool == Tool::Select;
+        theme::hud_button(&painter, select_rect, select_hovered || select_active, theme::CYAN_DIM);
+        painter.text(
+            select_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "SELECT".to_string(),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            if select_hovered || select_active { theme::PRIMARY_RED } else { self.theme.text() },
+        );
+
+        // Color picker
+        let color_rect = egui::Rect::from_min_size(
+            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 120.0),
+            egui::vec2(strip_width - 24.0, 32.0),
+        );
+        painter.rect_filled(color_rect, 0.0, self.color);
+        painter.rect_stroke(color_rect, 0.0, egui::Stroke::new(1.0_f32, theme::CYAN_DIM));
+        painter.text(
+            color_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "COLOR".to_string(),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            theme::TEXT,
+        );
+
+        // Width slider (simplified as text)
+        painter.text(
+            strip_rect.left_top() + egui::vec2(12.0, strip_rect.top() + 170.0),
+            egui::Align2::LEFT_TOP,
+            format!("WIDTH {:.1}", self.width),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            self.theme.muted(),
+        );
+
+        // Grid toggle
+        let grid_rect = egui::Rect::from_min_size(
+            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 190.0),
+            egui::vec2(strip_width - 24.0, 32.0),
+        );
+        let grid_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| grid_rect.contains(p));
+        theme::hud_button(&painter, grid_rect, self.show_grid || grid_hovered, theme::CYAN_DIM);
+        painter.text(
+            grid_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "GRID".to_string(),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            if grid_hovered { theme::PRIMARY_RED } else { self.theme.text() },
+        );
     }
 }
 
 impl eframe::App for SolemnApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Input handling
         if ctx.input(|i| {
             i.key_pressed(egui::Key::Z) && (i.modifiers.ctrl || i.modifiers.command)
         }) {
             self.action = Some(Action::Undo);
         }
 
-        // --- BUBBLE TEXT EDITING ---
-        if self.selected_bubble_id.is_some() && self.is_text_editing {
-            if let Some(bubble) = self.page.bubbles.iter_mut().find(|b| {
-                b.id == *self.selected_bubble_id.as_ref().unwrap()
-            }) {
-                egui::Window::new("EDIT TEXT")
-                    .title_bar(false)
-                    .resizable(false)
-                    .movable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                    .frame(egui::Frame::none().fill(self.theme.panel()))
-                    .show(ctx, |ui| {
-                        ui.label(RichText::new("EDIT BUBBLE TEXT").small().color(theme::CYAN));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut bubble.text)
-                                .desired_width(400.0),
-                        );
-                        if ui.button("DONE").clicked() {
-                            self.is_text_editing = false;
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.is_text_editing = false;
-                        }
-                    });
+        // Tool strip click detection
+        let strip_width = 160.0;
+        let strip_rect = egui::Rect::from_min_size(
+            egui::pos2(0.0, 70.0),
+            egui::vec2(strip_width, ctx.screen_rect().height() - 130.0),
+        );
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+
+        if let Some(pos) = pointer_pos {
+            // Brush button
+            let brush_rect = egui::Rect::from_min_size(
+                egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 40.0),
+                egui::vec2(strip_width - 24.0, 32.0),
+            );
+            if brush_rect.contains(pos) && ctx.input(|i| i.pointer.any_down()) {
+                self.tool = Tool::Brush;
+            }
+            // Select button
+            let select_rect = egui::Rect::from_min_size(
+                egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 78.0),
+                egui::vec2(strip_width - 24.0, 32.0),
+            );
+            if select_rect.contains(pos) && ctx.input(|i| i.pointer.any_down()) {
+                self.tool = Tool::Select;
             }
         }
 
-        // --- TOP HUD BAR ---
-        egui::TopBottomPanel::top("top_bar")
-            .frame(egui::Frame::none().fill(self.theme.panel()))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("SOLEMN4D")
-                            .heading()
-                            .color(theme::PRIMARY_RED)
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new("// COMIC STUDIO")
-                            .small()
-                            .color(self.theme.muted()),
-                    );
+        // HUD bar button click detection
+        let bar_height = 70.0;
+        let screen_rect = ctx.screen_rect();
+        let bar_rect = egui::Rect::from_min_size(
+            egui::pos2(0.0, screen_rect.bottom() - bar_height),
+            egui::vec2(screen_rect.width(), bar_height),
+        );
 
-                    ui.add_space(20.0);
-                    ui.separator();
-                    ui.add_space(20.0);
-
-                    if ui.button("UNDO").clicked() {
-                        self.action = Some(Action::Undo);
-                    }
-                    if ui.button("CLEAR").clicked() {
-                        self.action = Some(Action::Clear);
-                    }
-                    if ui.button("EXPORT SVG").clicked() {
-                        self.action = Some(Action::ExportSvg);
-                    }
-                    if ui.button("DEMO").clicked() {
-                        self.action = Some(Action::DemoComic);
-                    }
-                    if ui.button("SAVE").clicked() {
-                        self.action = Some(Action::SaveProject);
-                    }
-                    if ui.button("LOAD").clicked() {
-                        self.action = Some(Action::LoadProject);
-                    }
-
-                    ui.add_space(20.0);
-                    ui.separator();
-                    ui.add_space(20.0);
-
-                    let theme_label = if self.theme.variant == theme::ThemeVariant::Dark {
-                        "LIGHT MODE"
-                    } else {
-                        "DARK MODE"
-                    };
-                    if ui.button(theme_label).clicked() {
-                        self.action = Some(Action::ThemeToggle);
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("STROKES {:03}", self.canvas.len()))
-                                .small()
-                                .color(theme::CYAN_DIM),
-                        );
-                        ui.label(
-                            RichText::new(format!("ZOOM {:.0}x", self.zoom * 100.0))
-                                .small()
-                                .color(self.theme.muted()),
-                        );
-                    });
-                });
-            });
-
-        // --- LEFT TOOL STRIP ---
-        egui::SidePanel::left("tool_strip")
-            .resizable(false)
-            .default_width(140.0)
-            .frame(egui::Frame::none().fill(self.theme.panel()))
-            .show(ctx, |ui| {
-                ui.add_space(10.0);
-                ui.label(RichText::new("TOOLS").small().color(self.theme.muted()));
-                ui.add_space(8.0);
-
-                let brush_selected = self.tool == Tool::Brush;
-                let select_selected = self.tool == Tool::Select;
-
-                if ui.selectable_label(brush_selected, "BRUSH").clicked() {
-                    self.tool = Tool::Brush;
-                }
-                if ui.selectable_label(select_selected, "SELECT").clicked() {
-                    self.tool = Tool::Select;
-                }
-
-                ui.add_space(16.0);
-                ui.label(RichText::new("BRUSH").small().color(self.theme.muted()));
-                ui.add_space(4.0);
-                for b in BrushType::ALL {
-                    if ui.selectable_label(self.brush == b, b.label()).clicked() {
-                        self.brush = b;
-                    }
-                }
-
-                ui.add_space(16.0);
-                ui.label(RichText::new("WIDTH").small().color(self.theme.muted()));
-                ui.add(egui::Slider::new(&mut self.width, 0.5..=24.0).text(""));
-
-                ui.add_space(16.0);
-                ui.label(RichText::new("COLOR").small().color(self.theme.muted()));
-                ui.color_edit_button_srgba(&mut self.color);
-
-                ui.add_space(24.0);
-                ui.checkbox(&mut self.show_grid, "GRID");
-                ui.checkbox(&mut self.show_scanlines, "SCANLINES");
-                ui.checkbox(&mut self.theme.light_canvas, "PAPER");
-
-                ui.add_space(24.0);
-                ui.label(RichText::new("ZOOM").small().color(self.theme.muted()));
-                ui.add(egui::DragValue::new(&mut self.zoom).speed(0.01));
-            });
-
-        // --- CENTER CANVAS ---
+        // Central canvas panel
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(self.theme.bg()))
             .show(ctx, |ui| {
@@ -462,23 +466,28 @@ impl eframe::App for SolemnApp {
 
                 painter.rect_filled(rect, egui::Rounding::same(0.0), canvas_bg);
 
+                // Tech corner brackets around canvas
+                theme::hud_corner(&painter, rect.shrink(4.0), 30.0, theme::CYAN_DIM);
+
+                // Diagonal tech scanlines
+                theme::draw_tech_lines(&painter, rect, self.theme.scanline_color(), self.theme.scanline_spacing());
+
                 if self.show_grid {
                     ui::draw_grid(&painter, rect, 32.0, grid_color);
                 }
-                if self.show_scanlines {
-                    let scan = egui::Stroke::new(1.0_f32, self.theme.scanline_color());
-                    let mut y = rect.top();
-                    while y <= rect.bottom() {
-                        painter.line_segment(
-                            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                            scan,
-                        );
-                        y += self.theme.scanline_spacing();
-                    }
-                }
 
-                // Tech corner brackets around canvas
-                theme::hud_corner(&painter, rect.shrink(4.0), 24.0, theme::CYAN_DIM);
+                // Crosshair
+                if let Some(pos) = response.hover_pos() {
+                    let cross = egui::Stroke::new(1.0_f32, cross_color);
+                    painter.line_segment(
+                        [egui::pos2(pos.x, rect.top()), egui::pos2(pos.x, rect.bottom())],
+                        cross,
+                    );
+                    painter.line_segment(
+                        [egui::pos2(rect.left(), pos.y), egui::pos2(rect.right(), pos.y)],
+                        cross,
+                    );
+                }
 
                 // Draw strokes
                 for stroke in self
@@ -499,19 +508,6 @@ impl eframe::App for SolemnApp {
                         points,
                         egui::Stroke::new(stroke.width.max(0.5), color_from_array(stroke.color)),
                     ));
-                }
-
-                // Crosshair
-                if let Some(pos) = response.hover_pos() {
-                    let cross = egui::Stroke::new(1.0_f32, cross_color);
-                    painter.line_segment(
-                        [egui::pos2(pos.x, rect.top()), egui::pos2(pos.x, rect.bottom())],
-                        cross,
-                    );
-                    painter.line_segment(
-                        [egui::pos2(rect.left(), pos.y), egui::pos2(rect.right(), pos.y)],
-                        cross,
-                    );
                 }
 
                 // Drawing interaction
@@ -601,7 +597,7 @@ impl eframe::App for SolemnApp {
                         painter.rect_stroke(
                             panel_rect,
                             2.0,
-                            egui::Stroke::new(2.0, theme::PRIMARY_RED),
+                            egui::Stroke::new(2.0_f32, theme::PRIMARY_RED),
                         );
                     }
                 } else if self.selected_bubble_id.is_some() {
@@ -618,37 +614,57 @@ impl eframe::App for SolemnApp {
                         painter.rect_stroke(
                             bubble_rect,
                             2.0,
-                            egui::Stroke::new(2.0, theme::PRIMARY_RED),
+                            egui::Stroke::new(2.0_f32, theme::PRIMARY_RED),
                         );
                     }
                 }
+
+                // Draw HUD bar inside canvas panel for response access
+                if let Some(action) = self.draw_hud_bar(ctx, &response, &painter) {
+                    self.action = Some(action);
+                }
             });
 
-        // --- BOTTOM STATUS BAR ---
-        egui::TopBottomPanel::bottom("bottom_bar")
-            .frame(egui::Frame::none().fill(self.theme.panel()))
+        // Draw tool strip as an overlay window
+        egui::Window::new("tool_strip")
+            .title_bar(false)
+            .resizable(false)
+            .movable(false)
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(0.0, 70.0))
+            .frame(egui::Frame::none())
+            .fixed_size(egui::vec2(strip_width, screen_rect.height() - 130.0))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("SYS")
-                            .small()
-                            .color(theme::CYAN)
-                            .strong(),
-                    );
-                    ui.label(RichText::new(&self.status).small().color(self.theme.text()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(&self.mcp_status)
-                                .small()
-                                .color(if self.mcp_status.contains("ACTIVE") {
-                                    theme::CYAN
-                                } else {
-                                    self.theme.muted()
-                                }),
-                        );
-                    });
-                });
+                let desired = ui.available_size();
+                let (_, painter) = ui.allocate_painter(desired, Sense::hover());
+                self.draw_tool_strip(ctx, &painter);
             });
+
+        // Bubble text editing popup
+        if self.selected_bubble_id.is_some() && self.is_text_editing {
+            if let Some(bubble) = self.page.bubbles.iter_mut().find(|b| {
+                b.id == *self.selected_bubble_id.as_ref().unwrap()
+            }) {
+                egui::Window::new("EDIT TEXT")
+                    .title_bar(false)
+                    .resizable(false)
+                    .movable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .frame(egui::Frame::none().fill(self.theme.panel()))
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new("EDIT BUBBLE TEXT").small().color(theme::CYAN));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut bubble.text)
+                                .desired_width(400.0),
+                        );
+                        if ui.button("DONE").clicked() {
+                            self.is_text_editing = false;
+                        }
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.is_text_editing = false;
+                        }
+                    });
+            }
+        }
 
         if let Some(action) = self.action.take() {
             self.run_action(action);

@@ -235,3 +235,13 @@ pub fn draw_tech_lines(painter: &egui::Painter, rect: egui::Rect, color: Color32
         offset += spacing;
     }
 }
+
+/// Draw a HUD button with red/cyan tech styling.
+pub fn hud_button(painter: &egui::Painter, rect: egui::Rect, active: bool, color: Color32) {
+    let stroke_color = if active { PRIMARY_RED } else { CYAN_DIM };
+    let stroke = egui::Stroke::new(1.0_f32, stroke_color);
+    hud_corner(painter, rect.shrink(2.0), 12.0, stroke_color);
+    painter.rect_stroke(rect, 0.0, stroke);
+}
+
+use eframe::egui::Ui;
