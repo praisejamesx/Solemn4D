@@ -3,7 +3,7 @@ use std::fs;
 use eframe::egui::{self, Color32, FontId, Pos2, RichText, Sense};
 use solemn_engine::asset::AssetLibrary;
 use solemn_engine::canvas::Canvas;
-use solemn_engine::comic::{Bubble, BubbleShape, Page, Panel};
+use solemn_engine::comic::{Bubble, BubbleShape, Page, Panel, SoundEffect};
 use solemn_engine::project::Project;
 use solemn_engine::stroke::{BrushType, Point, Stroke as InkStroke};
 
@@ -11,9 +11,12 @@ use crate::theme;
 use crate::ui;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tool {
-    Brush,
-    Select,
+enum ToolTab {
+    Draw,
+    Panels,
+    Bubbles,
+    SFX,
+    Ai,
 }
 
 #[derive(Clone, Debug)]
@@ -25,13 +28,17 @@ enum Action {
     SaveProject,
     LoadProject,
     ThemeToggle,
+    AddPanel,
+    AddBubble,
+    AddSFX,
+    ReloadLibrary,
 }
 
 pub struct SolemnApp {
     canvas: Canvas,
     page: Page,
     library: AssetLibrary,
-    tool: Tool,
+    tab: ToolTab,
     brush: BrushType,
     color: Color32,
     width: f32,
@@ -45,8 +52,8 @@ pub struct SolemnApp {
     pan: egui::Vec2,
     selected_panel_id: Option<String>,
     selected_bubble_id: Option<String>,
+    selected_sfx_id: Option<String>,
     is_text_editing: bool,
-    hover_button: Option<String>,
     action: Option<Action>,
 }
 
@@ -58,7 +65,7 @@ impl SolemnApp {
             canvas: Canvas::new(),
             page: Page::new(1080.0, 720.0),
             library,
-            tool: Tool::Brush,
+            tab: ToolTab::Draw,
             brush: BrushType::Ink,
             color: theme::CYAN,
             width: 2.5,
@@ -72,8 +79,8 @@ impl SolemnApp {
             pan: egui::Vec2::ZERO,
             selected_panel_id: None,
             selected_bubble_id: None,
+            selected_sfx_id: None,
             is_text_editing: false,
-            hover_button: None,
             action: None,
         }
     }
@@ -102,16 +109,39 @@ impl SolemnApp {
                 };
                 self.status = format!("THEME SWITCHED // {:?}", self.theme.variant);
             }
+            Action::AddPanel => {
+                let id = format!("panel-{}", self.page.panels.len() + 1);
+                self.page.panels.push(Panel::new(&id, 100.0, 100.0, 400.0, 300.0));
+                self.status = format!("PANEL ADDED // {}", id);
+            }
+            Action::AddBubble => {
+                let id = format!("bubble-{}", self.page.bubbles.len() + 1);
+                self.page.bubbles.push(Bubble::new(&id, "TEXT"));
+                self.status = format!("BUBBLE ADDED // {}", id);
+            }
+            Action::AddSFX => {
+                let id = format!("sfx-{}", self.page.sound_effects.len() + 1);
+                self.page.sound_effects.push(SoundEffect::new("BANG"));
+                self.status = format!("SFX ADDED // {}", id);
+            }
+            Action::ReloadLibrary => {
+                match AssetLibrary::load("assets/library.json") {
+                    Ok(lib) => {
+                        self.library = lib;
+                        self.status = format!("LIBRARY // {} NODES", self.library.all_len());
+                    }
+                    Err(err) => self.status = format!("LOAD FAILED // {err}"),
+                }
+            }
         }
     }
 
     fn export_svg(&mut self) {
         let width = self.page.width.max(1.0);
         let height = self.page.height.max(1.0);
-        let background = if self.theme.variant == theme::ThemeVariant::Light {
-            "#fafbfc"
-        } else {
-            "#0c0e12"
+        let background = match self.theme.variant {
+            theme::ThemeVariant::Light => "#fafbfc",
+            theme::ThemeVariant::Dark => "#0c0e12",
         };
         let svg = self.page.to_svg(width, height, background);
         let dir = std::path::Path::new("export");
@@ -203,13 +233,9 @@ impl SolemnApp {
             egui::vec2(screen_rect.width(), bar_height),
         );
 
-        // Bar background
         painter.rect_filled(bar_rect, 0.0, self.theme.panel());
-
-        // Tech corner brackets
         theme::hud_corner(&painter, bar_rect.shrink(4.0), 24.0, theme::CYAN_DIM);
 
-        // Horizontal scanline across bar
         let mid_y = bar_rect.center().y;
         let line = egui::Stroke::new(1.0_f32, theme::CYAN_DIM);
         painter.line_segment(
@@ -217,7 +243,6 @@ impl SolemnApp {
             line,
         );
 
-        // Title - SOLEMN4D in red
         painter.text(
             bar_rect.left_top() + egui::vec2(24.0, 14.0),
             egui::Align2::LEFT_TOP,
@@ -233,7 +258,6 @@ impl SolemnApp {
             self.theme.muted(),
         );
 
-        // HUD buttons
         let btn_w = 110.0;
         let btn_h = 36.0;
         let btn_y = bar_rect.center().y - btn_h / 2.0;
@@ -258,10 +282,8 @@ impl SolemnApp {
             let hovered = response.hover_pos().map_or(false, |p| btn_rect.contains(p));
             let active = matches!(action, Action::ThemeToggle) && self.theme.variant == theme::ThemeVariant::Dark;
 
-            // Draw button
             theme::hud_button(&painter, btn_rect, hovered || active, theme::CYAN_DIM);
 
-            // Button text
             let text_color = if hovered || active { theme::PRIMARY_RED } else { self.theme.text() };
             painter.text(
                 btn_rect.center(),
@@ -271,7 +293,6 @@ impl SolemnApp {
                 text_color,
             );
 
-            // Click detection
             if hovered && response.drag_stopped() {
                 clicked = Some(action.clone());
             }
@@ -279,7 +300,6 @@ impl SolemnApp {
             btn_x += btn_w + 14.0;
         }
 
-        // Status - bottom right
         painter.text(
             bar_rect.right_bottom() - egui::vec2(24.0, 28.0),
             egui::Align2::RIGHT_BOTTOM,
@@ -295,7 +315,6 @@ impl SolemnApp {
             theme::CYAN_DIM,
         );
 
-        // Stats - bottom left (right of buttons)
         painter.text(
             bar_rect.left_top() + egui::vec2(300.0, 28.0),
             egui::Align2::LEFT_TOP,
@@ -324,7 +343,6 @@ impl SolemnApp {
         painter.rect_filled(strip_rect, 0.0, self.theme.panel());
         theme::hud_corner(&painter, strip_rect.shrink(4.0), 20.0, theme::CYAN_DIM);
 
-        // Header
         painter.text(
             strip_rect.left_top() + egui::vec2(12.0, 14.0),
             egui::Align2::LEFT_TOP,
@@ -339,7 +357,7 @@ impl SolemnApp {
             egui::vec2(strip_width - 24.0, 32.0),
         );
         let brush_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| brush_rect.contains(p));
-        let brush_active = self.tool == Tool::Brush;
+        let brush_active = self.tab == ToolTab::Draw;
         theme::hud_button(&painter, brush_rect, brush_hovered || brush_active, theme::CYAN_DIM);
         painter.text(
             brush_rect.center(),
@@ -349,108 +367,107 @@ impl SolemnApp {
             if brush_hovered || brush_active { theme::PRIMARY_RED } else { self.theme.text() },
         );
 
-        // Select toggle
-        let select_rect = egui::Rect::from_min_size(
+        // Panels toggle
+        let panels_rect = egui::Rect::from_min_size(
             egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 78.0),
             egui::vec2(strip_width - 24.0, 32.0),
         );
-        let select_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| select_rect.contains(p));
-        let select_active = self.tool == Tool::Select;
-        theme::hud_button(&painter, select_rect, select_hovered || select_active, theme::CYAN_DIM);
+        let panels_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| panels_rect.contains(p));
+        let panels_active = self.tab == ToolTab::Panels;
+        theme::hud_button(&painter, panels_rect, panels_hovered || panels_active, theme::CYAN_DIM);
         painter.text(
-            select_rect.center(),
+            panels_rect.center(),
             egui::Align2::CENTER_CENTER,
-            "SELECT".to_string(),
+            "PANELS".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            if select_hovered || select_active { theme::PRIMARY_RED } else { self.theme.text() },
+            if panels_hovered || panels_active { theme::PRIMARY_RED } else { self.theme.text() },
         );
 
-        // Color picker
-        let color_rect = egui::Rect::from_min_size(
-            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 120.0),
+        // Bubbles toggle
+        let bubbles_rect = egui::Rect::from_min_size(
+            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 116.0),
             egui::vec2(strip_width - 24.0, 32.0),
         );
-        painter.rect_filled(color_rect, 0.0, self.color);
-        painter.rect_stroke(color_rect, 0.0, egui::Stroke::new(1.0_f32, theme::CYAN_DIM));
+        let bubbles_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| bubbles_rect.contains(p));
+        let bubbles_active = self.tab == ToolTab::Bubbles;
+        theme::hud_button(&painter, bubbles_rect, bubbles_hovered || bubbles_active, theme::CYAN_DIM);
         painter.text(
-            color_rect.center(),
+            bubbles_rect.center(),
             egui::Align2::CENTER_CENTER,
-            "COLOR".to_string(),
+            "BUBBLES".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::TEXT,
+            if bubbles_hovered || bubbles_active { theme::PRIMARY_RED } else { self.theme.text() },
         );
 
-        // Width slider (simplified as text)
-        painter.text(
-            strip_rect.left_top() + egui::vec2(12.0, strip_rect.top() + 170.0),
-            egui::Align2::LEFT_TOP,
-            format!("WIDTH {:.1}", self.width),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            self.theme.muted(),
-        );
-
-        // Grid toggle
-        let grid_rect = egui::Rect::from_min_size(
-            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 190.0),
+        // SFX toggle
+        let sfx_rect = egui::Rect::from_min_size(
+            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 154.0),
             egui::vec2(strip_width - 24.0, 32.0),
         );
-        let grid_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| grid_rect.contains(p));
-        theme::hud_button(&painter, grid_rect, self.show_grid || grid_hovered, theme::CYAN_DIM);
+        let sfx_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| sfx_rect.contains(p));
+        let sfx_active = self.tab == ToolTab::SFX;
+        theme::hud_button(&painter, sfx_rect, sfx_hovered || sfx_active, theme::CYAN_DIM);
         painter.text(
-            grid_rect.center(),
+            sfx_rect.center(),
             egui::Align2::CENTER_CENTER,
-            "GRID".to_string(),
+            "SFX".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            if grid_hovered { theme::PRIMARY_RED } else { self.theme.text() },
+            if sfx_hovered || sfx_active { theme::PRIMARY_RED } else { self.theme.text() },
+        );
+
+        // AI toggle
+        let ai_rect = egui::Rect::from_min_size(
+            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 192.0),
+            egui::vec2(strip_width - 24.0, 32.0),
+        );
+        let ai_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| ai_rect.contains(p));
+        let ai_active = self.tab == ToolTab::Ai;
+        theme::hud_button(&painter, ai_rect, ai_hovered || ai_active, theme::CYAN_DIM);
+        painter.text(
+            ai_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "AI".to_string(),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            if ai_hovered || ai_active { theme::PRIMARY_RED } else { self.theme.text() },
         );
     }
 }
 
 impl eframe::App for SolemnApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Input handling
         if ctx.input(|i| {
             i.key_pressed(egui::Key::Z) && (i.modifiers.ctrl || i.modifiers.command)
         }) {
             self.action = Some(Action::Undo);
         }
 
-        // Tool strip click detection
-        let strip_width = 160.0;
-        let strip_rect = egui::Rect::from_min_size(
-            egui::pos2(0.0, 70.0),
-            egui::vec2(strip_width, ctx.screen_rect().height() - 130.0),
-        );
-        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-
-        if let Some(pos) = pointer_pos {
-            // Brush button
-            let brush_rect = egui::Rect::from_min_size(
-                egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 40.0),
-                egui::vec2(strip_width - 24.0, 32.0),
-            );
-            if brush_rect.contains(pos) && ctx.input(|i| i.pointer.any_down()) {
-                self.tool = Tool::Brush;
-            }
-            // Select button
-            let select_rect = egui::Rect::from_min_size(
-                egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 78.0),
-                egui::vec2(strip_width - 24.0, 32.0),
-            );
-            if select_rect.contains(pos) && ctx.input(|i| i.pointer.any_down()) {
-                self.tool = Tool::Select;
+        // --- BUBBLE TEXT EDITING ---
+        if self.selected_bubble_id.is_some() && self.is_text_editing {
+            if let Some(bubble) = self.page.bubbles.iter_mut().find(|b| {
+                b.id == *self.selected_bubble_id.as_ref().unwrap()
+            }) {
+                egui::Window::new("EDIT TEXT")
+                    .title_bar(false)
+                    .resizable(false)
+                    .movable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .frame(egui::Frame::none().fill(self.theme.panel()))
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new("EDIT BUBBLE TEXT").small().color(theme::CYAN));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut bubble.text)
+                                .desired_width(400.0),
+                        );
+                        if ui.button("DONE").clicked() {
+                            self.is_text_editing = false;
+                        }
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.is_text_editing = false;
+                        }
+                    });
             }
         }
 
-        // HUD bar button click detection
-        let bar_height = 70.0;
-        let screen_rect = ctx.screen_rect();
-        let bar_rect = egui::Rect::from_min_size(
-            egui::pos2(0.0, screen_rect.bottom() - bar_height),
-            egui::vec2(screen_rect.width(), bar_height),
-        );
-
-        // Central canvas panel
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(self.theme.bg()))
             .show(ctx, |ui| {
@@ -545,11 +562,12 @@ impl eframe::App for SolemnApp {
                     }
                 }
 
-                // Panel/bubble selection & drag
+                // Panel/bubble/SFX selection & drag
                 if let Some(pos) = response.interact_pointer_pos() {
                     let local_click_pos = egui::pos2(pos.x - self.pan.x, pos.y - self.pan.y) / self.zoom;
                     let mut selected_panel_id = None;
                     let mut selected_bubble_id = None;
+                    let mut selected_sfx_id = None;
 
                     for panel in &self.page.panels {
                         let panel_rect = egui::Rect::from_min_size(
@@ -578,11 +596,25 @@ impl eframe::App for SolemnApp {
                         }
                     }
 
+                    if selected_panel_id.is_none() && selected_bubble_id.is_none() {
+                        for sfx in &self.page.sound_effects {
+                            let sfx_rect = egui::Rect::from_min_size(
+                                egui::pos2(sfx.x, sfx.y),
+                                egui::vec2(60.0 * sfx.scale, 40.0 * sfx.scale),
+                            );
+                            if sfx_rect.contains(local_click_pos) {
+                                selected_sfx_id = Some(sfx.text.clone());
+                                break;
+                            }
+                        }
+                    }
+
                     self.selected_panel_id = selected_panel_id;
                     self.selected_bubble_id = selected_bubble_id;
+                    self.selected_sfx_id = selected_sfx_id;
                 }
 
-                // Selection overlay
+                // Selection overlay (red outline)
                 if self.selected_panel_id.is_some() {
                     if let Some(panel) = self
                         .page
@@ -620,12 +652,19 @@ impl eframe::App for SolemnApp {
                 }
 
                 // Draw HUD bar inside canvas panel for response access
-                if let Some(action) = self.draw_hud_bar(ctx, &response, &painter) {
+                let hud_action = self.draw_hud_bar(ctx, &response, &painter);
+                if let Some(action) = hud_action {
                     self.action = Some(action);
                 }
             });
 
-        // Draw tool strip as an overlay window
+        // Draw tool strip overlay
+        let strip_width = 160.0;
+        let screen_rect = ctx.screen_rect();
+        let strip_rect = egui::Rect::from_min_size(
+            egui::pos2(0.0, 70.0),
+            egui::vec2(strip_width, screen_rect.height() - 130.0),
+        );
         egui::Window::new("tool_strip")
             .title_bar(false)
             .resizable(false)
@@ -638,33 +677,6 @@ impl eframe::App for SolemnApp {
                 let (_, painter) = ui.allocate_painter(desired, Sense::hover());
                 self.draw_tool_strip(ctx, &painter);
             });
-
-        // Bubble text editing popup
-        if self.selected_bubble_id.is_some() && self.is_text_editing {
-            if let Some(bubble) = self.page.bubbles.iter_mut().find(|b| {
-                b.id == *self.selected_bubble_id.as_ref().unwrap()
-            }) {
-                egui::Window::new("EDIT TEXT")
-                    .title_bar(false)
-                    .resizable(false)
-                    .movable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                    .frame(egui::Frame::none().fill(self.theme.panel()))
-                    .show(ctx, |ui| {
-                        ui.label(RichText::new("EDIT BUBBLE TEXT").small().color(theme::CYAN));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut bubble.text)
-                                .desired_width(400.0),
-                        );
-                        if ui.button("DONE").clicked() {
-                            self.is_text_editing = false;
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.is_text_editing = false;
-                        }
-                    });
-            }
-        }
 
         if let Some(action) = self.action.take() {
             self.run_action(action);
