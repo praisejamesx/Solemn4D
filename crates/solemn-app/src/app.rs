@@ -282,7 +282,7 @@ impl SolemnApp {
             let hovered = response.hover_pos().map_or(false, |p| btn_rect.contains(p));
             let active = matches!(action, Action::ThemeToggle) && self.theme.variant == theme::ThemeVariant::Dark;
 
-            theme::hud_button(&painter, btn_rect, hovered || active, theme::CYAN_DIM);
+            theme::hud_button(&painter, btn_rect, hovered || active);
 
             let text_color = if hovered || active { theme::PRIMARY_RED } else { self.theme.text() };
             painter.text(
@@ -358,7 +358,7 @@ impl SolemnApp {
         );
         let brush_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| brush_rect.contains(p));
         let brush_active = self.tab == ToolTab::Draw;
-        theme::hud_button(&painter, brush_rect, brush_hovered || brush_active, theme::CYAN_DIM);
+        theme::hud_button(&painter, brush_rect, brush_hovered || brush_active);
         painter.text(
             brush_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -374,7 +374,7 @@ impl SolemnApp {
         );
         let panels_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| panels_rect.contains(p));
         let panels_active = self.tab == ToolTab::Panels;
-        theme::hud_button(&painter, panels_rect, panels_hovered || panels_active, theme::CYAN_DIM);
+        theme::hud_button(&painter, panels_rect, panels_hovered || panels_active);
         painter.text(
             panels_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -390,7 +390,7 @@ impl SolemnApp {
         );
         let bubbles_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| bubbles_rect.contains(p));
         let bubbles_active = self.tab == ToolTab::Bubbles;
-        theme::hud_button(&painter, bubbles_rect, bubbles_hovered || bubbles_active, theme::CYAN_DIM);
+        theme::hud_button(&painter, bubbles_rect, bubbles_hovered || bubbles_active);
         painter.text(
             bubbles_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -406,7 +406,7 @@ impl SolemnApp {
         );
         let sfx_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| sfx_rect.contains(p));
         let sfx_active = self.tab == ToolTab::SFX;
-        theme::hud_button(&painter, sfx_rect, sfx_hovered || sfx_active, theme::CYAN_DIM);
+        theme::hud_button(&painter, sfx_rect, sfx_hovered || sfx_active);
         painter.text(
             sfx_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -422,7 +422,7 @@ impl SolemnApp {
         );
         let ai_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| ai_rect.contains(p));
         let ai_active = self.tab == ToolTab::Ai;
-        theme::hud_button(&painter, ai_rect, ai_hovered || ai_active, theme::CYAN_DIM);
+        theme::hud_button(&painter, ai_rect, ai_hovered || ai_active);
         painter.text(
             ai_rect.center(),
             egui::Align2::CENTER_CENTER,
