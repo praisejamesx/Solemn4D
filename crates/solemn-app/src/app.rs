@@ -108,7 +108,7 @@ impl SolemnApp {
     fn export_svg(&mut self) {
         let width = self.page.width.max(1.0);
         let height = self.page.height.max(1.0);
-        let background = if self.theme.light_canvas {
+        let background = if self.theme.variant == theme::ThemeVariant::Light {
             "#fafbfc"
         } else {
             "#0c0e12"
