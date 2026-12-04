@@ -133,8 +133,7 @@ impl SolemnApp {
     fn export_svg(&mut self) {
         let width = self.page.width.max(1.0);
         let height = self.page.height.max(1.0);
-        let background = "#ffffff";
-        let svg = self.page.to_svg(width, height, background);
+        let svg = self.page.to_svg(width, height, "#ffffff");
         let dir = std::path::Path::new("export");
         if let Err(err) = fs::create_dir_all(dir) {
             self.status = format!("EXPORT FAILED // {err}");
@@ -342,79 +341,101 @@ impl SolemnApp {
             theme::PRIMARY_RED,
         );
 
-        let brush_rect = egui::Rect::from_min_size(
-            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 40.0),
-            egui::vec2(strip_width - 24.0, 32.0),
-        );
-        let brush_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| brush_rect.contains(p));
-        let brush_active = self.tab == ToolTab::Draw;
-        theme::hud_button(&painter, brush_rect, brush_hovered || brush_active);
+        let tabs = [("DRAW", ToolTab::Draw), ("PANELS", ToolTab::Panels), ("BUBBLES", ToolTab::Bubbles), ("SFX", ToolTab::SFX), ("AI", ToolTab::Ai)];
+        let mut y = 40.0;
+        for (label, tab) in tabs.iter() {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + y),
+                egui::vec2(strip_width - 24.0, 32.0),
+            );
+            let hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| rect.contains(p));
+            let active = self.tab == *tab;
+            theme::hud_button(&painter, rect, hovered || active);
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label.to_string(),
+                FontId::new(11.0, egui::FontFamily::Monospace),
+                if hovered || active { theme::PRIMARY_RED } else { theme::TEXT },
+            );
+            y += 38.0;
+        }
+
+        y += 12.0;
+
         painter.text(
-            brush_rect.center(),
-            egui::Align2::CENTER_CENTER,
+            strip_rect.left_top() + egui::vec2(12.0, y),
+            egui::Align2::LEFT_TOP,
             "BRUSH".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            if brush_hovered || brush_active { theme::PRIMARY_RED } else { theme::TEXT },
+            theme::MUTED,
         );
+        y += 20.0;
 
-        let panels_rect = egui::Rect::from_min_size(
-            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 78.0),
+        for brush in BrushType::ALL {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + y),
+                egui::vec2(strip_width - 24.0, 32.0),
+            );
+            let hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| rect.contains(p));
+            let active = self.brush == brush;
+            theme::hud_button(&painter, rect, hovered || active);
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                brush.label().to_string(),
+                FontId::new(11.0, egui::FontFamily::Monospace),
+                if hovered || active { theme::PRIMARY_RED } else { theme::TEXT },
+            );
+            y += 28.0;
+        }
+
+        y += 12.0;
+
+        painter.text(
+            strip_rect.left_top() + egui::vec2(12.0, y),
+            egui::Align2::LEFT_TOP,
+            "WIDTH".to_string(),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            theme::MUTED,
+        );
+        y += 20.0;
+
+        let width_rect = egui::Rect::from_min_size(
+            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + y),
             egui::vec2(strip_width - 24.0, 32.0),
         );
-        let panels_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| panels_rect.contains(p));
-        let panels_active = self.tab == ToolTab::Panels;
-        theme::hud_button(&painter, panels_rect, panels_hovered || panels_active);
+        let hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| width_rect.contains(p));
+        theme::hud_button(&painter, width_rect, hovered);
         painter.text(
-            panels_rect.center(),
+            width_rect.center(),
             egui::Align2::CENTER_CENTER,
-            "PANELS".to_string(),
+            format!("WIDTH {:.1}", self.width),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            if panels_hovered || panels_active { theme::PRIMARY_RED } else { theme::TEXT },
+            theme::TEXT,
         );
+        y += 40.0;
 
-        let bubbles_rect = egui::Rect::from_min_size(
-            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 116.0),
+        painter.text(
+            strip_rect.left_top() + egui::vec2(12.0, y),
+            egui::Align2::LEFT_TOP,
+            "GRID".to_string(),
+            FontId::new(11.0, egui::FontFamily::Monospace),
+            theme::MUTED,
+        );
+        y += 16.0;
+        let grid_rect = egui::Rect::from_min_size(
+            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + y),
             egui::vec2(strip_width - 24.0, 32.0),
         );
-        let bubbles_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| bubbles_rect.contains(p));
-        let bubbles_active = self.tab == ToolTab::Bubbles;
-        theme::hud_button(&painter, bubbles_rect, bubbles_hovered || bubbles_active);
+        let grid_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| grid_rect.contains(p));
+        theme::hud_button(&painter, grid_rect, self.show_grid || grid_hovered);
         painter.text(
-            bubbles_rect.center(),
+            grid_rect.center(),
             egui::Align2::CENTER_CENTER,
-            "BUBBLES".to_string(),
+            "GRID".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            if bubbles_hovered || bubbles_active { theme::PRIMARY_RED } else { theme::TEXT },
-        );
-
-        let sfx_rect = egui::Rect::from_min_size(
-            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 154.0),
-            egui::vec2(strip_width - 24.0, 32.0),
-        );
-        let sfx_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| sfx_rect.contains(p));
-        let sfx_active = self.tab == ToolTab::SFX;
-        theme::hud_button(&painter, sfx_rect, sfx_hovered || sfx_active);
-        painter.text(
-            sfx_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "SFX".to_string(),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            if sfx_hovered || sfx_active { theme::PRIMARY_RED } else { theme::TEXT },
-        );
-
-        let ai_rect = egui::Rect::from_min_size(
-            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 192.0),
-            egui::vec2(strip_width - 24.0, 32.0),
-        );
-        let ai_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| ai_rect.contains(p));
-        let ai_active = self.tab == ToolTab::Ai;
-        theme::hud_button(&painter, ai_rect, ai_hovered || ai_active);
-        painter.text(
-            ai_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "AI".to_string(),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            if ai_hovered || ai_active { theme::PRIMARY_RED } else { theme::TEXT },
+            if grid_hovered { theme::PRIMARY_RED } else { theme::TEXT },
         );
     }
 }
@@ -427,6 +448,7 @@ impl eframe::App for SolemnApp {
             self.action = Some(Action::Undo);
         }
 
+        // --- BUBBLE TEXT EDITING ---
         if self.selected_bubble_id.is_some() && self.is_text_editing {
             if let Some(bubble) = self.page.bubbles.iter_mut().find(|b| {
                 b.id == *self.selected_bubble_id.as_ref().unwrap()
@@ -468,13 +490,17 @@ impl eframe::App for SolemnApp {
 
                 painter.rect_filled(rect, egui::Rounding::same(0.0), canvas_bg);
 
+                // Tech corner brackets around canvas
                 theme::hud_corner(&painter, rect.shrink(4.0), 30.0, theme::PRIMARY_RED_DIM);
+
+                // Diagonal tech scanlines
                 theme::draw_tech_lines(&painter, rect, theme::scanline_color(), theme::scanline_spacing());
 
                 if self.show_grid {
                     ui::draw_grid(&painter, rect, 32.0, grid_color);
                 }
 
+                // Crosshair
                 if let Some(pos) = response.hover_pos() {
                     let cross = egui::Stroke::new(1.0_f32, cross_color);
                     painter.line_segment(
@@ -487,6 +513,7 @@ impl eframe::App for SolemnApp {
                     );
                 }
 
+                // Draw strokes
                 for stroke in self
                     .canvas
                     .strokes
@@ -501,12 +528,19 @@ impl eframe::App for SolemnApp {
                     if points.len() < 2 {
                         continue;
                     }
+                    let stroke_width = match self.brush {
+                        BrushType::Ink => stroke.width,
+                        BrushType::Pencil => stroke.width * 0.6,
+                        BrushType::Marker => stroke.width * 1.4,
+                        BrushType::Airbrush => stroke.width * 0.8,
+                    };
                     painter.add(egui::Shape::line(
                         points,
                         egui::Stroke::new(stroke.width.max(0.5), color_from_array(stroke.color)),
                     ));
                 }
 
+                // Drawing interaction
                 if response.drag_started() {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let local_pos = egui::pos2(pos.x - self.pan.x, pos.y - self.pan.y) / self.zoom;
@@ -541,6 +575,7 @@ impl eframe::App for SolemnApp {
                     }
                 }
 
+                // Panel/bubble/SFX selection & drag
                 if let Some(pos) = response.interact_pointer_pos() {
                     let local_click_pos = egui::pos2(pos.x - self.pan.x, pos.y - self.pan.y) / self.zoom;
                     let mut selected_panel_id = None;

@@ -4,38 +4,19 @@ use eframe::egui::{
     self, Color32, FontFamily, FontId, Stroke, TextStyle, Visuals,
 };
 
-// ── Brand: Red primary ──────────────────────────────────────────────
 pub const PRIMARY_RED: Color32 = Color32::from_rgb(220, 38, 38);
 pub const PRIMARY_RED_DIM: Color32 = Color32::from_rgb(160, 40, 40);
 
-// ── Light theme: paper white (DEFAULT ONLY) ─────────────────────────
 pub const LIGHT_BG: Color32 = Color32::from_rgb(255, 255, 255);
 pub const LIGHT_PANEL: Color32 = Color32::from_rgb(242, 244, 246);
 pub const LIGHT_PANEL_HOVER: Color32 = Color32::from_rgb(228, 232, 238);
 pub const LIGHT_TEXT: Color32 = Color32::from_rgb(20, 30, 40);
 pub const LIGHT_MUTED: Color32 = Color32::from_rgb(100, 115, 130);
 
-// ── Legacy constants ────────────────────────────────────────────────
 pub const BG: Color32 = LIGHT_BG;
 pub const PANEL: Color32 = LIGHT_PANEL;
 pub const TEXT: Color32 = LIGHT_TEXT;
 pub const MUTED: Color32 = LIGHT_MUTED;
-
-pub struct Theme;
-
-impl Theme {
-    pub fn bg() -> Color32 { LIGHT_BG }
-    pub fn panel() -> Color32 { LIGHT_PANEL }
-    pub fn panel_hover() -> Color32 { LIGHT_PANEL_HOVER }
-    pub fn text() -> Color32 { LIGHT_TEXT }
-    pub fn muted() -> Color32 { LIGHT_MUTED }
-}
-
-pub fn canvas_bg() -> Color32 { LIGHT_BG }
-pub fn grid() -> Color32 { Color32::from_rgba_unmultiplied(0, 150, 200, 25) }
-pub fn cross_color() -> Color32 { Color32::from_rgba_unmultiplied(220, 38, 38, 50) }
-pub fn scanline_color() -> Color32 { Color32::from_rgba_unmultiplied(220, 38, 38, 4) }
-pub fn scanline_spacing() -> f32 { 8.0 }
 
 pub fn apply(ctx: &egui::Context) {
     let mut visuals = Visuals::light();
@@ -86,7 +67,6 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-/// Draw HUD corner brackets.
 pub fn hud_corner(painter: &egui::Painter, rect: egui::Rect, length: f32, color: Color32) {
     let stroke = egui::Stroke::new(1.5_f32, color);
     let l = rect.left();
@@ -104,7 +84,6 @@ pub fn hud_corner(painter: &egui::Painter, rect: egui::Rect, length: f32, color:
     painter.line_segment([egui::pos2(r, b - length), egui::pos2(r, b)], stroke);
 }
 
-/// Draw HUD button.
 pub fn hud_button(painter: &egui::Painter, rect: egui::Rect, active: bool) {
     let stroke_color = if active { PRIMARY_RED } else { Color32::from_rgb(180, 188, 198) };
     let stroke = egui::Stroke::new(1.0_f32, stroke_color);
@@ -112,7 +91,6 @@ pub fn hud_button(painter: &egui::Painter, rect: egui::Rect, active: bool) {
     painter.rect_stroke(rect, 0.0, stroke);
 }
 
-/// Draw diagonal tech scanlines.
 pub fn draw_tech_lines(painter: &egui::Painter, rect: egui::Rect, color: Color32, spacing: f32) {
     let stroke = egui::Stroke::new(1.0_f32, color);
     let diag_len = (rect.width() + rect.height()) * 1.5;
@@ -129,3 +107,14 @@ pub fn draw_tech_lines(painter: &egui::Painter, rect: egui::Rect, color: Color32
         offset += spacing;
     }
 }
+
+pub fn bg() -> Color32 { LIGHT_BG }
+pub fn panel() -> Color32 { LIGHT_PANEL }
+pub fn panel_hover() -> Color32 { LIGHT_PANEL_HOVER }
+pub fn text() -> Color32 { LIGHT_TEXT }
+pub fn muted() -> Color32 { LIGHT_MUTED }
+pub fn canvas_bg() -> Color32 { LIGHT_BG }
+pub fn grid() -> Color32 { Color32::from_rgba_unmultiplied(0, 150, 200, 25) }
+pub fn cross_color() -> Color32 { Color32::from_rgba_unmultiplied(220, 38, 38, 50) }
+pub fn scanline_color() -> Color32 { Color32::from_rgba_unmultiplied(220, 38, 38, 4) }
+pub fn scanline_spacing() -> f32 { 8.0 }
