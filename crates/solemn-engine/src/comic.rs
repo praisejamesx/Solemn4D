@@ -1,14 +1,27 @@
-//! Comic-domain primitives: pages, panels, bubbles, sound effects, layers, gradients, transforms.
-//! These are deliberately plain data so they can be serialized into the
-//! project format, sent over MCP, or rendered by any frontend.
+//! Comic-domain primitives: pages, panels, bubbles, sound effects, layers,
+//! vector shapes, text, gradients and transforms.
+//!
+//! Everything here is plain serializable data so the same model can be rendered
+//! by the egui shell, exported to SVG, or driven over MCP by an AI agent.
 
 use serde::{Deserialize, Serialize};
+
+use crate::stroke::Stroke;
+
+// ────────────────────────────────────────────────────────────────────
+// Theme defaults (light paper, dark ink, red accent)
+// ────────────────────────────────────────────────────────────────────
+
+pub const INK: [f32; 4] = [0.07, 0.09, 0.12, 1.0];
+pub const PAPER: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+pub const RED: [f32; 4] = [0.86, 0.15, 0.15, 1.0];
+pub const MUTED_INK: [f32; 4] = [0.35, 0.39, 0.45, 1.0];
 
 // ────────────────────────────────────────────────────────────────────
 // Transform
 // ────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Transform {
     pub x: f32,
     pub y: f32,
@@ -26,6 +39,12 @@ impl Transform {
             scale_y: 1.0,
             rotation: 0.0,
         }
+    }
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self::new(0.0, 0.0)
     }
 }
 
@@ -51,12 +70,118 @@ pub enum Gradient {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GradientStop {
     pub offset: f32, // 0.0 .. 1.0
-    pub color: [f32; 4], // RGBA
+    pub color: [f32; 4],
 }
 
 impl Default for Gradient {
     fn default() -> Self {
         Gradient::None
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Vector shapes (line, rectangle, ellipse)
+// ────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShapeKind {
+    Line,
+    Rect,
+    Ellipse,
+}
+
+impl ShapeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ShapeKind::Line => "LINE",
+            ShapeKind::Rect => "RECT",
+            ShapeKind::Ellipse => "ELLIPSE",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShapeItem {
+    pub id: String,
+    pub kind: ShapeKind,
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub color: [f32; 4],
+    pub width: f32,
+    pub filled: bool,
+    pub fill_color: [f32; 4],
+    pub visible: bool,
+    pub locked: bool,
+}
+
+impl ShapeItem {
+    pub fn new(
+        id: impl Into<String>,
+        kind: ShapeKind,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        color: [f32; 4],
+        width: f32,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            x1,
+            y1,
+            x2,
+            y2,
+            color,
+            width,
+            filled: false,
+            fill_color: [1.0, 1.0, 1.0, 1.0],
+            visible: true,
+            locked: false,
+        }
+    }
+
+    pub fn bounds(&self) -> (f32, f32, f32, f32) {
+        let x = self.x1.min(self.x2);
+        let y = self.y1.min(self.y2);
+        let w = (self.x2 - self.x1).abs();
+        let h = (self.y2 - self.y1).abs();
+        (x, y, w.max(1.0), h.max(1.0))
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Free-standing text
+// ────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TextItem {
+    pub id: String,
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub color: [f32; 4],
+    pub rotation: f32,
+    pub visible: bool,
+    pub locked: bool,
+}
+
+impl TextItem {
+    pub fn new(id: impl Into<String>, text: impl Into<String>, x: f32, y: f32, size: f32) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            x,
+            y,
+            size,
+            color: INK,
+            rotation: 0.0,
+            visible: true,
+            locked: false,
+        }
     }
 }
 
@@ -88,17 +213,21 @@ impl Panel {
             y,
             width,
             height,
-            border: 2.5,
-            border_color: [0.0, 0.94, 1.0, 1.0], // cyan
-            fill_color: [0.043, 0.043, 0.071, 1.0], // dark panel fill
+            border: 2.0,
+            border_color: INK,
+            fill_color: PAPER,
             gradient: Gradient::None,
-            transform: Transform::new(x, y),
+            transform: Transform::new(0.0, 0.0),
             visible: true,
             locked: false,
         }
     }
 
+    pub fn rect(&self) -> (f32, f32, f32, f32) {
+        (self.x, self.y, self.width.max(1.0), self.height.max(1.0))
+    }
 }
+
 // ────────────────────────────────────────────────────────────────────
 // Bubble
 // ────────────────────────────────────────────────────────────────────
@@ -109,11 +238,24 @@ pub enum BubbleShape {
     Shout,
     Whisper,
     Thought,
+    Rect,
 }
 
 impl Default for BubbleShape {
     fn default() -> Self {
         BubbleShape::Round
+    }
+}
+
+impl BubbleShape {
+    pub fn label(self) -> &'static str {
+        match self {
+            BubbleShape::Round => "ROUND",
+            BubbleShape::Shout => "SHOUT",
+            BubbleShape::Whisper => "WHISPER",
+            BubbleShape::Thought => "THOUGHT",
+            BubbleShape::Rect => "CAPTION",
+        }
     }
 }
 
@@ -142,30 +284,36 @@ impl Bubble {
         Self {
             id: id.into(),
             text: text.into(),
-            x: 24.0,
-            y: 24.0,
+            x: 40.0,
+            y: 40.0,
             width: 220.0,
             height: 96.0,
             shape: BubbleShape::Round,
-            tail_x: 48.0,
-            tail_y: 120.0,
-            border_color: [0.0, 0.94, 1.0, 1.0], // cyan
-            fill_color: [0.043, 0.043, 0.071, 1.0],
-            text_color: [0.824, 0.894, 0.933, 1.0],
+            tail_x: 64.0,
+            tail_y: 150.0,
+            border_color: INK,
+            fill_color: PAPER,
+            text_color: INK,
             gradient: Gradient::None,
-            transform: Transform::new(24.0, 24.0),
+            transform: Transform::new(0.0, 0.0),
             visible: true,
             locked: false,
         }
     }
 
+    pub fn rect(&self) -> (f32, f32, f32, f32) {
+        (self.x, self.y, self.width.max(1.0), self.height.max(1.0))
+    }
 }
+
 // ────────────────────────────────────────────────────────────────────
 // SoundEffect
 // ────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SoundEffect {
+    #[serde(default)]
+    pub id: String,
     pub text: String,
     pub x: f32,
     pub y: f32,
@@ -179,18 +327,39 @@ pub struct SoundEffect {
 
 impl SoundEffect {
     pub fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let id = format!("sfx-{}", slug(&text));
         Self {
-            text: text.into(),
-            x: 0.0,
-            y: 0.0,
-            scale: 1.0,
-            rotation: 0.0,
+            id,
+            text,
+            x: 80.0,
+            y: 120.0,
+            scale: 2.0,
+            rotation: -8.0,
             style: "spiky".to_string(),
-            color: [1.0, 0.0, 0.67, 1.0], // magenta/red
+            color: RED,
             visible: true,
             locked: false,
         }
     }
+
+    pub fn with_id(id: impl Into<String>, text: impl Into<String>) -> Self {
+        let mut sfx = Self::new(text);
+        sfx.id = id.into();
+        sfx
+    }
+}
+
+fn slug(input: &str) -> String {
+    let mut out = String::new();
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -204,6 +373,12 @@ pub struct Layer {
     pub visible: bool,
     pub locked: bool,
     pub opacity: f32,
+    #[serde(default)]
+    pub strokes: Vec<Stroke>,
+    #[serde(default)]
+    pub shapes: Vec<ShapeItem>,
+    #[serde(default)]
+    pub texts: Vec<TextItem>,
 }
 
 impl Layer {
@@ -214,19 +389,24 @@ impl Layer {
             visible: true,
             locked: false,
             opacity: 1.0,
+            strokes: Vec::new(),
+            shapes: Vec::new(),
+            texts: Vec::new(),
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.strokes.is_empty() && self.shapes.is_empty() && self.texts.is_empty()
+    }
+
+    pub fn item_count(&self) -> usize {
+        self.strokes.len() + self.shapes.len() + self.texts.len()
     }
 }
 
 impl Default for Layer {
     fn default() -> Self {
-        Self {
-            id: "layer-1".to_string(),
-            name: "Layer 1".to_string(),
-            visible: true,
-            locked: false,
-            opacity: 1.0,
-        }
+        Self::new("layer-1", "Ink")
     }
 }
 
@@ -234,7 +414,7 @@ impl Default for Layer {
 // Page
 // ────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Page {
     pub width: f32,
     pub height: f32,
@@ -243,6 +423,14 @@ pub struct Page {
     pub sound_effects: Vec<SoundEffect>,
     pub layers: Vec<Layer>,
     pub active_layer: Option<String>,
+    #[serde(default)]
+    pub background: [f32; 4],
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Self::new(1080.0, 720.0)
+    }
 }
 
 impl Page {
@@ -253,10 +441,13 @@ impl Page {
             panels: Vec::new(),
             bubbles: Vec::new(),
             sound_effects: Vec::new(),
-            layers: vec![Layer::new("layer-1", "Layer 1")],
+            layers: vec![Layer::new("layer-1", "Ink")],
             active_layer: Some("layer-1".to_string()),
+            background: PAPER,
         }
     }
+
+    // ── lookups ──────────────────────────────────────────────────────
 
     pub fn find_panel_mut(&mut self, id: &str) -> Option<&mut Panel> {
         self.panels.iter_mut().find(|p| p.id == id)
@@ -264,6 +455,10 @@ impl Page {
 
     pub fn find_bubble_mut(&mut self, id: &str) -> Option<&mut Bubble> {
         self.bubbles.iter_mut().find(|b| b.id == id)
+    }
+
+    pub fn find_sfx_mut(&mut self, id: &str) -> Option<&mut SoundEffect> {
+        self.sound_effects.iter_mut().find(|s| s.id == id)
     }
 
     pub fn find_panel(&self, id: &str) -> Option<&Panel> {
@@ -274,7 +469,79 @@ impl Page {
         self.bubbles.iter().find(|b| b.id == id)
     }
 
-    /// Render the comic page to SVG: panels, balloons, tails, and lettering.
+    pub fn find_sfx(&self, id: &str) -> Option<&SoundEffect> {
+        self.sound_effects.iter().find(|s| s.id == id)
+    }
+
+    // ── active layer ────────────────────────────────────────────────
+
+    pub fn active_layer_index(&self) -> usize {
+        self.active_layer
+            .as_ref()
+            .and_then(|id| self.layers.iter().position(|l| &l.id == id))
+            .unwrap_or(0)
+    }
+
+    pub fn active_layer_mut(&mut self) -> Option<&mut Layer> {
+        let idx = self.active_layer_index();
+        self.layers.get_mut(idx)
+    }
+
+    pub fn active_layer(&self) -> Option<&Layer> {
+        self.layers.get(self.active_layer_index())
+    }
+
+    pub fn push_stroke(&mut self, stroke: Stroke) {
+        let idx = self.active_layer_index();
+        if let Some(layer) = self.layers.get_mut(idx) {
+            layer.strokes.push(stroke);
+        }
+    }
+
+    pub fn push_shape(&mut self, shape: ShapeItem) {
+        let idx = self.active_layer_index();
+        if let Some(layer) = self.layers.get_mut(idx) {
+            layer.shapes.push(shape);
+        }
+    }
+
+    pub fn push_text(&mut self, text: TextItem) {
+        let idx = self.active_layer_index();
+        if let Some(layer) = self.layers.get_mut(idx) {
+            layer.texts.push(text);
+        }
+    }
+
+    pub fn next_id(&self, prefix: &str) -> String {
+        let mut n = 1;
+        loop {
+            let candidate = format!("{prefix}-{n}");
+            let taken = self.panels.iter().any(|p| p.id == candidate)
+                || self.bubbles.iter().any(|b| b.id == candidate)
+                || self.sound_effects.iter().any(|s| s.id == candidate)
+                || self.layers.iter().any(|l| l.id == candidate)
+                || self.layers.iter().any(|l| {
+                    l.shapes.iter().any(|s| s.id == candidate)
+                        || l.texts.iter().any(|t| t.id == candidate)
+                });
+            if !taken {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn total_items(&self) -> usize {
+        self.layers.iter().map(|l| l.item_count()).sum::<usize>()
+            + self.panels.len()
+            + self.bubbles.len()
+            + self.sound_effects.len()
+    }
+
+    // ── SVG export ──────────────────────────────────────────────────
+
+    /// Render the full page to SVG. Layer content is emitted once per layer,
+    /// while panels / bubbles / lettering are page-level and emitted once.
     pub fn to_svg(&self, width: f32, height: f32, background: &str) -> String {
         let mut svg = String::new();
         svg.push_str(&format!(
@@ -287,202 +554,255 @@ impl Page {
             bg = background,
         ));
 
-        // ── Layers group ──
+        // ── Drawn layer content ──
         svg.push_str("<g id=\"layers\">");
-
         for layer in &self.layers {
             if !layer.visible {
                 continue;
             }
             svg.push_str(&format!(
                 "<g id=\"{}\" opacity=\"{:.2}\">",
-                layer.id, layer.opacity
+                escape_xml(&layer.id),
+                layer.opacity.clamp(0.0, 1.0)
             ));
 
-            // ── Panels ──
-            for panel in &self.panels {
-                if !panel.visible || panel.locked {
+            for stroke in &layer.strokes {
+                let points = stroke.smoothed();
+                if points.len() < 2 {
                     continue;
                 }
-                let fill = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    (panel.fill_color[0] * 255.0) as u8,
-                    (panel.fill_color[1] * 255.0) as u8,
-                    (panel.fill_color[2] * 255.0) as u8,
-                );
-                let stroke = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    (panel.border_color[0] * 255.0) as u8,
-                    (panel.border_color[1] * 255.0) as u8,
-                    (panel.border_color[2] * 255.0) as u8,
-                );
+                let mut path = String::new();
+                for (i, p) in points.iter().enumerate() {
+                    if i == 0 {
+                        path.push_str(&format!("M {:.2} {:.2}", p.x, p.y));
+                    } else {
+                        path.push_str(&format!(" L {:.2} {:.2}", p.x, p.y));
+                    }
+                }
+                let color = rgba_css(stroke.color);
+                let cap = if stroke.erase { "butt" } else { "round" };
                 svg.push_str(&format!(
-                    "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{b:.2}\" transform=\"translate({tx:.2},{ty:.2}) scale({sx:.2},{sy:.2}) rotate({r:.1})\"/>",
-                    x = panel.x,
-                    y = panel.y,
-                    w = panel.width,
-                    h = panel.height,
-                    fill = fill,
-                    stroke = stroke,
-                    b = panel.border,
-                    tx = panel.transform.x,
-                    ty = panel.transform.y,
-                    sx = panel.transform.scale_x,
-                    sy = panel.transform.scale_y,
-                    r = panel.transform.rotation,
+                    "<path d=\"{path}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{:.2}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\"/>",
+                    stroke.width.max(0.25),
                 ));
             }
 
-            // ── Bubbles ──
-            for bubble in &self.bubbles {
-                if !bubble.visible || bubble.locked {
+            for shape in &layer.shapes {
+                if !shape.visible {
                     continue;
                 }
-                let rx = bubble.width * 0.5;
-                let ry = bubble.height * 0.5;
-                let cx = bubble.x + rx;
-                let cy = bubble.y + ry;
-
-                let fill = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    (bubble.fill_color[0] * 255.0) as u8,
-                    (bubble.fill_color[1] * 255.0) as u8,
-                    (bubble.fill_color[2] * 255.0) as u8,
-                );
-                let stroke = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    (bubble.border_color[0] * 255.0) as u8,
-                    (bubble.border_color[1] * 255.0) as u8,
-                    (bubble.border_color[2] * 255.0) as u8,
-                );
-                let text_fill = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    (bubble.text_color[0] * 255.0) as u8,
-                    (bubble.text_color[1] * 255.0) as u8,
-                    (bubble.text_color[2] * 255.0) as u8,
-                );
-
-                match bubble.shape {
-                    BubbleShape::Shout => {
-                        let mut points = Vec::with_capacity(24);
-                        for i in 0..24 {
-                            let angle =
-                                i as f32 * std::f32::consts::TAU / 24.0;
-                            let radius = if i % 2 == 0 { 1.0 } else { 1.14 };
-                            points.push(format!(
-                                "{:.2},{:.2}",
-                                cx + rx * radius * angle.cos(),
-                                cy + ry * radius * angle.sin()
-                            ));
-                        }
+                let (x, y, w, h) = shape.bounds();
+                let stroke = rgba_css(shape.color);
+                let fill = if shape.filled {
+                    rgba_css(shape.fill_color)
+                } else {
+                    "none".to_string()
+                };
+                match shape.kind {
+                    ShapeKind::Line => {
                         svg.push_str(&format!(
-                            "<polygon points=\"{points}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"2.5\"/>",
-                            points = points.join(" "),
-                            fill = fill,
-                            stroke = stroke,
+                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{stroke}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\"/>",
+                            shape.x1, shape.y1, shape.x2, shape.y2, shape.width.max(0.25),
                         ));
                     }
-                    BubbleShape::Whisper => {
+                    ShapeKind::Rect => {
                         svg.push_str(&format!(
-                            "<ellipse cx=\"{cx:.2}\" cy=\"{cy:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.25\" stroke-dasharray=\"6 4\"/>",
-                            cx = cx,
-                            cy = cy,
-                            rx = rx,
-                            ry = ry,
-                            fill = fill,
-                            stroke = stroke,
+                            "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{:.2}\"/>",
+                            shape.width.max(0.25),
                         ));
                     }
-                    BubbleShape::Thought => {
+                    ShapeKind::Ellipse => {
                         svg.push_str(&format!(
-                            "<ellipse cx=\"{cx:.2}\" cy=\"{cy:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
-                            cx = cx,
-                            cy = cy,
-                            rx = rx,
-                            ry = ry,
-                            fill = fill,
-                            stroke = stroke,
-                        ));
-                        for i in 0..3 {
-                            let t = i as f32;
-                            svg.push_str(&format!(
-                                "<circle cx=\"{x:.2}\" cy=\"{y:.2}\" r=\"{r:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.2\"/>",
-                                x = bubble.x + rx * 0.35 + t * 14.0,
-                                y = bubble.y + bubble.height + 8.0 + t * 10.0,
-                                r = 6.0 - t * 1.2,
-                                fill = fill,
-                                stroke = stroke,
-                            ));
-                        }
-                    }
-                    BubbleShape::Round => {
-                        svg.push_str(&format!(
-                            "<ellipse cx=\"{cx:.2}\" cy=\"{cy:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"2\"/>",
-                            cx = cx,
-                            cy = cy,
-                            rx = rx,
-                            ry = ry,
-                            fill = fill,
-                            stroke = stroke,
+                            "<ellipse cx=\"{cx:.2}\" cy=\"{cy:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw:.2}\"/>",
+                            cx = x + w * 0.5,
+                            cy = y + h * 0.5,
+                            rx = w * 0.5,
+                            ry = h * 0.5,
+                            sw = shape.width.max(0.25),
                         ));
                     }
-                }
-
-                if bubble.shape != BubbleShape::Thought {
-                    svg.push_str(&format!(
-                        "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{stroke}\" stroke-width=\"2\" stroke-linecap=\"round\"/>",
-                        x1 = cx,
-                        y1 = cy + ry,
-                        x2 = bubble.tail_x,
-                        y2 = bubble.tail_y,
-                        stroke = stroke,
-                    ));
-                }
-
-                let lines = wrap_text(&bubble.text, 22);
-                let line_height = 18.0;
-                let start_y = cy - (lines.len().saturating_sub(1) as f32 * line_height) * 0.5;
-                for (i, line) in lines.iter().enumerate() {
-                    svg.push_str(&format!(
-                        "<text x=\"{cx:.2}\" y=\"{y:.2}\" fill=\"{text_fill}\" font-family=\"monospace\" font-size=\"14\" text-anchor=\"middle\">{line}</text>",
-                        cx = cx,
-                        y = start_y + i as f32 * line_height + 5.0,
-                        text_fill = text_fill,
-                        line = escape_xml(line),
-                    ));
                 }
             }
 
-            // ── Sound Effects ──
-            for sfx in &self.sound_effects {
-                if !sfx.visible || sfx.locked {
+            for text in &layer.texts {
+                if !text.visible {
                     continue;
                 }
-                let size = 28.0 * sfx.scale.max(0.25);
-                let sfx_fill = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    (sfx.color[0] * 255.0) as u8,
-                    (sfx.color[1] * 255.0) as u8,
-                    (sfx.color[2] * 255.0) as u8,
-                );
                 svg.push_str(&format!(
-                    "<text x=\"{x:.2}\" y=\"{y:.2}\" fill=\"{sfx_fill}\" font-family=\"monospace\" font-size=\"{size:.1}\" font-weight=\"bold\" transform=\"rotate({r:.1} {x:.2} {y:.2})\">{text}</text>",
-                    x = sfx.x,
-                    y = sfx.y,
-                    sfx_fill = sfx_fill,
-                    size = size,
-                    r = sfx.rotation,
-                    text = escape_xml(&sfx.text),
+                    "<text x=\"{x:.2}\" y=\"{y:.2}\" fill=\"{fill}\" font-family=\"monospace\" font-size=\"{size:.1}\" font-weight=\"bold\" transform=\"rotate({r:.1} {x:.2} {y:.2})\">{body}</text>",
+                    x = text.x,
+                    y = text.y,
+                    fill = rgba_css(text.color),
+                    size = text.size.max(1.0),
+                    r = text.rotation,
+                    body = escape_xml(&text.text),
                 ));
             }
 
-            svg.push_str("</g>"); // layer group
+            svg.push_str("</g>");
+        }
+        svg.push_str("</g>");
+
+        // ── Panels ──
+        svg.push_str("<g id=\"panels\">");
+        for panel in &self.panels {
+            if !panel.visible {
+                continue;
+            }
+            let (x, y, w, h) = panel.rect();
+            let cx = x + w * 0.5;
+            let cy = y + h * 0.5;
+            svg.push_str(&format!(
+                "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{b:.2}\" transform=\"rotate({r:.1} {cx:.2} {cy:.2})\"/>",
+                fill = rgba_css(panel.fill_color),
+                stroke = rgba_css(panel.border_color),
+                b = panel.border.max(0.0),
+                r = panel.transform.rotation,
+            ));
+        }
+        svg.push_str("</g>");
+
+        // ── Bubbles & lettering ──
+        svg.push_str("<g id=\"lettering\">");
+        for bubble in &self.bubbles {
+            if !bubble.visible {
+                continue;
+            }
+            let rx = bubble.width * 0.5;
+            let ry = bubble.height * 0.5;
+            let cx = bubble.x + rx;
+            let cy = bubble.y + ry;
+            let fill = rgba_css(bubble.fill_color);
+            let stroke = rgba_css(bubble.border_color);
+            let text_fill = rgba_css(bubble.text_color);
+
+            match bubble.shape {
+                BubbleShape::Shout => {
+                    let mut points = Vec::with_capacity(24);
+                    for i in 0..24 {
+                        let angle = i as f32 * std::f32::consts::TAU / 24.0;
+                        let radius = if i % 2 == 0 { 1.0 } else { 1.14 };
+                        points.push(format!(
+                            "{:.2},{:.2}",
+                            cx + rx * radius * angle.cos(),
+                            cy + ry * radius * angle.sin()
+                        ));
+                    }
+                    svg.push_str(&format!(
+                        "<polygon points=\"{points}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"2.5\"/>",
+                        points = points.join(" "),
+                    ));
+                }
+                BubbleShape::Whisper => {
+                    svg.push_str(&format!(
+                        "<ellipse cx=\"{cx:.2}\" cy=\"{cy:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.25\" stroke-dasharray=\"6 4\"/>",
+                    ));
+                }
+                BubbleShape::Thought => {
+                    svg.push_str(&format!(
+                        "<ellipse cx=\"{cx:.2}\" cy=\"{cy:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
+                    ));
+                    for i in 0..3 {
+                        let t = i as f32;
+                        svg.push_str(&format!(
+                            "<circle cx=\"{x:.2}\" cy=\"{y:.2}\" r=\"{r:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.2\"/>",
+                            x = bubble.x + rx * 0.35 + t * 14.0,
+                            y = bubble.y + bubble.height + 8.0 + t * 10.0,
+                            r = 6.0 - t * 1.2,
+                        ));
+                    }
+                }
+                BubbleShape::Rect => {
+                    svg.push_str(&format!(
+                        "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
+                        x = bubble.x,
+                        y = bubble.y,
+                        w = bubble.width,
+                        h = bubble.height,
+                    ));
+                }
+                BubbleShape::Round => {
+                    svg.push_str(&format!(
+                        "<ellipse cx=\"{cx:.2}\" cy=\"{cy:.2}\" rx=\"{rx:.2}\" ry=\"{ry:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"2\"/>",
+                    ));
+                }
+            }
+
+            if !matches!(bubble.shape, BubbleShape::Thought | BubbleShape::Rect) {
+                svg.push_str(&format!(
+                    "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{stroke}\" stroke-width=\"2\" stroke-linecap=\"round\"/>",
+                    x1 = cx,
+                    y1 = cy + ry,
+                    x2 = bubble.tail_x,
+                    y2 = bubble.tail_y,
+                ));
+            }
+
+            let chars = ((bubble.width / 9.5).max(8.0)) as usize;
+            let lines = wrap_text(&bubble.text, chars);
+            let line_height = 18.0;
+            let start_y = cy - (lines.len().saturating_sub(1) as f32 * line_height) * 0.5;
+            for (i, line) in lines.iter().enumerate() {
+                svg.push_str(&format!(
+                    "<text x=\"{cx:.2}\" y=\"{y:.2}\" fill=\"{text_fill}\" font-family=\"monospace\" font-size=\"14\" text-anchor=\"middle\">{line}</text>",
+                    y = start_y + i as f32 * line_height + 5.0,
+                    line = escape_xml(line),
+                ));
+            }
         }
 
-        svg.push_str("</g>"); // layers group
+        // ── Sound effects ──
+        for sfx in &self.sound_effects {
+            if !sfx.visible {
+                continue;
+            }
+            let size = 28.0 * sfx.scale.max(0.25);
+            svg.push_str(&format!(
+                "<text x=\"{x:.2}\" y=\"{y:.2}\" fill=\"{fill}\" font-family=\"monospace\" font-size=\"{size:.1}\" font-weight=\"bold\" transform=\"rotate({r:.1} {x:.2} {y:.2})\" paint-order=\"stroke\" stroke=\"#ffffff\" stroke-width=\"3\">{body}</text>",
+                x = sfx.x,
+                y = sfx.y,
+                fill = rgba_css(sfx.color),
+                size = size,
+                r = sfx.rotation,
+                body = escape_xml(&sfx.text),
+            ));
+        }
+        svg.push_str("</g>");
+
+        // Panels are backgrounds, so move them ahead of the artwork for export.
+        // The lettering group must stay on top.
+        if let (Some(layers_at), Some(panels_at), Some(lettering_at)) = (
+            svg.find("<g id=\"layers\">"),
+            svg.find("<g id=\"panels\">"),
+            svg.find("<g id=\"lettering\">"),
+        ) {
+            if layers_at < panels_at && panels_at < lettering_at {
+                let end = svg.rfind("</svg>").unwrap_or(svg.len());
+                return format!(
+                    "{}{}{}{}</svg>",
+                    &svg[..layers_at],
+                    &svg[panels_at..lettering_at],
+                    &svg[layers_at..panels_at],
+                    &svg[lettering_at..end],
+                );
+            }
+        }
+
         svg.push_str("</svg>");
         svg
     }
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Helpers
+// ────────────────────────────────────────────────────────────────────
+
+pub fn rgba_css(color: [f32; 4]) -> String {
+    let r = (color[0].clamp(0.0, 1.0) * 255.0) as u8;
+    let g = (color[1].clamp(0.0, 1.0) * 255.0) as u8;
+    let b = (color[2].clamp(0.0, 1.0) * 255.0) as u8;
+    let a = color[3].clamp(0.0, 1.0);
+    format!("rgba({r},{g},{b},{a:.3})")
 }
 
 fn escape_xml(input: &str) -> String {
@@ -496,7 +816,6 @@ fn escape_xml(input: &str) -> String {
 
 fn wrap_text(input: &str, max_chars: usize) -> Vec<String> {
     let mut lines = Vec::new();
-
     for raw in input.split('\n') {
         let mut current = String::new();
         for word in raw.split_whitespace() {
@@ -512,11 +831,9 @@ fn wrap_text(input: &str, max_chars: usize) -> Vec<String> {
         }
         lines.push(current);
     }
-
     if lines.is_empty() {
         lines.push(String::new());
     }
-
     lines
 }
 
@@ -535,7 +852,7 @@ mod tests {
         page.bubbles.push(bubble);
         page.sound_effects.push(SoundEffect::new("BANG"));
 
-        let svg = page.to_svg(1080.0, 720.0, "#070b10");
+        let svg = page.to_svg(1080.0, 720.0, "#ffffff");
 
         assert!(svg.starts_with("<svg"));
         assert!(svg.contains("<rect"));
@@ -543,5 +860,13 @@ mod tests {
         assert!(svg.contains("HELLO, SYBIL"));
         assert!(svg.contains("BANG"));
         assert!(svg.ends_with("</svg>"));
+    }
+
+    #[test]
+    fn layer_content_is_exported_once() {
+        let mut page = Page::new(100.0, 100.0);
+        page.push_stroke(crate::stroke::Stroke::new([0.0, 0.0, 0.0, 1.0], 2.0, crate::stroke::BrushType::Ink));
+        let svg = page.to_svg(100.0, 100.0, "#ffffff");
+        assert_eq!(svg.matches("id=\"layers\"").count(), 1);
     }
 }

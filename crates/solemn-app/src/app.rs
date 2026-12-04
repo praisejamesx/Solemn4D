@@ -1,702 +1,605 @@
-use std::fs;
+//! Solemn4D application shell.
 
-use eframe::egui::{self, Color32, FontId, Pos2, RichText, Sense};
+mod canvas;
+mod panels;
+
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use solemn_engine::asset::AssetLibrary;
-use solemn_engine::canvas::Canvas;
-use solemn_engine::comic::{Bubble, BubbleShape, Layer, Page, Panel, SoundEffect};
-use solemn_engine::project::Project;
-use solemn_engine::stroke::{BrushType, Point, Stroke as InkStroke};
+use solemn_engine::comic::{Bubble, Panel, ShapeItem, SoundEffect, TextItem};
+use solemn_engine::command;
+use solemn_engine::document::{demo_document, Document};
+use solemn_engine::server::{self, Job, ServerHandle};
+use solemn_engine::stroke::{BrushType, Stroke};
 
 use crate::theme;
-use crate::ui;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ToolTab {
-    Draw,
+pub enum Tool {
+    Select,
+    Pen,
+    Eraser,
+    Line,
+    Rect,
+    Ellipse,
+    Text,
+    Pan,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 8] = [
+        Tool::Select,
+        Tool::Pen,
+        Tool::Eraser,
+        Tool::Line,
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Text,
+        Tool::Pan,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Pen => "Pen",
+            Tool::Eraser => "Eraser",
+            Tool::Line => "Line",
+            Tool::Rect => "Rect",
+            Tool::Ellipse => "Ellipse",
+            Tool::Text => "Text",
+            Tool::Pan => "Pan",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Tool::Select => "V",
+            Tool::Pen => "B",
+            Tool::Eraser => "E",
+            Tool::Line => "L",
+            Tool::Rect => "R",
+            Tool::Ellipse => "O",
+            Tool::Text => "T",
+            Tool::Pan => "H",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RightTab {
+    Layers,
     Panels,
     Bubbles,
-    SFX,
+    Sfx,
+    Text,
     Ai,
 }
 
-#[derive(Clone, Debug)]
-enum Action {
-    Undo,
-    Clear,
-    ExportSvg,
-    DemoComic,
-    SaveProject,
-    LoadProject,
-    ThemeToggle,
-    AddPanel,
-    AddBubble,
-    AddSFX,
-    AddLayer,
-    ReloadLibrary,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    None,
+    Panel(usize),
+    Bubble(usize),
+    Sfx(usize),
+    Text(usize, usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DragState {
+    None,
+    Stroke,
+    Shape,
+    Move,
+    Resize(usize),
+    Pan,
 }
 
 pub struct SolemnApp {
-    canvas: Canvas,
-    page: Page,
-    library: AssetLibrary,
-    tab: ToolTab,
-    brush: BrushType,
-    color: Color32,
-    width: f32,
-    show_grid: bool,
-    show_scanlines: bool,
-    current_stroke: Option<InkStroke>,
-    status: String,
-    canvas_size: egui::Vec2,
-    zoom: f32,
-    pan: egui::Vec2,
-    selected_panel_id: Option<String>,
-    selected_bubble_id: Option<String>,
-    selected_sfx_id: Option<String>,
-    selected_layer_id: Option<String>,
-    is_text_editing: bool,
-    action: Option<Action>,
+    pub doc: Document,
+    pub library: AssetLibrary,
+    pub tool: Tool,
+    pub color: Color32,
+    pub width: f32,
+    pub opacity: f32,
+    pub brush: BrushType,
+    pub zoom: f32,
+    pub pan: Vec2,
+    pub centered: bool,
+    pub show_grid: bool,
+    pub right_tab: RightTab,
+    pub selection: Selection,
+    pub drag: DragState,
+    pub current_stroke: Option<Stroke>,
+    pub shape_start: Option<Pos2>,
+    pub shape_end: Pos2,
+    pub last_page: Pos2,
+    pub resize_orig: Option<Rect>,
+    pub status: String,
+    pub project_path: String,
+    pub export_path: String,
+    pub show_file: bool,
+    pub job_tx: Sender<Job>,
+    pub job_rx: Receiver<Job>,
+    pub server: Option<ServerHandle>,
+    pub server_url: String,
+    pub server_port: u16,
+    pub canvas_rect: Rect,
+    pub mcp_log: Vec<String>,
+    pub ctx: egui::Context,
 }
 
 impl SolemnApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let library = AssetLibrary::load("assets/library.json").unwrap_or_default();
+        let mut doc = demo_document();
+        doc.library = library.clone();
+        let (job_tx, job_rx) = channel();
 
-        Self {
-            canvas: Canvas::new(),
-            page: Page::new(1080.0, 720.0),
+        let mut app = Self {
+            doc,
             library,
-            tab: ToolTab::Draw,
+            tool: Tool::Pen,
+            color: theme::INK,
+            width: 3.0,
+            opacity: 1.0,
             brush: BrushType::Ink,
-            color: theme::PRIMARY_RED,
-            width: 2.5,
-            show_grid: true,
-            show_scanlines: true,
-            current_stroke: None,
-            status: "SYSTEM READY".to_string(),
-            canvas_size: egui::vec2(1080.0, 720.0),
             zoom: 1.0,
-            pan: egui::Vec2::ZERO,
-            selected_panel_id: None,
-            selected_bubble_id: None,
-            selected_sfx_id: None,
-            selected_layer_id: Some("layer-1".to_string()),
-            is_text_editing: false,
-            action: None,
+            pan: Vec2::ZERO,
+            centered: false,
+            show_grid: false,
+            right_tab: RightTab::Layers,
+            selection: Selection::None,
+            drag: DragState::None,
+            current_stroke: None,
+            shape_start: None,
+            shape_end: Pos2::ZERO,
+            last_page: Pos2::ZERO,
+            resize_orig: None,
+            status: "READY // DEMO PAGE LOADED".to_string(),
+            project_path: "export/project.solemn.json".to_string(),
+            export_path: "export/solemn4d.svg".to_string(),
+            show_file: false,
+            job_tx,
+            job_rx,
+            server: None,
+            server_url: String::new(),
+            server_port: 7331,
+            canvas_rect: Rect::NOTHING,
+            mcp_log: Vec::new(),
+            ctx: cc.egui_ctx.clone(),
+        };
+        app.start_server();
+        app
+    }
+
+    // ── MCP server ──────────────────────────────────────────────────
+
+    pub fn start_server(&mut self) {
+        if self.server.is_some() {
+            return;
+        }
+        for port in 7331..=7340u16 {
+            let addr = format!("127.0.0.1:{port}");
+            let ctx = self.ctx.clone();
+            let wake: server::Wake = std::sync::Arc::new(move || ctx.request_repaint());
+            match server::spawn(&addr, self.job_tx.clone(), wake) {
+                Ok(handle) => {
+                    self.server_url = handle.url();
+                    self.server_port = port;
+                    self.server = Some(handle);
+                    self.status = format!("MCP ONLINE // {}", self.server_url);
+                    return;
+                }
+                Err(_) => continue,
+            }
+        }
+        self.status = "MCP FAILED // PORTS 7331-7340 BUSY".to_string();
+    }
+
+    pub fn stop_server(&mut self) {
+        if let Some(mut handle) = self.server.take() {
+            handle.stop();
+            self.status = "MCP OFFLINE".to_string();
         }
     }
 
-    fn run_action(&mut self, action: Action) {
-        match action {
-            Action::Undo => {
-                if self.canvas.undo() {
-                    self.status = format!("UNDO // {} STROKES", self.canvas.len());
-                } else {
-                    self.status = "NOTHING TO UNDO".to_string();
-                }
-            }
-            Action::Clear => {
-                self.canvas.clear();
-                self.status = "CANVAS CLEARED".to_string();
-            }
-            Action::ExportSvg => self.export_svg(),
-            Action::DemoComic => self.export_demo_comic(),
-            Action::SaveProject => self.save_project(),
-            Action::LoadProject => self.load_project(),
-            Action::ThemeToggle => {
-                self.status = "THEME IS LIGHT ONLY".to_string();
-            }
-            Action::AddPanel => {
-                let id = format!("panel-{}", self.page.panels.len() + 1);
-                self.page.panels.push(Panel::new(&id, 100.0, 100.0, 400.0, 300.0));
-                self.status = format!("PANEL ADDED // {}", id);
-            }
-            Action::AddBubble => {
-                let id = format!("bubble-{}", self.page.bubbles.len() + 1);
-                self.page.bubbles.push(Bubble::new(&id, "TEXT"));
-                self.status = format!("BUBBLE ADDED // {}", id);
-            }
-            Action::AddSFX => {
-                let id = format!("sfx-{}", self.page.sound_effects.len() + 1);
-                self.page.sound_effects.push(SoundEffect::new("BANG"));
-                self.status = format!("SFX ADDED // {}", id);
-            }
-            Action::AddLayer => {
-                let id = format!("layer-{}", self.page.layers.len() + 1);
-                self.page.layers.push(Layer::new(&id, &format!("Layer {}", self.page.layers.len() + 1)));
-                self.selected_layer_id = Some(id.clone());
-                self.status = format!("LAYER ADDED // {}", id);
-            }
-            Action::ReloadLibrary => {
-                match AssetLibrary::load("assets/library.json") {
-                    Ok(lib) => {
-                        self.library = lib;
-                        self.status = format!("LIBRARY // {} NODES", self.library.all_len());
+    pub fn pump_jobs(&mut self) {
+        loop {
+            match self.job_rx.try_recv() {
+                Ok(job) => {
+                    let name = job.name.clone();
+                    let result = command::dispatch(&mut self.doc, &job.name, &job.args);
+                    if name != "get_scene" {
+                        let ok = result
+                            .get("ok")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        self.status = if ok {
+                            format!("MCP // {name} OK")
+                        } else {
+                            format!("MCP // {name} FAILED")
+                        };
+                        self.push_log(format!("{name} {}", if ok { "ok" } else { "failed" }));
                     }
-                    Err(err) => self.status = format!("LOAD FAILED // {err}"),
+                    let _ = job.reply.send(result);
                 }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             }
         }
     }
 
-    fn export_svg(&mut self) {
-        let width = self.page.width.max(1.0);
-        let height = self.page.height.max(1.0);
-        let svg = self.page.to_svg(width, height, "#ffffff");
-        let dir = std::path::Path::new("export");
-        if let Err(err) = fs::create_dir_all(dir) {
-            self.status = format!("EXPORT FAILED // {err}");
-            return;
-        }
-        let path = dir.join("solemn4d.svg");
-        match fs::write(&path, svg) {
-            Ok(()) => self.status = format!("EXPORTED // {}", path.display()),
-            Err(err) => self.status = format!("EXPORT FAILED // {err}"),
+    pub fn push_log(&mut self, line: String) {
+        self.mcp_log.push(line);
+        if self.mcp_log.len() > 40 {
+            self.mcp_log.remove(0);
         }
     }
 
-    fn export_demo_comic(&mut self) {
-        let mut page = Page::new(1080.0, 720.0);
+    // ── history ─────────────────────────────────────────────────────
 
-        page.panels.push(Panel::new("panel-1", 32.0, 32.0, 496.0, 300.0));
-        page.panels.push(Panel::new("panel-2", 552.0, 32.0, 496.0, 300.0));
-        page.panels.push(Panel::new("panel-3", 32.0, 356.0, 496.0, 332.0));
-        page.panels.push(Panel::new("panel-4", 552.0, 356.0, 496.0, 332.0));
-
-        let mut narration = Bubble::new("bubble-1", "SECTOR 4 IS QUIET TONIGHT.");
-        narration.x = 56.0;
-        narration.y = 56.0;
-        narration.width = 320.0;
-        narration.height = 92.0;
-        narration.tail_x = 110.0;
-        narration.tail_y = 178.0;
-        page.bubbles.push(narration);
-
-        let mut shout = Bubble::new("bubble-2", "WHO'S THERE?");
-        shout.shape = BubbleShape::Shout;
-        shout.x = 580.0;
-        shout.y = 70.0;
-        shout.width = 250.0;
-        shout.height = 96.0;
-        shout.tail_x = 660.0;
-        shout.tail_y = 186.0;
-        page.bubbles.push(shout);
-
-        let svg = page.to_svg(1080.0, 720.0, "#ffffff");
-        let dir = std::path::Path::new("export");
-        if let Err(err) = fs::create_dir_all(dir) {
-            self.status = format!("DEMO FAILED // {err}");
-            return;
-        }
-        let path = dir.join("demo-comic.svg");
-        match fs::write(&path, svg) {
-            Ok(()) => {
-                self.page = page;
-                self.status = format!("DEMO // {}", path.display());
-            }
-            Err(err) => self.status = format!("DEMO FAILED // {err}"),
+    pub fn undo(&mut self) {
+        if self.doc.undo() {
+            self.selection = Selection::None;
+            self.status = "UNDO".to_string();
+        } else {
+            self.status = "NOTHING TO UNDO".to_string();
         }
     }
 
-    fn save_project(&mut self) {
-        let mut project = Project::new("SOLEMN4D");
-        project.canvas = self.canvas.clone();
-        project.page = self.page.clone();
-        project.library = self.library.clone();
+    pub fn redo(&mut self) {
+        if self.doc.redo() {
+            self.selection = Selection::None;
+            self.status = "REDO".to_string();
+        } else {
+            self.status = "NOTHING TO REDO".to_string();
+        }
+    }
 
-        match project.save("export/project.solemn.json") {
-            Ok(()) => {
-                self.status = "PROJECT SAVED".to_string();
+    // ── file actions ────────────────────────────────────────────────
+
+    pub fn new_doc(&mut self) {
+        self.doc = Document::with_library("UNTITLED", self.library.clone());
+        self.selection = Selection::None;
+        self.centered = false;
+        self.status = "NEW PAGE".to_string();
+    }
+
+    pub fn open_project(&mut self) {
+        match Document::load(&self.project_path) {
+            Ok(doc) => {
+                self.doc = doc;
+                self.library = self.doc.library.clone();
+                self.selection = Selection::None;
+                self.centered = false;
+                self.status = format!("OPENED // {}", self.project_path);
             }
+            Err(err) => self.status = format!("OPEN FAILED // {err}"),
+        }
+    }
+
+    pub fn save_project(&mut self) {
+        match self.doc.save(&self.project_path) {
+            Ok(()) => self.status = format!("SAVED // {}", self.project_path),
             Err(err) => self.status = format!("SAVE FAILED // {err}"),
         }
     }
 
-    fn load_project(&mut self) {
-        match Project::load("export/project.solemn.json") {
-            Ok(project) => {
-                self.canvas = project.canvas;
-                self.page = project.page;
-                self.library = project.library;
-                self.status = format!("PROJECT LOADED // {} STROKES", self.canvas.len());
-            }
-            Err(err) => self.status = format!("LOAD FAILED // {err}"),
+    pub fn export_svg(&mut self) {
+        match self.doc.export_svg(&self.export_path) {
+            Ok(()) => self.status = format!("EXPORTED // {}", self.export_path),
+            Err(err) => self.status = format!("EXPORT FAILED // {err}"),
         }
     }
 
-    fn draw_hud_bar(&self, ctx: &egui::Context, response: &egui::Response, painter: &egui::Painter) -> Option<Action> {
-        let bar_height = 70.0;
-        let screen_rect = ctx.screen_rect();
-        let bar_rect = egui::Rect::from_min_size(
-            egui::pos2(0.0, screen_rect.bottom() - bar_height),
-            egui::vec2(screen_rect.width(), bar_height),
-        );
+    pub fn load_demo(&mut self) {
+        self.doc = demo_document();
+        self.library = self.doc.library.clone();
+        self.selection = Selection::None;
+        self.centered = false;
+        self.status = "DEMO PAGE LOADED".to_string();
+    }
 
-        painter.rect_filled(bar_rect, 0.0, theme::PANEL);
-        theme::hud_corner(&painter, bar_rect.shrink(4.0), 24.0, theme::PRIMARY_RED_DIM);
+    // ── geometry ────────────────────────────────────────────────────
 
-        let mid_y = bar_rect.center().y;
-        let line = egui::Stroke::new(1.0_f32, theme::PRIMARY_RED_DIM);
-        painter.line_segment(
-            [egui::pos2(bar_rect.left() + 20.0, mid_y), egui::pos2(bar_rect.right() - 20.0, mid_y)],
-            line,
-        );
+    pub fn page_origin(&self) -> Pos2 {
+        self.canvas_rect.min + self.pan
+    }
 
-        painter.text(
-            bar_rect.left_top() + egui::vec2(24.0, 14.0),
-            egui::Align2::LEFT_TOP,
-            "SOLEMN4D".to_string(),
-            FontId::new(22.0, egui::FontFamily::Monospace),
-            theme::PRIMARY_RED,
-        );
-        painter.text(
-            bar_rect.left_top() + egui::vec2(24.0, 38.0),
-            egui::Align2::LEFT_TOP,
-            "// COMIC STUDIO".to_string(),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::MUTED,
-        );
+    pub fn page_to_screen(&self, p: Pos2) -> Pos2 {
+        let origin = self.page_origin();
+        egui::pos2(
+            origin.x + p.x * self.zoom,
+            origin.y + p.y * self.zoom,
+        )
+    }
 
-        let btn_w = 110.0;
-        let btn_h = 36.0;
-        let btn_y = bar_rect.center().y - btn_h / 2.0;
-        let mut btn_x = bar_rect.left() + 280.0;
-        let mut clicked: Option<Action> = None;
+    pub fn screen_to_page(&self, p: Pos2) -> Pos2 {
+        let origin = self.page_origin();
+        egui::pos2(
+            (p.x - origin.x) / self.zoom,
+            (p.y - origin.y) / self.zoom,
+        )
+    }
 
-        let buttons = [
-            ("UNDO", Action::Undo),
-            ("CLEAR", Action::Clear),
-            ("EXPORT", Action::ExportSvg),
-            ("DEMO", Action::DemoComic),
-            ("SAVE", Action::SaveProject),
-            ("LOAD", Action::LoadProject),
-            ("MODE", Action::ThemeToggle),
+    pub fn page_rect(&self) -> Rect {
+        Rect::from_min_size(
+            self.page_origin(),
+            egui::vec2(
+                self.doc.page.width * self.zoom,
+                self.doc.page.height * self.zoom,
+            ),
+        )
+    }
+
+    pub fn fit_page(&mut self) {
+        if self.canvas_rect == Rect::NOTHING {
+            return;
+        }
+        let w = self.doc.page.width.max(1.0);
+        let h = self.doc.page.height.max(1.0);
+        let fit_x = (self.canvas_rect.width() - 80.0) / w;
+        let fit_y = (self.canvas_rect.height() - 80.0) / h;
+        self.zoom = fit_x.min(fit_y).clamp(0.05, 4.0);
+        let size = egui::vec2(w * self.zoom, h * self.zoom);
+        self.pan = (self.canvas_rect.size() - size) * 0.5;
+        self.centered = true;
+        self.status = format!("FIT // {:.0}%", self.zoom * 100.0);
+    }
+
+    // ── selection ───────────────────────────────────────────────────
+
+    pub fn selection_rect(&self) -> Option<Rect> {
+        match self.selection {
+            Selection::Panel(i) => self.doc.page.panels.get(i).map(|p| {
+                Rect::from_min_size(
+                    egui::pos2(p.x, p.y),
+                    egui::vec2(p.width.max(1.0), p.height.max(1.0)),
+                )
+            }),
+            Selection::Bubble(i) => self.doc.page.bubbles.get(i).map(|b| {
+                Rect::from_min_size(
+                    egui::pos2(b.x, b.y),
+                    egui::vec2(b.width.max(1.0), b.height.max(1.0)),
+                )
+            }),
+            Selection::Sfx(i) => self.doc.page.sound_effects.get(i).map(sfx_rect),
+            Selection::Text(li, ti) => self
+                .doc
+                .page
+                .layers
+                .get(li)
+                .and_then(|l| l.texts.get(ti))
+                .map(text_rect),
+            Selection::None => None,
+        }
+    }
+
+    pub fn hit_test(&self, p: Pos2) -> Selection {
+        for (li, layer) in self.doc.page.layers.iter().enumerate().rev() {
+            if !layer.visible {
+                continue;
+            }
+            for (ti, text) in layer.texts.iter().enumerate().rev() {
+                if text.visible && text_rect(text).expand(2.0).contains(p) {
+                    return Selection::Text(li, ti);
+                }
+            }
+        }
+        for (i, sfx) in self.doc.page.sound_effects.iter().enumerate().rev() {
+            if sfx.visible && sfx_rect(sfx).contains(p) {
+                return Selection::Sfx(i);
+            }
+        }
+        for (i, bubble) in self.doc.page.bubbles.iter().enumerate().rev() {
+            if bubble.visible && bubble_rect(bubble).contains(p) {
+                return Selection::Bubble(i);
+            }
+        }
+        for (i, panel) in self.doc.page.panels.iter().enumerate().rev() {
+            if panel.visible && panel_rect(panel).contains(p) {
+                return Selection::Panel(i);
+            }
+        }
+        Selection::None
+    }
+
+    pub fn move_selection(&mut self, dx: f32, dy: f32) {
+        match self.selection {
+            Selection::Panel(i) => {
+                if let Some(p) = self.doc.page.panels.get_mut(i) {
+                    p.x += dx;
+                    p.y += dy;
+                }
+            }
+            Selection::Bubble(i) => {
+                if let Some(b) = self.doc.page.bubbles.get_mut(i) {
+                    b.x += dx;
+                    b.y += dy;
+                    b.tail_x += dx;
+                    b.tail_y += dy;
+                }
+            }
+            Selection::Sfx(i) => {
+                if let Some(s) = self.doc.page.sound_effects.get_mut(i) {
+                    s.x += dx;
+                    s.y += dy;
+                }
+            }
+            Selection::Text(li, ti) => {
+                if let Some(layer) = self.doc.page.layers.get_mut(li) {
+                    if let Some(t) = layer.texts.get_mut(ti) {
+                        t.x += dx;
+                        t.y += dy;
+                    }
+                }
+            }
+            Selection::None => {}
+        }
+    }
+
+    pub fn set_selection_rect(&mut self, rect: Rect) {
+        let min_x = rect.min.x.min(rect.max.x);
+        let min_y = rect.min.y.min(rect.max.y);
+        let width = (rect.max.x - rect.min.x).abs().max(12.0);
+        let height = (rect.max.y - rect.min.y).abs().max(12.0);
+        match self.selection {
+            Selection::Panel(i) => {
+                if let Some(p) = self.doc.page.panels.get_mut(i) {
+                    p.x = min_x;
+                    p.y = min_y;
+                    p.width = width;
+                    p.height = height;
+                }
+            }
+            Selection::Bubble(i) => {
+                if let Some(b) = self.doc.page.bubbles.get_mut(i) {
+                    b.x = min_x;
+                    b.y = min_y;
+                    b.width = width;
+                    b.height = height;
+                    b.tail_x = min_x + width * 0.4;
+                    b.tail_y = min_y + height + 34.0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn delete_selection(&mut self) {
+        match self.selection {
+            Selection::Panel(i) => {
+                if i < self.doc.page.panels.len() {
+                    self.doc.begin_undo();
+                    self.doc.page.panels.remove(i);
+                }
+            }
+            Selection::Bubble(i) => {
+                if i < self.doc.page.bubbles.len() {
+                    self.doc.begin_undo();
+                    self.doc.page.bubbles.remove(i);
+                }
+            }
+            Selection::Sfx(i) => {
+                if i < self.doc.page.sound_effects.len() {
+                    self.doc.begin_undo();
+                    self.doc.page.sound_effects.remove(i);
+                }
+            }
+            Selection::Text(li, ti) => {
+                if let Some(layer) = self.doc.page.layers.get(li) {
+                    if ti < layer.texts.len() {
+                        self.doc.begin_undo();
+                        if let Some(layer) = self.doc.page.layers.get_mut(li) {
+                            layer.texts.remove(ti);
+                        }
+                    }
+                }
+            }
+            Selection::None => {}
+        }
+        self.selection = Selection::None;
+        self.status = "DELETED".to_string();
+    }
+
+    // ── shortcuts ───────────────────────────────────────────────────
+
+    pub fn shortcuts(&mut self, ctx: &egui::Context) {
+        let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let shift = ctx.input(|i| i.modifiers.shift);
+
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+            if shift {
+                self.redo();
+            } else {
+                self.undo();
+            }
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::Y)) {
+            self.redo();
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::S)) {
+            self.save_project();
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::E)) {
+            self.export_svg();
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::O)) {
+            self.open_project();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !ctx.wants_keyboard_input() {
+            self.delete_selection();
+        }
+
+        if !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+                self.tool = Tool::Select;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::B)) {
+                self.tool = Tool::Pen;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::E)) && !ctrl {
+                self.tool = Tool::Eraser;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::L)) {
+                self.tool = Tool::Line;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::R)) {
+                self.tool = Tool::Rect;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::O)) && !ctrl {
+                self.tool = Tool::Ellipse;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::T)) {
+                self.tool = Tool::Text;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::H)) {
+                self.tool = Tool::Pan;
+            }
+        }
+    }
+
+    // ── agent showcase ──────────────────────────────────────────────
+
+    pub fn run_agent_demo(&mut self) {
+        use serde_json::json;
+
+        let id = self.doc.add_layer(Some("AGENT INK".to_string()));
+        let _ = self.doc.set_active_layer(&id);
+
+        let commands: Vec<(&str, serde_json::Value)> = vec![
+            ("draw_line", json!({"x1": 50.0, "y1": 618.0, "x2": 1030.0, "y2": 618.0, "color": [0.07,0.09,0.12,1.0], "width": 3.0})),
+            ("draw_rect", json!({"x": 90.0, "y": 420.0, "w": 130.0, "h": 198.0, "filled": true, "fill": [0.82,0.85,0.88,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
+            ("draw_rect", json!({"x": 240.0, "y": 360.0, "w": 120.0, "h": 258.0, "filled": true, "fill": [0.90,0.92,0.94,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
+            ("draw_rect", json!({"x": 380.0, "y": 460.0, "w": 150.0, "h": 158.0, "filled": true, "fill": [0.76,0.80,0.84,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
+            ("draw_rect", json!({"x": 550.0, "y": 400.0, "w": 110.0, "h": 218.0, "filled": true, "fill": [0.86,0.88,0.90,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
+            ("draw_rect", json!({"x": 690.0, "y": 330.0, "w": 150.0, "h": 288.0, "filled": true, "fill": [0.72,0.76,0.80,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
+            ("draw_rect", json!({"x": 870.0, "y": 480.0, "w": 120.0, "h": 138.0, "filled": true, "fill": [0.88,0.90,0.92,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
+            ("draw_ellipse", json!({"x": 840.0, "y": 90.0, "w": 130.0, "h": 130.0, "filled": true, "fill": [0.98,0.90,0.78,1.0], "color": [0.86,0.15,0.15,1.0], "width": 2.0})),
+            ("draw_stroke", json!({"points": [[120,380],[200,340],[260,360],[320,320]], "color": [0.07,0.09,0.12,1.0], "width": 2.0, "brush": "pencil"})),
+            ("draw_stroke", json!({"points": [[700,120],[760,170],[820,140],[880,200]], "color": [0.86,0.15,0.15,1.0], "width": 3.0, "brush": "marker"})),
+            ("add_text", json!({"x": 70.0, "y": 80.0, "text": "NIGHT SHIFT", "size": 46.0, "color": [0.07,0.09,0.12,1.0]})),
+            ("add_bubble", json!({"x": 120.0, "y": 170.0, "w": 300.0, "h": 92.0, "text": "THE CITY NEVER SLEEPS.", "shape": "round"})),
+            ("add_sfx", json!({"x": 640.0, "y": 210.0, "text": "SKREEE", "scale": 2.6, "rotation": -9.0, "color": [0.86,0.15,0.15,1.0]})),
         ];
 
-        for (label, action) in buttons.iter() {
-            let btn_rect = egui::Rect::from_min_size(
-                egui::pos2(btn_x, btn_y),
-                egui::vec2(btn_w, btn_h),
-            );
-            let hovered = response.hover_pos().map_or(false, |p| btn_rect.contains(p));
-            let active = matches!(action, Action::ThemeToggle);
-
-            theme::hud_button(&painter, btn_rect, hovered || active);
-
-            let text_color = if hovered || active { theme::PRIMARY_RED } else { theme::TEXT };
-            painter.text(
-                btn_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                label.to_string(),
-                FontId::new(12.0, egui::FontFamily::Monospace),
-                text_color,
-            );
-
-            if hovered && response.drag_stopped() {
-                clicked = Some(action.clone());
+        let mut ok = 0;
+        for (name, args) in commands {
+            if command::apply(&mut self.doc, name, &args).is_ok() {
+                ok += 1;
             }
-
-            btn_x += btn_w + 14.0;
         }
-
-        painter.text(
-            bar_rect.right_bottom() - egui::vec2(24.0, 28.0),
-            egui::Align2::RIGHT_BOTTOM,
-            self.status.clone(),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::TEXT,
-        );
-        painter.text(
-            bar_rect.right_bottom() - egui::vec2(24.0, 12.0),
-            egui::Align2::RIGHT_BOTTOM,
-            "LIGHT MODE".to_string(),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::MUTED,
-        );
-
-        painter.text(
-            bar_rect.left_top() + egui::vec2(300.0, 28.0),
-            egui::Align2::LEFT_TOP,
-            format!("STROKES {:03}", self.canvas.len()),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::PRIMARY_RED_DIM,
-        );
-        painter.text(
-            bar_rect.left_top() + egui::vec2(300.0, 12.0),
-            egui::Align2::LEFT_TOP,
-            format!("ZOOM {:.0}x", self.zoom * 100.0),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::MUTED,
-        );
-
-        clicked
-    }
-
-    fn draw_tool_strip(&self, ctx: &egui::Context, painter: &egui::Painter) {
-        let strip_width = 160.0;
-        let strip_rect = egui::Rect::from_min_size(
-            egui::pos2(0.0, 70.0),
-            egui::vec2(strip_width, ctx.screen_rect().height() - 130.0),
-        );
-
-        painter.rect_filled(strip_rect, 0.0, theme::PANEL);
-        theme::hud_corner(&painter, strip_rect.shrink(4.0), 20.0, theme::PRIMARY_RED_DIM);
-
-        painter.text(
-            strip_rect.left_top() + egui::vec2(12.0, 14.0),
-            egui::Align2::LEFT_TOP,
-            "TOOLS".to_string(),
-            FontId::new(12.0, egui::FontFamily::Monospace),
-            theme::PRIMARY_RED,
-        );
-
-        let tabs = [("DRAW", ToolTab::Draw), ("PANELS", ToolTab::Panels), ("BUBBLES", ToolTab::Bubbles), ("SFX", ToolTab::SFX), ("AI", ToolTab::Ai)];
-        let mut y = 40.0;
-        for (label, tab) in tabs.iter() {
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + y),
-                egui::vec2(strip_width - 24.0, 32.0),
-            );
-            let hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| rect.contains(p));
-            let active = self.tab == *tab;
-            theme::hud_button(&painter, rect, hovered || active);
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                label.to_string(),
-                FontId::new(11.0, egui::FontFamily::Monospace),
-                if hovered || active { theme::PRIMARY_RED } else { theme::TEXT },
-            );
-            y += 38.0;
-        }
-
-        y += 12.0;
-
-        painter.text(
-            strip_rect.left_top() + egui::vec2(12.0, y),
-            egui::Align2::LEFT_TOP,
-            "BRUSH".to_string(),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::MUTED,
-        );
-        y += 20.0;
-
-        for brush in BrushType::ALL {
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + y),
-                egui::vec2(strip_width - 24.0, 32.0),
-            );
-            let hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| rect.contains(p));
-            let active = self.brush == brush;
-            theme::hud_button(&painter, rect, hovered || active);
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                brush.label().to_string(),
-                FontId::new(11.0, egui::FontFamily::Monospace),
-                if hovered || active { theme::PRIMARY_RED } else { theme::TEXT },
-            );
-            y += 28.0;
-        }
-
-        y += 12.0;
-
-        painter.text(
-            strip_rect.left_top() + egui::vec2(12.0, y),
-            egui::Align2::LEFT_TOP,
-            "WIDTH".to_string(),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::MUTED,
-        );
-        y += 20.0;
-
-        let width_rect = egui::Rect::from_min_size(
-            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + y),
-            egui::vec2(strip_width - 24.0, 32.0),
-        );
-        let hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| width_rect.contains(p));
-        theme::hud_button(&painter, width_rect, hovered);
-        painter.text(
-            width_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("WIDTH {:.1}", self.width),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::TEXT,
-        );
-        y += 40.0;
-
-        painter.text(
-            strip_rect.left_top() + egui::vec2(12.0, y),
-            egui::Align2::LEFT_TOP,
-            "GRID".to_string(),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::MUTED,
-        );
-        y += 16.0;
-        let grid_rect = egui::Rect::from_min_size(
-            egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + y),
-            egui::vec2(strip_width - 24.0, 32.0),
-        );
-        let grid_hovered = ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| grid_rect.contains(p));
-        theme::hud_button(&painter, grid_rect, self.show_grid || grid_hovered);
-        painter.text(
-            grid_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "GRID".to_string(),
-            FontId::new(11.0, egui::FontFamily::Monospace),
-            if grid_hovered { theme::PRIMARY_RED } else { theme::TEXT },
-        );
+        self.selection = Selection::None;
+        self.right_tab = RightTab::Ai;
+        self.status = format!("AGENT DEMO // {ok} COMMANDS APPLIED");
+        self.push_log(format!("agent demo: {ok} commands"));
     }
 }
 
-impl eframe::App for SolemnApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| {
-            i.key_pressed(egui::Key::Z) && (i.modifiers.ctrl || i.modifiers.command)
-        }) {
-            self.action = Some(Action::Undo);
-        }
+// ── colour helpers ──────────────────────────────────────────────────
 
-        // --- BUBBLE TEXT EDITING ---
-        if self.selected_bubble_id.is_some() && self.is_text_editing {
-            if let Some(bubble) = self.page.bubbles.iter_mut().find(|b| {
-                b.id == *self.selected_bubble_id.as_ref().unwrap()
-            }) {
-                egui::Window::new("EDIT TEXT")
-                    .title_bar(false)
-                    .resizable(false)
-                    .movable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                    .frame(egui::Frame::none().fill(theme::PANEL))
-                    .show(ctx, |ui| {
-                        ui.label(RichText::new("EDIT BUBBLE TEXT").small().color(theme::PRIMARY_RED));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut bubble.text)
-                                .desired_width(400.0),
-                        );
-                        if ui.button("DONE").clicked() {
-                            self.is_text_editing = false;
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.is_text_editing = false;
-                        }
-                    });
-            }
-        }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(theme::BG))
-            .show(ctx, |ui| {
-                let desired = ui.available_size();
-                let (response, painter) =
-                    ui.allocate_painter(desired, Sense::click_and_drag());
-                let rect = response.rect;
-                self.canvas_size = rect.size();
-
-                let canvas_bg = theme::canvas_bg();
-                let grid_color = theme::grid();
-                let cross_color = theme::cross_color();
-
-                painter.rect_filled(rect, egui::Rounding::same(0.0), canvas_bg);
-
-                theme::hud_corner(&painter, rect.shrink(4.0), 30.0, theme::PRIMARY_RED_DIM);
-                theme::draw_tech_lines(&painter, rect, theme::scanline_color(), theme::scanline_spacing());
-
-                if self.show_grid {
-                    ui::draw_grid(&painter, rect, 32.0, grid_color);
-                }
-
-                if let Some(pos) = response.hover_pos() {
-                    let cross = egui::Stroke::new(1.0_f32, cross_color);
-                    painter.line_segment(
-                        [egui::pos2(pos.x, rect.top()), egui::pos2(pos.x, rect.bottom())],
-                        cross,
-                    );
-                    painter.line_segment(
-                        [egui::pos2(rect.left(), pos.y), egui::pos2(rect.right(), pos.y)],
-                        cross,
-                    );
-                }
-
-                for stroke in self
-                    .canvas
-                    .strokes
-                    .iter()
-                    .chain(self.current_stroke.iter())
-                {
-                    let points: Vec<Pos2> = stroke
-                        .points
-                        .iter()
-                        .map(|p| egui::pos2(p.x * self.zoom + self.pan.x, p.y * self.zoom + self.pan.y))
-                        .collect();
-                    if points.len() < 2 {
-                        continue;
-                    }
-                    let stroke_width = match self.brush {
-                        BrushType::Ink => stroke.width,
-                        BrushType::Pencil => stroke.width * 0.6,
-                        BrushType::Marker => stroke.width * 1.4,
-                        BrushType::Airbrush => stroke.width * 0.8,
-                    };
-                    painter.add(egui::Shape::line(
-                        points,
-                        egui::Stroke::new(stroke.width.max(0.5), color_from_array(stroke.color)),
-                    ));
-                }
-
-                if response.drag_started() {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        let local_pos = egui::pos2(pos.x - self.pan.x, pos.y - self.pan.y) / self.zoom;
-                        let mut stroke =
-                            InkStroke::new(color_to_array(self.color), self.width, self.brush);
-                        stroke.push(Point::new(local_pos.x, local_pos.y));
-                        self.current_stroke = Some(stroke);
-                    }
-                }
-
-                if response.dragged() {
-                    if let (Some(pos), Some(stroke)) =
-                        (response.interact_pointer_pos(), self.current_stroke.as_mut())
-                    {
-                        let local_pos = egui::pos2(pos.x - self.pan.x, pos.y - self.pan.y) / self.zoom;
-                        let point = Point::new(local_pos.x, local_pos.y);
-                        let should_push = stroke.points.last().map_or(true, |last| {
-                            (last.x - point.x).abs() + (last.y - point.y).abs() > 0.75
-                        });
-                        if should_push {
-                            stroke.push(point);
-                        }
-                    }
-                }
-
-                if response.drag_stopped() {
-                    if let Some(stroke) = self.current_stroke.take() {
-                        if stroke.points.len() > 1 {
-                            self.canvas.add_stroke(stroke);
-                            self.status = format!("STROKE // {} TOTAL", self.canvas.len());
-                        }
-                    }
-                }
-
-                if let Some(pos) = response.interact_pointer_pos() {
-                    let local_click_pos = egui::pos2(pos.x - self.pan.x, pos.y - self.pan.y) / self.zoom;
-                    let mut selected_panel_id = None;
-                    let mut selected_bubble_id = None;
-                    let mut selected_sfx_id = None;
-
-                    for panel in &self.page.panels {
-                        let panel_rect = egui::Rect::from_min_size(
-                            egui::pos2(panel.x, panel.y),
-                            egui::vec2(panel.width, panel.height),
-                        );
-                        if panel_rect.contains(local_click_pos) {
-                            selected_panel_id = Some(panel.id.clone());
-                            break;
-                        }
-                    }
-
-                    if selected_panel_id.is_none() {
-                        for bubble in &self.page.bubbles {
-                            let bubble_rect = egui::Rect::from_min_size(
-                                egui::pos2(bubble.x, bubble.y),
-                                egui::vec2(bubble.width, bubble.height),
-                            );
-                            if bubble_rect.contains(local_click_pos) {
-                                selected_bubble_id = Some(bubble.id.clone());
-                                if !self.is_text_editing {
-                                    self.is_text_editing = true;
-                                }
-                                break;
-                            }
-                        }
-                    }
-
-                    if selected_panel_id.is_none() && selected_bubble_id.is_none() {
-                        for sfx in &self.page.sound_effects {
-                            let sfx_rect = egui::Rect::from_min_size(
-                                egui::pos2(sfx.x, sfx.y),
-                                egui::vec2(60.0 * sfx.scale, 40.0 * sfx.scale),
-                            );
-                            if sfx_rect.contains(local_click_pos) {
-                                selected_sfx_id = Some(sfx.text.clone());
-                                break;
-                            }
-                        }
-                    }
-
-                    self.selected_panel_id = selected_panel_id;
-                    self.selected_bubble_id = selected_bubble_id;
-                    self.selected_sfx_id = selected_sfx_id;
-                }
-
-                if self.selected_panel_id.is_some() {
-                    if let Some(panel) = self
-                        .page
-                        .panels
-                        .iter()
-                        .find(|p| p.id == *self.selected_panel_id.as_ref().unwrap())
-                    {
-                        let panel_rect = egui::Rect::from_min_size(
-                            egui::pos2(panel.x, panel.y),
-                            egui::vec2(panel.width, panel.height),
-                        );
-                        painter.rect_stroke(
-                            panel_rect,
-                            2.0,
-                            egui::Stroke::new(2.0_f32, theme::PRIMARY_RED),
-                        );
-                    }
-                } else if self.selected_bubble_id.is_some() {
-                    if let Some(bubble) = self
-                        .page
-                        .bubbles
-                        .iter()
-                        .find(|b| b.id == *self.selected_bubble_id.as_ref().unwrap())
-                    {
-                        let bubble_rect = egui::Rect::from_min_size(
-                            egui::pos2(bubble.x, bubble.y),
-                            egui::vec2(bubble.width, bubble.height),
-                        );
-                        painter.rect_stroke(
-                            bubble_rect,
-                            2.0,
-                            egui::Stroke::new(2.0_f32, theme::PRIMARY_RED),
-                        );
-                    }
-                }
-
-                let hud_action = self.draw_hud_bar(ctx, &response, &painter);
-                if let Some(action) = hud_action {
-                    self.action = Some(action);
-                }
-            });
-
-        let strip_width = 160.0;
-        let screen_rect = ctx.screen_rect();
-        let strip_rect = egui::Rect::from_min_size(
-            egui::pos2(0.0, 70.0),
-            egui::vec2(strip_width, screen_rect.height() - 130.0),
-        );
-        egui::Window::new("tool_strip")
-            .title_bar(false)
-            .resizable(false)
-            .movable(false)
-            .anchor(egui::Align2::LEFT_TOP, egui::vec2(0.0, 70.0))
-            .frame(egui::Frame::none())
-            .fixed_size(egui::vec2(strip_width, screen_rect.height() - 130.0))
-            .show(ctx, |ui| {
-                let desired = ui.available_size();
-                let (_, painter) = ui.allocate_painter(desired, Sense::hover());
-                self.draw_tool_strip(ctx, &painter);
-            });
-
-        if let Some(action) = self.action.take() {
-            self.run_action(action);
-        }
-    }
-}
-
-fn color_to_array(color: Color32) -> [f32; 4] {
+pub fn color_to_array(color: Color32) -> [f32; 4] {
     [
         color.r() as f32 / 255.0,
         color.g() as f32 / 255.0,
@@ -705,11 +608,68 @@ fn color_to_array(color: Color32) -> [f32; 4] {
     ]
 }
 
-fn color_from_array(color: [f32; 4]) -> Color32 {
+pub fn color_from_array(color: [f32; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(
         (color[0].clamp(0.0, 1.0) * 255.0) as u8,
         (color[1].clamp(0.0, 1.0) * 255.0) as u8,
         (color[2].clamp(0.0, 1.0) * 255.0) as u8,
         (color[3].clamp(0.0, 1.0) * 255.0) as u8,
     )
+}
+
+pub fn scaled_color(color: [f32; 4], opacity: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        (color[0].clamp(0.0, 1.0) * 255.0) as u8,
+        (color[1].clamp(0.0, 1.0) * 255.0) as u8,
+        (color[2].clamp(0.0, 1.0) * 255.0) as u8,
+        (color[3].clamp(0.0, 1.0) * opacity.clamp(0.0, 1.0) * 255.0) as u8,
+    )
+}
+
+pub fn panel_rect(panel: &Panel) -> Rect {
+    Rect::from_min_size(
+        egui::pos2(panel.x, panel.y),
+        egui::vec2(panel.width.max(1.0), panel.height.max(1.0)),
+    )
+}
+
+pub fn bubble_rect(bubble: &Bubble) -> Rect {
+    Rect::from_min_size(
+        egui::pos2(bubble.x, bubble.y),
+        egui::vec2(bubble.width.max(1.0), bubble.height.max(1.0)),
+    )
+}
+
+pub fn sfx_rect(sfx: &SoundEffect) -> Rect {
+    let size = (28.0 * sfx.scale.max(0.25)).max(10.0);
+    let width = size * 0.62 * sfx.text.chars().count().max(1) as f32;
+    Rect::from_min_size(
+        egui::pos2(sfx.x, sfx.y - size * 0.9),
+        egui::vec2(width.max(size), size * 1.25),
+    )
+}
+
+pub fn text_rect(text: &TextItem) -> Rect {
+    let size = text.size.max(1.0);
+    let width = size * 0.62 * text.text.chars().count().max(1) as f32;
+    Rect::from_min_size(
+        egui::pos2(text.x, text.y),
+        egui::vec2(width.max(size), size * 1.25),
+    )
+}
+
+impl eframe::App for SolemnApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump_jobs();
+        self.shortcuts(ctx);
+
+        self.top_bar(ctx);
+        self.bottom_bar(ctx);
+        self.left_panel(ctx);
+        self.right_panel(ctx);
+        self.canvas(ctx);
+        self.file_dialog(ctx);
+
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+    }
 }

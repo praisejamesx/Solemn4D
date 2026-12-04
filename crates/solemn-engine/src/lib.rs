@@ -1,14 +1,19 @@
-//! Solemn4D engine — the core of the Sybil Comic Studio.
+//! Solemn4D engine — the core of the comic studio.
 //!
 //! This crate is UI-agnostic on purpose. The `solemn-app` crate (egui shell)
-//! renders it, and future crates can drive it from a server, a CLI, or WASM.
+//! renders it, the in-app server exposes it to MCP agents, and future crates
+//! can drive it from a CLI or WASM.
 
 pub mod asset;
 pub mod canvas;
 pub mod comic;
-pub mod mcp;
+pub mod command;
+pub mod document;
 pub mod project;
+pub mod server;
 pub mod stroke;
 
+pub use document::{demo_document, Document, Project};
+
 pub const APP_NAME: &str = "Solemn4D";
-pub const APP_TAGLINE: &str = "SYBIL COMIC STUDIO";
+pub const APP_TAGLINE: &str = "COMIC STUDIO";

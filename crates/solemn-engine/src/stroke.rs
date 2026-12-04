@@ -56,6 +56,10 @@ pub struct Stroke {
     pub color: [f32; 4],
     pub width: f32,
     pub brush: BrushType,
+    /// Eraser strokes paint with the paper colour and use a flat cap so they
+    /// can be exported faithfully as vector paths.
+    #[serde(default)]
+    pub erase: bool,
 }
 
 impl Stroke {
@@ -65,7 +69,43 @@ impl Stroke {
             color,
             width,
             brush,
+            erase: false,
         }
+    }
+
+    pub fn eraser(width: f32) -> Self {
+        Self {
+            points: Vec::new(),
+            color: [1.0, 1.0, 1.0, 1.0],
+            width,
+            brush: BrushType::Ink,
+            erase: true,
+        }
+    }
+
+    pub fn from_points(points: Vec<Point>, color: [f32; 4], width: f32, brush: BrushType) -> Self {
+        Self {
+            points,
+            color,
+            width,
+            brush,
+            erase: false,
+        }
+    }
+
+    pub fn bounds(&self) -> Option<(f32, f32, f32, f32)> {
+        let first = self.points.first()?;
+        let mut min_x = first.x;
+        let mut min_y = first.y;
+        let mut max_x = first.x;
+        let mut max_y = first.y;
+        for p in &self.points {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        Some((min_x, min_y, max_x - min_x, max_y - min_y))
     }
 
     pub fn push(&mut self, point: Point) {

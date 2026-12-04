@@ -1,134 +1,79 @@
-# SOLEMN4D // SYBIL COMIC STUDIO
+# Solemn4D
 
-A high-performance, AI-collaborative comic and animation studio.  
-Built in **Rust** with a **Sybil System** visual language: graphite darkness, cyan holo-lines, and instrument-panel precision.
+Solemn4D is a Rust comic/drawing studio built to be **fully operable by AI agents**. It runs native vector tools (strokes, shapes, panels, bubbles, text, layers, SFX) through an in-process MCP server — no image generation, no text-to-image. Agents draw on the live document and get back real, structured results.
 
-> **Status:** early scaffold — first working canvas, Sybil theme, asset matrix, MCP bridge stub, and SVG export.
+## Design
 
----
+- **Light theme only**: paper-white canvas, red `#DC2626` accents, ink `#111827` strokes, monospace instrumentation type. No dark theme, no neon cyan.
+- **Shell**: `eframe`/`egui` 0.27.2. Crates: `solemn-engine` (document, commands, MCP/HTTP server) + `solemn-app` (UI shell).
+- **Threading**: the UI thread owns the document. The MCP server never touches the document directly — it forwards tool calls over a `Job { name, args, reply }` channel and the UI thread applies them and replies with the real result.
+- **Minimal dependencies**: native `std::net` HTTP/MCP server. No `reqwest`, `tiny_http`, or `rfd`.
 
-## What’s in this drop
-
-- **Rust workspace** with a UI-agnostic engine crate and an `eframe`/`egui` app shell.
-- **Sybil-themed UI**: dark graphite panels, neon cyan instrumentation, grid overlay, corner brackets, monospace typography.
-- **Working canvas**:
-  - Drag to draw with vector strokes.
-  - Brush families: Ink, Pencil, Marker, Airbrush.
-  - Adjustable width and color.
-  - Undo/redo (Ctrl+Z) and purge.
-  - Grid overlay, scanline veil, and light-canvas (paper) mode.
-  - SVG export to `export/solemn4d.svg`.
-- **Comic page renderer**: panels, speech bubbles, tails, lettering, and SFX rendered to SVG.
-- **DEMO COMIC** button: generates a 4-panel sample page to `export/demo-comic.svg`.
-- **Project save/load**: canvas, page, and asset library persist to `export/project.solemn.json`.
-- **Asset Matrix** (left panel): characters, backgrounds, speech bubbles, and sound effects loaded from `assets/library.json`, with search.
-- **Tool Matrix** (right panel): brush controls, bubble/SFX placement stubs, and MCP bridge tools (pose guide, style transfer, bubble layout, consistency check).
-- **MCP client**: model-agnostic JSON bridge; connect any MCP-compatible provider.
-- **Architecture decision record**: `docs/ARCHITECTURE.md`.
-
----
-
-## Run it
+## Build
 
 ```powershell
-cd solemn4d
+cargo build -p solemn-app
 cargo run -p solemn-app
 ```
 
-Requirements: Rust toolchain (stable), a GPU with OpenGL/Vulkan/DX12 support.
+Toolchain: `stable-x86_64-pc-windows-gnu` (pinned in `rust-toolchain.toml`). The app launches an MCP server on the first free port in `7331..=7340` and opens a 1500×940 window (min 1180×720). The demo opens as a noir 4-panel page; `New` creates a blank page.
 
-> If `cargo` is not installed: https://rustup.rs
+### Windows: GNU assembler requirement
 
-### Windows toolchain note
+The `windows-sys` crate builds import libraries with GNU `dlltool`, which shells out to the `as` assembler. The rustup `rust-mingw` component ships `dlltool` but not `as` on some installations, which breaks the build. If `cargo build` fails while building `windows-sys`, install a GNU assembler:
 
-Rust on Windows needs a linker:
+1. Download the MSYS2 `mingw-w64-x86_64-binutils` package (e.g. from `https://packages.msys2.org/package/mingw-w64-x86_64-binutils`).
+2. Extract `mingw64/bin/as.exe` plus its DLLs (`libintl-8.dll`, `libiconv-2.dll`, `libcharset-1.dll`, `libz-1.dll`, `libzstd.dll`).
+3. Place them next to `dlltool.exe` in the toolchain's self-contained dir, e.g.
+   `C:\Users\<you>\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\`
 
-- **MSVC (default):** install Visual Studio Build Tools with the “Desktop development with C++” workload.
-- **GNU fallback:** install the GNU Rust toolchain and WinLibs/MinGW-w64:
-  ```powershell
-  rustup toolchain install stable-x86_64-pc-windows-gnu
-  ```
-  Then point Cargo at the MinGW `gcc.exe` via `.cargo/config.toml`:
-  ```toml
-  [target.x86_64-pc-windows-gnu]
-  linker = "C:\\path\\to\\mingw64\\bin\\gcc.exe"
-  ```
-  Run with `cargo +stable-x86_64-pc-windows-gnu run -p solemn-app`.
+Then `cargo build` works without further changes.
 
----
+## MCP
 
-## MCP bridge contract
+Endpoints (on the bound port, e.g. `http://127.0.0.1:7331`):
 
-The app sends a JSON request to the configured endpoint and expects:
+- `GET /health` — `{ ok, service, tools: 26, transport: "http", mcp, command, scene }`
+- `GET /scene` — full page JSON (layers, strokes, panels, bubbles, SFX, text)
+- `POST /command` — plain JSON `{ tool, params }`
+- `POST /mcp` — JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, `ping`)
 
-```json
-{
-  "ok": true,
-  "result": { "any": "payload" },
-  "error": null
-}
+26 native tools:
+
+`add_panel`, `add_bubble`, `add_sfx`, `add_text`, `add_layer`, `select_layer`, `set_layer`, `delete_layer`, `clear_layer`, `draw_stroke`, `draw_line`, `draw_rect`, `draw_ellipse`, `layout_panels`, `move_element`, `set_element`, `delete_element`, `set_page`, `undo`, `redo`, `clear_page`, `export_svg`, `save_project`, `load_project`, `load_demo`, `get_scene`
+
+Coordinates are page pixels on a 1080×720 page by default.
+
+## MCP bridge (stdio hosts)
+
+The app speaks MCP over HTTP. For stdio-only hosts (Claude Desktop, OpenCode, Cursor), use the zero-dependency Node bridge:
+
+```powershell
+node bridge/server.mjs
 ```
 
-The request shape is:
+In the app open **AI / MCP** and click **Copy MCP config** — it copies a stdio config that launches `node bridge/server.mjs`:
 
 ```json
 {
-  "tool": "pose_guide",
-  "params": {
-    "strokes": 12,
-    "brush": "INK",
-    "width": 2.5
+  "mcpServers": {
+    "solemn4d": {
+      "command": "node",
+      "args": ["C:\\path\\to\\solemn4d\\bridge\\server.mjs"]
+    }
   }
 }
 ```
 
-Current tool names:
+HTTP-capable clients can POST JSON-RPC directly to `/mcp` (use **Copy HTTP URL**). The bridge is stateless: every message is forwarded to the live document, so agents always see the current canvas. Logs go to stderr; only JSON-RPC goes to stdout.
 
-- `pose_guide`
-- `style_transfer`
-- `bubble_layout`
-- `consistency_check`
+See `bridge/README.md` for full bridge usage.
 
-This is intentionally simple so any provider (OpenCode, local model, custom server) can implement it.
+## Export
 
----
+- `export_svg` writes an SVG (default `export/solemn4d.svg`). Panels render first, then artwork, then lettering on top.
+- `save_project` writes project JSON (default `export/project.solemn.json`); `load_project` reloads it.
 
-## Project layout
+## Status
 
-```
-solemn4d/
-├── Cargo.toml
-├── crates/
-│   ├── solemn-engine/      # core: strokes, canvas, comic, projects, assets, MCP
-│   └── solemn-app/         # egui shell + Sybil theme
-├── assets/library.json     # starter character/background/bubble/SFX library
-├── bridge/server.mjs       # zero-dependency MCP stub bridge
-├── scripts/                # dev loop + quality gate
-└── docs/                   # architecture + product thesis
-```
-
----
-
-## Roadmap
-
-1. **GPU canvas renderer** — move stroke compositing to `wgpu` for pressure-sensitive, textured brushes.
-2. **Layers & masks** — layer stack, blend modes, clipping masks.
-3. **Panel system** — comic page templates, panel borders, gutter snapping.
-4. **Bubble engine** — auto-tail placement, text flow, balloon shaping.
-5. **Consistency engine** — character sheets, palette locks, reusable scene kits.
-6. **MCP tools** — pose guides, style transfer, panel layout, dialogue assistance.
-7. **Collaboration** — shared sessions and AI co-author.
-8. **Export** — PNG, layered project format, web-comic bundle, animated panels.
-
----
-
-## Design language
-
-- **Background:** `#070b10`
-- **Panel:** `#0b1118`
-- **Holo cyan:** `#00f0ff`
-- **Magenta alert:** `#ff00aa`
-- **Text:** `#cde4ee`
-- **Muted:** `#58788c`
-
-The goal is not “cyberpunk decoration”. The goal is a calm, precise instrument — a system that makes the artist feel in control.
+Working core: undo/redo, layers, panels/bubbles/SFX/text, SVG export, save/load, demo content, 26-tool MCP server, stdio bridge. This is a from-scratch vector studio; there are no raster brushes yet. The goal is agent-driven structured comic production, not text-to-image output.

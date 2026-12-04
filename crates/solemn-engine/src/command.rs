@@ -1,0 +1,768 @@
+//! Command layer: a single, model-facing vocabulary for driving the document.
+//!
+//! Every command is a JSON object with a `tool` name and an `arguments` map.
+//! The egui app applies commands on the main thread, and the in-app MCP server
+//! forwards agent requests through the same dispatcher.
+
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+
+use crate::comic::{
+    BubbleShape, Panel, ShapeItem, ShapeKind, TextItem, INK, PAPER, RED,
+};
+use crate::document::Document;
+use crate::stroke::{BrushType, Point, Stroke};
+
+// ────────────────────────────────────────────────────────────────────
+// Tool catalogue
+// ────────────────────────────────────────────────────────────────────
+
+pub fn tool_definitions() -> Value {
+    json!([
+        tool("get_scene", "Return the full page as JSON (layers, strokes, panels, bubbles, SFX, text).", json!({})),
+        tool("draw_stroke", "Draw a freehand stroke from a list of points. Points are page pixels.", json!({
+            "points": {"type": "array", "description": "Array of [x, y] pairs", "items": {"type": "array", "items": {"type": "number"}}},
+            "color": {"type": "array", "description": "RGBA 0..1 or 0..255", "items": {"type": "number"}},
+            "width": {"type": "number", "default": 3},
+            "brush": {"type": "string", "enum": ["ink", "pencil", "marker", "airbrush"]},
+            "erase": {"type": "boolean"},
+            "layer": {"type": "string"}
+        })),
+        tool("draw_line", "Draw a straight line.", json!({
+            "x1": {"type": "number"}, "y1": {"type": "number"},
+            "x2": {"type": "number"}, "y2": {"type": "number"},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 3}, "layer": {"type": "string"}
+        })),
+        tool("draw_rect", "Draw a rectangle (optionally filled).", json!({
+            "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"},
+            "color": {"type": "array"}, "width": {"type": "number"}, "filled": {"type": "boolean"}, "fill": {"type": "array"}, "layer": {"type": "string"}
+        })),
+        tool("draw_ellipse", "Draw an ellipse (optionally filled).", json!({
+            "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"},
+            "color": {"type": "array"}, "width": {"type": "number"}, "filled": {"type": "boolean"}, "fill": {"type": "array"}, "layer": {"type": "string"}
+        })),
+        tool("add_panel", "Add a comic panel rectangle.", json!({
+            "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"},
+            "border": {"type": "number"}, "fill": {"type": "array"}
+        })),
+        tool("layout_panels", "Replace the page with a clean grid of panels. Use this first when structuring a page.", json!({
+            "rows": {"type": "integer", "default": 2},
+            "cols": {"type": "integer", "default": 2},
+            "margin": {"type": "number", "default": 32},
+            "gutter": {"type": "number", "default": 24}
+        })),
+        tool("add_bubble", "Add a speech balloon with text.", json!({
+            "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"},
+            "text": {"type": "string"}, "shape": {"type": "string", "enum": ["round", "shout", "whisper", "thought", "caption"]}
+        })),
+        tool("add_sfx", "Add a hand-lettered sound effect.", json!({
+            "x": {"type": "number"}, "y": {"type": "number"}, "text": {"type": "string"},
+            "scale": {"type": "number"}, "rotation": {"type": "number"}, "color": {"type": "array"}
+        })),
+        tool("add_text", "Add free-standing text.", json!({
+            "x": {"type": "number"}, "y": {"type": "number"}, "text": {"type": "string"},
+            "size": {"type": "number"}, "color": {"type": "array"}
+        })),
+        tool("add_layer", "Add a new drawing layer and make it active.", json!({"name": {"type": "string"}})),
+        tool("select_layer", "Set the active drawing layer.", json!({"id": {"type": "string"}})),
+        tool("set_layer", "Update layer visibility, opacity, or name.", json!({
+            "id": {"type": "string"}, "visible": {"type": "boolean"}, "opacity": {"type": "number"}, "name": {"type": "string"}
+        })),
+        tool("delete_layer", "Delete a layer (never the last one).", json!({"id": {"type": "string"}})),
+        tool("clear_layer", "Erase all content on a layer.", json!({"id": {"type": "string"}})),
+        tool("move_element", "Move a panel, bubble, SFX, or text by a delta.", json!({
+            "kind": {"type": "string", "enum": ["panel", "bubble", "sfx", "text"]},
+            "id": {"type": "string"}, "dx": {"type": "number"}, "dy": {"type": "number"}
+        })),
+        tool("set_element", "Edit fields on a panel, bubble, SFX, or text.", json!({
+            "kind": {"type": "string", "enum": ["panel", "bubble", "sfx", "text"]},
+            "id": {"type": "string"}, "fields": {"type": "object"}
+        })),
+        tool("delete_element", "Delete a panel, bubble, SFX, or text.", json!({
+            "kind": {"type": "string", "enum": ["panel", "bubble", "sfx", "text"]}, "id": {"type": "string"}
+        })),
+        tool("set_page", "Resize the page or set its background.", json!({
+            "width": {"type": "number"}, "height": {"type": "number"}, "background": {"type": "array"}
+        })),
+        tool("undo", "Undo the last edit.", json!({})),
+        tool("redo", "Redo the last undone edit.", json!({})),
+        tool("clear_page", "Remove every panel, bubble, SFX, text, and stroke.", json!({})),
+        tool("export_svg", "Export the page to an SVG file.", json!({"path": {"type": "string"}})),
+        tool("save_project", "Save the project JSON.", json!({"path": {"type": "string"}})),
+        tool("load_project", "Load a project JSON file.", json!({"path": {"type": "string"}})),
+        tool("load_demo", "Load the built-in demo comic page.", json!({}))
+    ])
+}
+
+fn tool(name: &str, description: &str, input_schema: Value) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": input_schema,
+            "additionalProperties": false
+        }
+    })
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Dispatch
+// ────────────────────────────────────────────────────────────────────
+
+/// Apply a command and return a `{ ok, result | error }` envelope.
+pub fn dispatch(doc: &mut Document, name: &str, args: &Value) -> Value {
+    match apply(doc, name, args) {
+        Ok(result) => json!({ "ok": true, "result": result }),
+        Err(err) => json!({ "ok": false, "result": Value::Null, "error": err.to_string() }),
+    }
+}
+
+pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
+    match name {
+        "get_scene" => Ok(scene_json(doc)),
+
+        "draw_stroke" => {
+            let mut points = parse_points(args.get("points"))?;
+            if points.len() < 2 {
+                return Err(anyhow!("draw_stroke needs at least two points"));
+            }
+            let color = arg_color(args, "color", arg_color(args, "colour", INK));
+            let width = arg_f(args, "width", 3.0).max(0.25);
+            let brush = brush_from(args.get("brush").and_then(|v| v.as_str()));
+            let mut stroke = Stroke::from_points(std::mem::take(&mut points), color, width, brush);
+            stroke.erase = args.get("erase").and_then(|v| v.as_bool()).unwrap_or(false);
+            if stroke.erase {
+                stroke.color = PAPER;
+            }
+            if let Some(layer) = layer_for(doc, args) {
+                doc.begin_undo();
+                if let Some(l) = doc.page.layers.iter_mut().find(|l| l.id == layer) {
+                    l.strokes.push(stroke);
+                }
+            } else {
+                doc.add_stroke(stroke);
+            }
+            Ok(json!({ "ok": true, "layer": doc.page.active_layer, "total": doc.page.total_items() }))
+        }
+
+        "draw_line" => {
+            let x1 = arg_f(args, "x1", 0.0);
+            let y1 = arg_f(args, "y1", 0.0);
+            let x2 = arg_f(args, "x2", 100.0);
+            let y2 = arg_f(args, "y2", 100.0);
+            let color = arg_color(args, "color", INK);
+            let width = arg_f(args, "width", 3.0);
+            let shape = ShapeItem::new("", ShapeKind::Line, x1, y1, x2, y2, color, width);
+            push_shape(doc, shape, args);
+            Ok(json!({ "ok": true }))
+        }
+
+        "draw_rect" => {
+            let x = arg_f(args, "x", 0.0);
+            let y = arg_f(args, "y", 0.0);
+            let w = arg_f(args, "w", 100.0);
+            let h = arg_f(args, "h", 100.0);
+            let mut shape = ShapeItem::new(
+                "",
+                ShapeKind::Rect,
+                x,
+                y,
+                x + w,
+                y + h,
+                arg_color(args, "color", INK),
+                arg_f(args, "width", 2.0),
+            );
+            shape.filled = args.get("filled").and_then(|v| v.as_bool()).unwrap_or(false);
+            shape.fill_color = arg_color(args, "fill", PAPER);
+            push_shape(doc, shape, args);
+            Ok(json!({ "ok": true }))
+        }
+
+        "draw_ellipse" => {
+            let x = arg_f(args, "x", 0.0);
+            let y = arg_f(args, "y", 0.0);
+            let w = arg_f(args, "w", 100.0);
+            let h = arg_f(args, "h", 100.0);
+            let mut shape = ShapeItem::new(
+                "",
+                ShapeKind::Ellipse,
+                x,
+                y,
+                x + w,
+                y + h,
+                arg_color(args, "color", INK),
+                arg_f(args, "width", 2.0),
+            );
+            shape.filled = args.get("filled").and_then(|v| v.as_bool()).unwrap_or(false);
+            shape.fill_color = arg_color(args, "fill", PAPER);
+            push_shape(doc, shape, args);
+            Ok(json!({ "ok": true }))
+        }
+
+        "add_panel" => {
+            let id = doc.add_panel(
+                arg_f(args, "x", 40.0),
+                arg_f(args, "y", 40.0),
+                arg_f(args, "w", 400.0),
+                arg_f(args, "h", 300.0),
+            );
+            if let Some(panel) = doc.page.find_panel_mut(&id) {
+                panel.border = arg_f(args, "border", panel.border);
+                panel.fill_color = arg_color(args, "fill", panel.fill_color);
+            }
+            Ok(json!({ "id": id }))
+        }
+
+        "layout_panels" => {
+            let rows = arg_f(args, "rows", 2.0).round().clamp(1.0, 6.0) as usize;
+            let cols = arg_f(args, "cols", 2.0).round().clamp(1.0, 6.0) as usize;
+            let margin = arg_f(args, "margin", 32.0).max(0.0);
+            let gutter = arg_f(args, "gutter", 24.0).max(0.0);
+            let page_w = doc.page.width;
+            let page_h = doc.page.height;
+            let cell_w =
+                ((page_w - margin * 2.0 - gutter * (cols as f32 - 1.0)) / cols as f32).max(20.0);
+            let cell_h =
+                ((page_h - margin * 2.0 - gutter * (rows as f32 - 1.0)) / rows as f32).max(20.0);
+            doc.begin_undo();
+            doc.page.panels.clear();
+            let mut n = 0;
+            for row in 0..rows {
+                for col in 0..cols {
+                    n += 1;
+                    let x = margin + col as f32 * (cell_w + gutter);
+                    let y = margin + row as f32 * (cell_h + gutter);
+                    doc.page
+                        .panels
+                        .push(Panel::new(format!("panel-{n}"), x, y, cell_w, cell_h));
+                }
+            }
+            Ok(json!({
+                "panels": doc.page.panels.len(),
+                "cell": [cell_w, cell_h]
+            }))
+        }
+
+        "add_bubble" => {
+            let id = doc.add_bubble(
+                arg_f(args, "x", 60.0),
+                arg_f(args, "y", 60.0),
+                arg_f(args, "w", 240.0),
+                arg_f(args, "h", 100.0),
+                args.get("text").and_then(|v| v.as_str()).unwrap_or("TEXT"),
+            );
+            if let Some(bubble) = doc.page.find_bubble_mut(&id) {
+                bubble.shape = shape_from(args.get("shape").and_then(|v| v.as_str()));
+            }
+            Ok(json!({ "id": id }))
+        }
+
+        "add_sfx" => {
+            let id = doc.add_sfx(
+                arg_f(args, "x", 80.0),
+                arg_f(args, "y", 120.0),
+                args.get("text").and_then(|v| v.as_str()).unwrap_or("BOOM"),
+            );
+            if let Some(sfx) = doc.page.find_sfx_mut(&id) {
+                sfx.scale = arg_f(args, "scale", sfx.scale);
+                sfx.rotation = arg_f(args, "rotation", sfx.rotation);
+                sfx.color = arg_color(args, "color", sfx.color);
+            }
+            Ok(json!({ "id": id }))
+        }
+
+        "add_text" => {
+            doc.begin_undo();
+            let id = doc.page.next_id("text");
+            let mut text = TextItem::new(
+                id.clone(),
+                args.get("text").and_then(|v| v.as_str()).unwrap_or("TEXT"),
+                arg_f(args, "x", 80.0),
+                arg_f(args, "y", 120.0),
+                arg_f(args, "size", 24.0),
+            );
+            text.color = arg_color(args, "color", INK);
+            doc.page.push_text(text);
+            Ok(json!({ "id": id }))
+        }
+
+        "add_layer" => {
+            let id = doc.add_layer(args.get("name").and_then(|v| v.as_str()).map(String::from));
+            Ok(json!({ "id": id }))
+        }
+
+        "select_layer" => {
+            let id = arg_str(args, "id", "");
+            if doc.set_active_layer(&id) {
+                Ok(json!({ "active": id }))
+            } else {
+                Err(anyhow!("no layer with id {id}"))
+            }
+        }
+
+        "set_layer" => {
+            let id = arg_str(args, "id", &doc.page.active_layer.clone().unwrap_or_default());
+            if !doc.page.layers.iter().any(|l| l.id == id) {
+                return Err(anyhow!("no layer with id {id}"));
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == id) {
+                if let Some(v) = args.get("visible").and_then(|v| v.as_bool()) {
+                    layer.visible = v;
+                }
+                if let Some(v) = args.get("opacity").and_then(|v| v.as_f64()) {
+                    layer.opacity = (v as f32).clamp(0.0, 1.0);
+                }
+                if let Some(v) = args.get("name").and_then(|v| v.as_str()) {
+                    layer.name = v.to_string();
+                }
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        "delete_layer" => {
+            let id = arg_str(args, "id", "");
+            if doc.delete_layer(&id) {
+                Ok(json!({ "ok": true }))
+            } else {
+                Err(anyhow!("cannot delete layer {id}"))
+            }
+        }
+
+        "clear_layer" => {
+            let id = arg_str(args, "id", &doc.page.active_layer.clone().unwrap_or_default());
+            if doc.clear_layer(&id) {
+                Ok(json!({ "ok": true }))
+            } else {
+                Err(anyhow!("no layer with id {id}"))
+            }
+        }
+
+        "move_element" => {
+            let kind = arg_str(args, "kind", "");
+            let id = arg_str(args, "id", "");
+            let dx = arg_f(args, "dx", 0.0);
+            let dy = arg_f(args, "dy", 0.0);
+            move_element(doc, &kind, &id, dx, dy)?;
+            Ok(json!({ "ok": true }))
+        }
+
+        "set_element" => {
+            let kind = arg_str(args, "kind", "");
+            let id = arg_str(args, "id", "");
+            let fields = args.get("fields").cloned().unwrap_or(json!({}));
+            set_element(doc, &kind, &id, &fields)?;
+            Ok(json!({ "ok": true }))
+        }
+
+        "delete_element" => {
+            let kind = arg_str(args, "kind", "");
+            let id = arg_str(args, "id", "");
+            doc.begin_undo();
+            match kind.as_str() {
+                "panel" => doc.page.panels.retain(|p| p.id != id),
+                "bubble" => doc.page.bubbles.retain(|b| b.id != id),
+                "sfx" => doc.page.sound_effects.retain(|s| s.id != id),
+                "text" => {
+                    for layer in &mut doc.page.layers {
+                        layer.texts.retain(|t| t.id != id);
+                    }
+                }
+                _ => return Err(anyhow!("unknown element kind {kind}")),
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        "set_page" => {
+            doc.begin_undo();
+            if let Some(v) = args.get("width").and_then(|v| v.as_f64()) {
+                doc.page.width = (v as f32).max(32.0);
+            }
+            if let Some(v) = args.get("height").and_then(|v| v.as_f64()) {
+                doc.page.height = (v as f32).max(32.0);
+            }
+            if args.get("background").is_some() {
+                doc.page.background = arg_color(args, "background", PAPER);
+            }
+            Ok(json!({ "width": doc.page.width, "height": doc.page.height }))
+        }
+
+        "undo" => Ok(json!({ "ok": doc.undo() })),
+        "redo" => Ok(json!({ "ok": doc.redo() })),
+
+        "clear_page" => {
+            doc.begin_undo();
+            doc.page.panels.clear();
+            doc.page.bubbles.clear();
+            doc.page.sound_effects.clear();
+            for layer in &mut doc.page.layers {
+                layer.strokes.clear();
+                layer.shapes.clear();
+                layer.texts.clear();
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        "export_svg" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("export/agent.svg")
+                .to_string();
+            doc.export_svg(&path)?;
+            Ok(json!({ "path": path }))
+        }
+
+        "save_project" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("export/project.solemn.json")
+                .to_string();
+            doc.save(&path)?;
+            Ok(json!({ "path": path }))
+        }
+
+        "load_project" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("load_project needs a path"))?
+                .to_string();
+            let loaded = Document::load(&path)?;
+            *doc = loaded;
+            Ok(json!({ "path": path, "items": doc.page.total_items() }))
+        }
+
+        "load_demo" => {
+            *doc = crate::document::demo_document();
+            Ok(json!({ "ok": true }))
+        }
+
+        other => Err(anyhow!("unknown tool: {other}")),
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Scene description
+// ────────────────────────────────────────────────────────────────────
+
+pub fn scene_json(doc: &Document) -> Value {
+    let layers: Vec<Value> = doc
+        .page
+        .layers
+        .iter()
+        .map(|l| {
+            json!({
+                "id": l.id,
+                "name": l.name,
+                "visible": l.visible,
+                "locked": l.locked,
+                "opacity": l.opacity,
+                "strokes": l.strokes.len(),
+                "shapes": l.shapes.len(),
+                "texts": l.texts.len(),
+            })
+        })
+        .collect();
+
+    json!({
+        "name": doc.name,
+        "width": doc.page.width,
+        "height": doc.page.height,
+        "background": doc.page.background,
+        "active_layer": doc.page.active_layer,
+        "layers": layers,
+        "panels": doc.page.panels,
+        "bubbles": doc.page.bubbles,
+        "sound_effects": doc.page.sound_effects,
+    })
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Helpers
+// ────────────────────────────────────────────────────────────────────
+
+fn arg_f(args: &Value, key: &str, default: f32) -> f32 {
+    args.get(key)
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(default)
+}
+
+fn arg_str(args: &Value, key: &str, default: &str) -> String {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or(default)
+        .to_string()
+}
+
+/// Accept `[r,g,b,a]` as 0..1 floats or 0..255 ints. Missing alpha = 1.
+fn arg_color(args: &Value, key: &str, default: [f32; 4]) -> [f32; 4] {
+    let Some(value) = args.get(key) else {
+        return default;
+    };
+    let Some(arr) = value.as_array() else {
+        return default;
+    };
+    let mut out = [0.0f32, 0.0, 0.0, 1.0];
+    for (i, v) in arr.iter().take(4).enumerate() {
+        out[i] = v.as_f64().unwrap_or(0.0) as f32;
+    }
+    let max = arr
+        .iter()
+        .filter_map(|v| v.as_f64())
+        .fold(0.0f32, |m, v| m.max(v as f32));
+    if max > 1.0 {
+        for v in &mut out {
+            *v /= 255.0;
+        }
+    }
+    for v in &mut out {
+        *v = v.clamp(0.0, 1.0);
+    }
+    out
+}
+
+fn parse_points(value: Option<&Value>) -> Result<Vec<Point>> {
+    let value = value.ok_or_else(|| anyhow!("missing points"))?;
+    let arr = value.as_array().ok_or_else(|| anyhow!("points must be an array"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(pair) = item.as_array() {
+            let x = pair.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let y = pair.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            out.push(Point::new(x, y));
+        } else if let Some(obj) = item.as_object() {
+            let x = obj.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let y = obj.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            out.push(Point::new(x, y));
+        }
+    }
+    Ok(out)
+}
+
+fn brush_from(value: Option<&str>) -> BrushType {
+    match value.unwrap_or("ink").to_ascii_lowercase().as_str() {
+        "pencil" => BrushType::Pencil,
+        "marker" => BrushType::Marker,
+        "airbrush" => BrushType::Airbrush,
+        _ => BrushType::Ink,
+    }
+}
+
+fn shape_from(value: Option<&str>) -> BubbleShape {
+    match value.unwrap_or("round").to_ascii_lowercase().as_str() {
+        "shout" => BubbleShape::Shout,
+        "whisper" => BubbleShape::Whisper,
+        "thought" => BubbleShape::Thought,
+        "caption" | "rect" => BubbleShape::Rect,
+        _ => BubbleShape::Round,
+    }
+}
+
+fn layer_for(doc: &Document, args: &Value) -> Option<String> {
+    let id = args.get("layer").and_then(|v| v.as_str())?;
+    if doc.page.layers.iter().any(|l| l.id == id) {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+fn push_shape(doc: &mut Document, mut shape: ShapeItem, args: &Value) {
+    doc.begin_undo();
+    shape.id = doc.page.next_id("shape");
+    if let Some(layer_id) = args.get("layer").and_then(|v| v.as_str()) {
+        if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+            layer.shapes.push(shape);
+            return;
+        }
+    }
+    doc.page.push_shape(shape);
+}
+
+fn move_element(doc: &mut Document, kind: &str, id: &str, dx: f32, dy: f32) -> Result<()> {
+    doc.begin_undo();
+    match kind {
+        "panel" => {
+            let p = doc
+                .page
+                .find_panel_mut(id)
+                .ok_or_else(|| anyhow!("no panel {id}"))?;
+            p.x += dx;
+            p.y += dy;
+        }
+        "bubble" => {
+            let b = doc
+                .page
+                .find_bubble_mut(id)
+                .ok_or_else(|| anyhow!("no bubble {id}"))?;
+            b.x += dx;
+            b.y += dy;
+            b.tail_x += dx;
+            b.tail_y += dy;
+        }
+        "sfx" => {
+            let s = doc
+                .page
+                .find_sfx_mut(id)
+                .ok_or_else(|| anyhow!("no sfx {id}"))?;
+            s.x += dx;
+            s.y += dy;
+        }
+        "text" => {
+            let mut found = false;
+            for layer in &mut doc.page.layers {
+                if let Some(t) = layer.texts.iter_mut().find(|t| t.id == id) {
+                    t.x += dx;
+                    t.y += dy;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(anyhow!("no text {id}"));
+            }
+        }
+        _ => return Err(anyhow!("unknown element kind {kind}")),
+    }
+    Ok(())
+}
+
+fn set_element(doc: &mut Document, kind: &str, id: &str, fields: &Value) -> Result<()> {
+    doc.begin_undo();
+    let f = |key: &str| fields.get(key).and_then(|v| v.as_f64()).map(|v| v as f32);
+    match kind {
+        "panel" => {
+            let p = doc
+                .page
+                .find_panel_mut(id)
+                .ok_or_else(|| anyhow!("no panel {id}"))?;
+            if let Some(v) = f("x") {
+                p.x = v;
+            }
+            if let Some(v) = f("y") {
+                p.y = v;
+            }
+            if let Some(v) = f("width").or_else(|| f("w")) {
+                p.width = v.max(1.0);
+            }
+            if let Some(v) = f("height").or_else(|| f("h")) {
+                p.height = v.max(1.0);
+            }
+            if let Some(v) = f("border") {
+                p.border = v.max(0.0);
+            }
+            if let Some(v) = fields.get("rotation").and_then(|v| v.as_f64()) {
+                p.transform.rotation = v as f32;
+            }
+            if fields.get("fill").is_some() {
+                p.fill_color = arg_color(fields, "fill", p.fill_color);
+            }
+        }
+        "bubble" => {
+            let b = doc
+                .page
+                .find_bubble_mut(id)
+                .ok_or_else(|| anyhow!("no bubble {id}"))?;
+            if let Some(v) = f("x") {
+                b.x = v;
+            }
+            if let Some(v) = f("y") {
+                b.y = v;
+            }
+            if let Some(v) = f("width").or_else(|| f("w")) {
+                b.width = v.max(1.0);
+            }
+            if let Some(v) = f("height").or_else(|| f("h")) {
+                b.height = v.max(1.0);
+            }
+            if let Some(v) = f("tail_x") {
+                b.tail_x = v;
+            }
+            if let Some(v) = f("tail_y") {
+                b.tail_y = v;
+            }
+            if let Some(v) = fields.get("text").and_then(|v| v.as_str()) {
+                b.text = v.to_string();
+            }
+            if let Some(v) = fields.get("shape").and_then(|v| v.as_str()) {
+                b.shape = shape_from(Some(v));
+            }
+        }
+        "sfx" => {
+            let s = doc
+                .page
+                .find_sfx_mut(id)
+                .ok_or_else(|| anyhow!("no sfx {id}"))?;
+            if let Some(v) = f("x") {
+                s.x = v;
+            }
+            if let Some(v) = f("y") {
+                s.y = v;
+            }
+            if let Some(v) = f("scale") {
+                s.scale = v.max(0.1);
+            }
+            if let Some(v) = f("rotation") {
+                s.rotation = v;
+            }
+            if let Some(v) = fields.get("text").and_then(|v| v.as_str()) {
+                s.text = v.to_string();
+            }
+            if fields.get("color").is_some() {
+                s.color = arg_color(fields, "color", s.color);
+            }
+        }
+        "text" => {
+            let mut found = false;
+            for layer in &mut doc.page.layers {
+                if let Some(t) = layer.texts.iter_mut().find(|t| t.id == id) {
+                    if let Some(v) = f("x") {
+                        t.x = v;
+                    }
+                    if let Some(v) = f("y") {
+                        t.y = v;
+                    }
+                    if let Some(v) = f("size") {
+                        t.size = v.max(1.0);
+                    }
+                    if let Some(v) = f("rotation") {
+                        t.rotation = v;
+                    }
+                    if let Some(v) = fields.get("text").and_then(|v| v.as_str()) {
+                        t.text = v.to_string();
+                    }
+                    if fields.get("color").is_some() {
+                        t.color = arg_color(fields, "color", t.color);
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(anyhow!("no text {id}"));
+            }
+        }
+        _ => return Err(anyhow!("unknown element kind {kind}")),
+    }
+    Ok(())
+}
+
+/// Convenience palette shared by the UI and agents.
+pub fn palette() -> Vec<(&'static str, [f32; 4])> {
+    vec![
+        ("INK", INK),
+        ("PAPER", PAPER),
+        ("RED", RED),
+        ("CRIMSON", [0.65, 0.05, 0.10, 1.0]),
+        ("BLUE", [0.12, 0.32, 0.72, 1.0]),
+        ("TEAL", [0.05, 0.55, 0.55, 1.0]),
+        ("GOLD", [0.93, 0.68, 0.16, 1.0]),
+        ("PURPLE", [0.42, 0.22, 0.66, 1.0]),
+        ("GREY", [0.45, 0.48, 0.52, 1.0]),
+        ("LIGHT GREY", [0.80, 0.82, 0.85, 1.0]),
+    ]
+}

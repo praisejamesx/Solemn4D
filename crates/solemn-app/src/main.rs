@@ -7,8 +7,8 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1024.0, 640.0])
+            .with_inner_size([1500.0, 940.0])
+            .with_min_inner_size([1180.0, 720.0])
             .with_title("Solemn4D — Comic Studio"),
         ..Default::default()
     };
