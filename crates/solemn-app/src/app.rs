@@ -44,7 +44,6 @@ pub struct SolemnApp {
     width: f32,
     show_grid: bool,
     show_scanlines: bool,
-    theme: theme::Theme,
     current_stroke: Option<InkStroke>,
     status: String,
     canvas_size: egui::Vec2,
@@ -67,11 +66,10 @@ impl SolemnApp {
             library,
             tab: ToolTab::Draw,
             brush: BrushType::Ink,
-            color: theme::CYAN,
+            color: theme::PRIMARY_RED,
             width: 2.5,
             show_grid: true,
             show_scanlines: true,
-            theme: theme::Theme::default(),
             current_stroke: None,
             status: "SYSTEM READY".to_string(),
             canvas_size: egui::vec2(1080.0, 720.0),
@@ -103,11 +101,7 @@ impl SolemnApp {
             Action::SaveProject => self.save_project(),
             Action::LoadProject => self.load_project(),
             Action::ThemeToggle => {
-                self.theme.variant = match self.theme.variant {
-                    theme::ThemeVariant::Light => theme::ThemeVariant::Dark,
-                    theme::ThemeVariant::Dark => theme::ThemeVariant::Light,
-                };
-                self.status = format!("THEME SWITCHED // {:?}", self.theme.variant);
+                self.status = "THEME IS LIGHT ONLY".to_string();
             }
             Action::AddPanel => {
                 let id = format!("panel-{}", self.page.panels.len() + 1);
@@ -139,10 +133,7 @@ impl SolemnApp {
     fn export_svg(&mut self) {
         let width = self.page.width.max(1.0);
         let height = self.page.height.max(1.0);
-        let background = match self.theme.variant {
-            theme::ThemeVariant::Light => "#fafbfc",
-            theme::ThemeVariant::Dark => "#0c0e12",
-        };
+        let background = "#ffffff";
         let svg = self.page.to_svg(width, height, background);
         let dir = std::path::Path::new("export");
         if let Err(err) = fs::create_dir_all(dir) {
@@ -183,7 +174,7 @@ impl SolemnApp {
         shout.tail_y = 186.0;
         page.bubbles.push(shout);
 
-        let svg = page.to_svg(1080.0, 720.0, "#0c0e12");
+        let svg = page.to_svg(1080.0, 720.0, "#ffffff");
         let dir = std::path::Path::new("export");
         if let Err(err) = fs::create_dir_all(dir) {
             self.status = format!("DEMO FAILED // {err}");
@@ -233,11 +224,11 @@ impl SolemnApp {
             egui::vec2(screen_rect.width(), bar_height),
         );
 
-        painter.rect_filled(bar_rect, 0.0, self.theme.panel());
-        theme::hud_corner(&painter, bar_rect.shrink(4.0), 24.0, theme::CYAN_DIM);
+        painter.rect_filled(bar_rect, 0.0, theme::PANEL);
+        theme::hud_corner(&painter, bar_rect.shrink(4.0), 24.0, theme::PRIMARY_RED_DIM);
 
         let mid_y = bar_rect.center().y;
-        let line = egui::Stroke::new(1.0_f32, theme::CYAN_DIM);
+        let line = egui::Stroke::new(1.0_f32, theme::PRIMARY_RED_DIM);
         painter.line_segment(
             [egui::pos2(bar_rect.left() + 20.0, mid_y), egui::pos2(bar_rect.right() - 20.0, mid_y)],
             line,
@@ -255,7 +246,7 @@ impl SolemnApp {
             egui::Align2::LEFT_TOP,
             "// COMIC STUDIO".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            self.theme.muted(),
+            theme::MUTED,
         );
 
         let btn_w = 110.0;
@@ -280,11 +271,11 @@ impl SolemnApp {
                 egui::vec2(btn_w, btn_h),
             );
             let hovered = response.hover_pos().map_or(false, |p| btn_rect.contains(p));
-            let active = matches!(action, Action::ThemeToggle) && self.theme.variant == theme::ThemeVariant::Dark;
+            let active = matches!(action, Action::ThemeToggle);
 
             theme::hud_button(&painter, btn_rect, hovered || active);
 
-            let text_color = if hovered || active { theme::PRIMARY_RED } else { self.theme.text() };
+            let text_color = if hovered || active { theme::PRIMARY_RED } else { theme::TEXT };
             painter.text(
                 btn_rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -305,14 +296,14 @@ impl SolemnApp {
             egui::Align2::RIGHT_BOTTOM,
             self.status.clone(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            self.theme.text(),
+            theme::TEXT,
         );
         painter.text(
             bar_rect.right_bottom() - egui::vec2(24.0, 12.0),
             egui::Align2::RIGHT_BOTTOM,
-            "LINK OFFLINE".to_string(),
+            "LIGHT MODE".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::CYAN_DIM,
+            theme::MUTED,
         );
 
         painter.text(
@@ -320,14 +311,14 @@ impl SolemnApp {
             egui::Align2::LEFT_TOP,
             format!("STROKES {:03}", self.canvas.len()),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            theme::CYAN_DIM,
+            theme::PRIMARY_RED_DIM,
         );
         painter.text(
             bar_rect.left_top() + egui::vec2(300.0, 12.0),
             egui::Align2::LEFT_TOP,
             format!("ZOOM {:.0}x", self.zoom * 100.0),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            self.theme.muted(),
+            theme::MUTED,
         );
 
         clicked
@@ -340,18 +331,17 @@ impl SolemnApp {
             egui::vec2(strip_width, ctx.screen_rect().height() - 130.0),
         );
 
-        painter.rect_filled(strip_rect, 0.0, self.theme.panel());
-        theme::hud_corner(&painter, strip_rect.shrink(4.0), 20.0, theme::CYAN_DIM);
+        painter.rect_filled(strip_rect, 0.0, theme::PANEL);
+        theme::hud_corner(&painter, strip_rect.shrink(4.0), 20.0, theme::PRIMARY_RED_DIM);
 
         painter.text(
             strip_rect.left_top() + egui::vec2(12.0, 14.0),
             egui::Align2::LEFT_TOP,
             "TOOLS".to_string(),
             FontId::new(12.0, egui::FontFamily::Monospace),
-            theme::CYAN,
+            theme::PRIMARY_RED,
         );
 
-        // Brush toggle
         let brush_rect = egui::Rect::from_min_size(
             egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 40.0),
             egui::vec2(strip_width - 24.0, 32.0),
@@ -364,10 +354,9 @@ impl SolemnApp {
             egui::Align2::CENTER_CENTER,
             "BRUSH".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            if brush_hovered || brush_active { theme::PRIMARY_RED } else { self.theme.text() },
+            if brush_hovered || brush_active { theme::PRIMARY_RED } else { theme::TEXT },
         );
 
-        // Panels toggle
         let panels_rect = egui::Rect::from_min_size(
             egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 78.0),
             egui::vec2(strip_width - 24.0, 32.0),
@@ -380,10 +369,9 @@ impl SolemnApp {
             egui::Align2::CENTER_CENTER,
             "PANELS".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            if panels_hovered || panels_active { theme::PRIMARY_RED } else { self.theme.text() },
+            if panels_hovered || panels_active { theme::PRIMARY_RED } else { theme::TEXT },
         );
 
-        // Bubbles toggle
         let bubbles_rect = egui::Rect::from_min_size(
             egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 116.0),
             egui::vec2(strip_width - 24.0, 32.0),
@@ -396,10 +384,9 @@ impl SolemnApp {
             egui::Align2::CENTER_CENTER,
             "BUBBLES".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            if bubbles_hovered || bubbles_active { theme::PRIMARY_RED } else { self.theme.text() },
+            if bubbles_hovered || bubbles_active { theme::PRIMARY_RED } else { theme::TEXT },
         );
 
-        // SFX toggle
         let sfx_rect = egui::Rect::from_min_size(
             egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 154.0),
             egui::vec2(strip_width - 24.0, 32.0),
@@ -412,10 +399,9 @@ impl SolemnApp {
             egui::Align2::CENTER_CENTER,
             "SFX".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            if sfx_hovered || sfx_active { theme::PRIMARY_RED } else { self.theme.text() },
+            if sfx_hovered || sfx_active { theme::PRIMARY_RED } else { theme::TEXT },
         );
 
-        // AI toggle
         let ai_rect = egui::Rect::from_min_size(
             egui::pos2(strip_rect.left() + 12.0, strip_rect.top() + 192.0),
             egui::vec2(strip_width - 24.0, 32.0),
@@ -428,7 +414,7 @@ impl SolemnApp {
             egui::Align2::CENTER_CENTER,
             "AI".to_string(),
             FontId::new(11.0, egui::FontFamily::Monospace),
-            if ai_hovered || ai_active { theme::PRIMARY_RED } else { self.theme.text() },
+            if ai_hovered || ai_active { theme::PRIMARY_RED } else { theme::TEXT },
         );
     }
 }
@@ -441,7 +427,6 @@ impl eframe::App for SolemnApp {
             self.action = Some(Action::Undo);
         }
 
-        // --- BUBBLE TEXT EDITING ---
         if self.selected_bubble_id.is_some() && self.is_text_editing {
             if let Some(bubble) = self.page.bubbles.iter_mut().find(|b| {
                 b.id == *self.selected_bubble_id.as_ref().unwrap()
@@ -451,9 +436,9 @@ impl eframe::App for SolemnApp {
                     .resizable(false)
                     .movable(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                    .frame(egui::Frame::none().fill(self.theme.panel()))
+                    .frame(egui::Frame::none().fill(theme::PANEL))
                     .show(ctx, |ui| {
-                        ui.label(RichText::new("EDIT BUBBLE TEXT").small().color(theme::CYAN));
+                        ui.label(RichText::new("EDIT BUBBLE TEXT").small().color(theme::PRIMARY_RED));
                         ui.add(
                             egui::TextEdit::singleline(&mut bubble.text)
                                 .desired_width(400.0),
@@ -469,7 +454,7 @@ impl eframe::App for SolemnApp {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(self.theme.bg()))
+            .frame(egui::Frame::none().fill(theme::BG))
             .show(ctx, |ui| {
                 let desired = ui.available_size();
                 let (response, painter) =
@@ -477,23 +462,19 @@ impl eframe::App for SolemnApp {
                 let rect = response.rect;
                 self.canvas_size = rect.size();
 
-                let canvas_bg = self.theme.canvas_bg();
-                let grid_color = self.theme.grid();
-                let cross_color = self.theme.cross_color();
+                let canvas_bg = theme::canvas_bg();
+                let grid_color = theme::grid();
+                let cross_color = theme::cross_color();
 
                 painter.rect_filled(rect, egui::Rounding::same(0.0), canvas_bg);
 
-                // Tech corner brackets around canvas
-                theme::hud_corner(&painter, rect.shrink(4.0), 30.0, theme::CYAN_DIM);
-
-                // Diagonal tech scanlines
-                theme::draw_tech_lines(&painter, rect, self.theme.scanline_color(), self.theme.scanline_spacing());
+                theme::hud_corner(&painter, rect.shrink(4.0), 30.0, theme::PRIMARY_RED_DIM);
+                theme::draw_tech_lines(&painter, rect, theme::scanline_color(), theme::scanline_spacing());
 
                 if self.show_grid {
                     ui::draw_grid(&painter, rect, 32.0, grid_color);
                 }
 
-                // Crosshair
                 if let Some(pos) = response.hover_pos() {
                     let cross = egui::Stroke::new(1.0_f32, cross_color);
                     painter.line_segment(
@@ -506,7 +487,6 @@ impl eframe::App for SolemnApp {
                     );
                 }
 
-                // Draw strokes
                 for stroke in self
                     .canvas
                     .strokes
@@ -527,7 +507,6 @@ impl eframe::App for SolemnApp {
                     ));
                 }
 
-                // Drawing interaction
                 if response.drag_started() {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let local_pos = egui::pos2(pos.x - self.pan.x, pos.y - self.pan.y) / self.zoom;
@@ -562,7 +541,6 @@ impl eframe::App for SolemnApp {
                     }
                 }
 
-                // Panel/bubble/SFX selection & drag
                 if let Some(pos) = response.interact_pointer_pos() {
                     let local_click_pos = egui::pos2(pos.x - self.pan.x, pos.y - self.pan.y) / self.zoom;
                     let mut selected_panel_id = None;
@@ -614,7 +592,6 @@ impl eframe::App for SolemnApp {
                     self.selected_sfx_id = selected_sfx_id;
                 }
 
-                // Selection overlay (red outline)
                 if self.selected_panel_id.is_some() {
                     if let Some(panel) = self
                         .page
@@ -651,14 +628,12 @@ impl eframe::App for SolemnApp {
                     }
                 }
 
-                // Draw HUD bar inside canvas panel for response access
                 let hud_action = self.draw_hud_bar(ctx, &response, &painter);
                 if let Some(action) = hud_action {
                     self.action = Some(action);
                 }
             });
 
-        // Draw tool strip overlay
         let strip_width = 160.0;
         let screen_rect = ctx.screen_rect();
         let strip_rect = egui::Rect::from_min_size(
