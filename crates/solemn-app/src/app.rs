@@ -3,7 +3,7 @@ use std::fs;
 use eframe::egui::{self, Color32, FontId, Pos2, RichText, Sense};
 use solemn_engine::asset::AssetLibrary;
 use solemn_engine::canvas::Canvas;
-use solemn_engine::comic::{Bubble, BubbleShape, Page, Panel, SoundEffect};
+use solemn_engine::comic::{Bubble, BubbleShape, Layer, Page, Panel, SoundEffect};
 use solemn_engine::project::Project;
 use solemn_engine::stroke::{BrushType, Point, Stroke as InkStroke};
 
@@ -31,6 +31,7 @@ enum Action {
     AddPanel,
     AddBubble,
     AddSFX,
+    AddLayer,
     ReloadLibrary,
 }
 
@@ -52,6 +53,7 @@ pub struct SolemnApp {
     selected_panel_id: Option<String>,
     selected_bubble_id: Option<String>,
     selected_sfx_id: Option<String>,
+    selected_layer_id: Option<String>,
     is_text_editing: bool,
     action: Option<Action>,
 }
@@ -78,6 +80,7 @@ impl SolemnApp {
             selected_panel_id: None,
             selected_bubble_id: None,
             selected_sfx_id: None,
+            selected_layer_id: Some("layer-1".to_string()),
             is_text_editing: false,
             action: None,
         }
@@ -117,6 +120,12 @@ impl SolemnApp {
                 let id = format!("sfx-{}", self.page.sound_effects.len() + 1);
                 self.page.sound_effects.push(SoundEffect::new("BANG"));
                 self.status = format!("SFX ADDED // {}", id);
+            }
+            Action::AddLayer => {
+                let id = format!("layer-{}", self.page.layers.len() + 1);
+                self.page.layers.push(Layer::new(&id, &format!("Layer {}", self.page.layers.len() + 1)));
+                self.selected_layer_id = Some(id.clone());
+                self.status = format!("LAYER ADDED // {}", id);
             }
             Action::ReloadLibrary => {
                 match AssetLibrary::load("assets/library.json") {
@@ -490,17 +499,13 @@ impl eframe::App for SolemnApp {
 
                 painter.rect_filled(rect, egui::Rounding::same(0.0), canvas_bg);
 
-                // Tech corner brackets around canvas
                 theme::hud_corner(&painter, rect.shrink(4.0), 30.0, theme::PRIMARY_RED_DIM);
-
-                // Diagonal tech scanlines
                 theme::draw_tech_lines(&painter, rect, theme::scanline_color(), theme::scanline_spacing());
 
                 if self.show_grid {
                     ui::draw_grid(&painter, rect, 32.0, grid_color);
                 }
 
-                // Crosshair
                 if let Some(pos) = response.hover_pos() {
                     let cross = egui::Stroke::new(1.0_f32, cross_color);
                     painter.line_segment(
@@ -513,7 +518,6 @@ impl eframe::App for SolemnApp {
                     );
                 }
 
-                // Draw strokes
                 for stroke in self
                     .canvas
                     .strokes
@@ -540,7 +544,6 @@ impl eframe::App for SolemnApp {
                     ));
                 }
 
-                // Drawing interaction
                 if response.drag_started() {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let local_pos = egui::pos2(pos.x - self.pan.x, pos.y - self.pan.y) / self.zoom;
@@ -575,7 +578,6 @@ impl eframe::App for SolemnApp {
                     }
                 }
 
-                // Panel/bubble/SFX selection & drag
                 if let Some(pos) = response.interact_pointer_pos() {
                     let local_click_pos = egui::pos2(pos.x - self.pan.x, pos.y - self.pan.y) / self.zoom;
                     let mut selected_panel_id = None;
@@ -627,7 +629,6 @@ impl eframe::App for SolemnApp {
                     self.selected_sfx_id = selected_sfx_id;
                 }
 
-                // Selection overlay (red outline)
                 if self.selected_panel_id.is_some() {
                     if let Some(panel) = self
                         .page
