@@ -592,6 +592,7 @@ impl eframe::App for SolemnApp {
                     self.selected_sfx_id = selected_sfx_id;
                 }
 
+                // Selection overlay (red outline)
                 if self.selected_panel_id.is_some() {
                     if let Some(panel) = self
                         .page
