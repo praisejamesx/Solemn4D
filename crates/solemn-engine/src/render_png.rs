@@ -7,9 +7,10 @@
 
 use image::{ImageBuffer, Rgba, RgbaImage};
 use crate::comic::{BlendMode, BubbleShape, Page, ShapeKind};
+use crate::font::FontContext;
 use crate::stroke::Stroke;
 
-pub fn render_page(page: &Page, scale: f32) -> RgbaImage {
+pub fn render_page(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
     let w = (page.width * scale) as u32;
     let h = (page.height * scale) as u32;
     let mut img = ImageBuffer::from_pixel(w, h, rgba(page.background));
@@ -51,8 +52,22 @@ pub fn render_page(page: &Page, scale: f32) -> RgbaImage {
         for text in &layer.texts {
             if !text.visible { continue; }
             let size = (text.size * scale).max(2.0);
-            draw_rect(&mut img, page, text.x, text.y - size * 0.8, size, size, scale,
-                text.color, text.color, 0.0, BlendMode::Normal, 1.0);
+            if let Some((_tx, _ty, _tw, _th)) = font.draw_text(
+                &mut img,
+                &text.text,
+                text.x,
+                text.y,
+                size,
+                text.color,
+                layer.blend_mode,
+                opacity,
+            ) {
+                // drawn
+            } else {
+                // No font available: fallback placeholder square.
+                draw_rect(&mut img, page, text.x, text.y - size * 0.8, size, size, scale,
+                    text.color, text.color, 0.0, BlendMode::Normal, 1.0);
+            }
         }
     }
 
@@ -328,7 +343,8 @@ fn draw_line_vector(img: &mut RgbaImage, mut x0: i32, mut y0: i32, x1: i32, y1: 
 impl Page {
     /// Export the page to a PNG file at `scale` pixels-per-page-unit.
     pub fn export_png(&self, path: &str, scale: f32) -> anyhow::Result<()> {
-        let img = render_page(self, scale);
+        let font = crate::font::FontContext::new();
+        let img = render_page(self, &font, scale);
         img.save(path).map_err(|e| anyhow::anyhow!("png save {path}: {e}"))
     }
 }

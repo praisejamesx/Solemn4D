@@ -9,6 +9,7 @@ pub mod canvas;
 pub mod comic;
 pub mod command;
 pub mod document;
+pub mod font;
 pub mod project;
 pub mod raster;
 pub mod render_png;
