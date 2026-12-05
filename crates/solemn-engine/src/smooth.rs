@@ -100,7 +100,7 @@ impl LazyBrush {
 
     /// Finish the stroke: emit final brush position if not already sampled.
     pub fn finish(&mut self) -> Option<Point> {
-        if let (Some(brush), Some(cursor)) = (self.brush_pos, self.cursor_pos) {
+        if let (Some(_brush), Some(cursor)) = (self.brush_pos, self.cursor_pos) {
             if let Some(last) = self.samples.last() {
                 let dx = cursor.x - last.x;
                 let dy = cursor.y - last.y;

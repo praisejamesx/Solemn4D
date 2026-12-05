@@ -22,6 +22,8 @@ pub struct Document {
     pub name: String,
     pub page: Page,
     pub library: AssetLibrary,
+    #[serde(default)]
+    pub characters: Vec<crate::character::CharacterModel>,
     #[serde(skip)]
     undo_stack: Vec<Page>,
     #[serde(skip)]
@@ -57,6 +59,7 @@ impl Document {
             name: name.into(),
             page: Page::new(1080.0, 720.0),
             library: AssetLibrary::default(),
+            characters: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             agent_session: None,

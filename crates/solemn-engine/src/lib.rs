@@ -6,6 +6,7 @@
 
 pub mod asset;
 pub mod canvas;
+pub mod character;
 pub mod comic;
 pub mod command;
 pub mod document;

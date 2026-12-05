@@ -7,9 +7,10 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
+use crate::character::{CharacterModel, CharacterPose, ViewType};
 use crate::comic::{
     BlendMode, BubbleShape, EffectLines, Panel, PerspectiveKind, PerspectiveRuler, ShapeItem,
-    ShapeKind, Screentone, TextItem, INK, PAPER, RED,
+    ShapeKind, Screentone, TextItem, Transform, INK, PAPER, RED,
 };
 use crate::document::{AgentStroke, Document};
 use crate::stroke::{BrushType, Point, Stroke};
@@ -162,6 +163,27 @@ pub fn tool_definitions() -> Value {
             "points": {"type": "array", "description": "Array of [x, y] pairs", "items": {"type": "array", "items": {"type": "number"}}},
             "color": {"type": "array", "default": [0.07, 0.09, 0.12, 1], "description": "Stroke color RGBA 0..1"},
             "width": {"type": "number", "default": 2},
+            "layer": {"type": "string", "description": "Target layer id"}
+        })),
+        tool("create_character", "Create a character model sheet with proportions and palette for cross-panel consistency.", json!({
+            "id": {"type": "string", "description": "Character ID (e.g. spider-man, batman)"},
+            "name": {"type": "string", "description": "Display name"},
+            "height": {"type": "number", "default": 180, "description": "Reference height in page units"}
+        })),
+        tool("add_character_pose", "Add a pre-built pose to a character's pose library.", json!({
+            "character_id": {"type": "string", "description": "Character ID"},
+            "pose_id": {"type": "string", "description": "Pose ID (e.g. standing, fighting, sitting)"},
+            "pose_name": {"type": "string", "description": "Display name"},
+            "x": {"type": "number", "default": 100},
+            "y": {"type": "number", "default": 100},
+            "scale": {"type": "number", "default": 1.0}
+        })),
+        tool("place_character", "Place a character from its model sheet onto the page at a given position and scale.", json!({
+            "character_id": {"type": "string", "description": "Character ID"},
+            "pose_id": {"type": "string", "description": "Pose ID to use (optional, defaults to first pose)"},
+            "x": {"type": "number", "default": 100},
+            "y": {"type": "number", "default": 100},
+            "scale": {"type": "number", "default": 1.0},
             "layer": {"type": "string", "description": "Target layer id"}
         })),
         tool("agent_begin_session", "Begin a live agent drawing session. Strokes drawn during the session appear in real time on the canvas.", json!({
@@ -824,6 +846,101 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             let points_count = points.len();
             doc.add_stroke(crate::stroke::Stroke::from_points(points, color, width, crate::stroke::BrushType::Ink));
             Ok(json!({ "ok": true, "layer": layer_id, "points": points_count }))
+        }
+        "create_character" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("create_character needs an id"))?
+                .to_string();
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            let height = arg_f(args, "height", 180.0).max(10.0);
+            if doc.characters.iter().any(|c| c.id == id) {
+                return Err(anyhow!("character {id} already exists"));
+            }
+            doc.characters.push(CharacterModel::new(&id, &name, height));
+            Ok(json!({ "ok": true, "id": id, "name": name, "height": height }))
+        }
+        "add_character_pose" => {
+            let character_id = args
+                .get("character_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("add_character_pose needs a character_id"))?
+                .to_string();
+            let pose_id = args
+                .get("pose_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("add_character_pose needs a pose_id"))?
+                .to_string();
+            let pose_name = args
+                .get("pose_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&pose_id)
+                .to_string();
+            let x = arg_f(args, "x", 100.0);
+            let y = arg_f(args, "y", 100.0);
+            let scale = arg_f(args, "scale", 1.0).max(0.1);
+            let character = doc
+                .characters
+                .iter_mut()
+                .find(|c| c.id == character_id)
+                .ok_or_else(|| anyhow!("character {character_id} not found"))?;
+            character.add_pose(CharacterPose {
+                id: pose_id.clone(),
+                name: pose_name.clone(),
+                view_type: ViewType::Front,
+                transform: Transform::new(x, y).with_scale(scale),
+                strokes: Vec::new(),
+            });
+            Ok(json!({ "ok": true, "character_id": character_id, "pose_id": pose_id, "name": pose_name }))
+        }
+        "place_character" => {
+            let character_id = args
+                .get("character_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("place_character needs a character_id"))?
+                .to_string();
+            let pose_id = args.get("pose_id").and_then(|v| v.as_str());
+            let x = arg_f(args, "x", 100.0);
+            let y = arg_f(args, "y", 100.0);
+            let scale = arg_f(args, "scale", 1.0).max(0.1);
+            let layer = args.get("layer").and_then(|v| v.as_str());
+            let character = doc
+                .characters
+                .iter()
+                .find(|c| c.id == character_id)
+                .ok_or_else(|| anyhow!("character {character_id} not found"))?;
+            let pose = if let Some(pid) = pose_id {
+                character.poses.iter().find(|p| p.id == pid).cloned()
+            } else {
+                character.poses.first().cloned()
+            };
+            let Some(pose) = pose else {
+                return Err(anyhow!("character {character_id} has no poses"));
+            };
+            let layer_id = layer.unwrap_or(doc.page.active_layer.as_deref().unwrap_or("layer-1")).to_string();
+            // Place the pose strokes on the page, scaled and positioned
+            doc.begin_undo();
+            let mut placed = 0;
+            for stroke in &pose.strokes {
+                let points: Vec<Point> = stroke
+                    .points
+                    .iter()
+                    .map(|(px, py)| Point::with_pressure(x + px * scale, y + py * scale, 1.0))
+                    .collect();
+                doc.add_stroke(crate::stroke::Stroke::from_points(
+                    points,
+                    stroke.color,
+                    stroke.width * scale,
+                    crate::stroke::BrushType::Ink,
+                ));
+                placed += 1;
+            }
+            Ok(json!({ "ok": true, "character_id": character_id, "pose_id": pose.id, "layer": layer_id, "strokes": placed }))
         }
 
         other => Err(anyhow!("unknown tool: {other}")),

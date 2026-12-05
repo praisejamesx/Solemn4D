@@ -40,6 +40,12 @@ impl Transform {
             rotation: 0.0,
         }
     }
+
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale_x = scale;
+        self.scale_y = scale;
+        self
+    }
 }
 
 impl Default for Transform {
