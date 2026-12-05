@@ -495,6 +495,10 @@ pub struct Layer {
     /// Optional backing bitmap for raster painting. Stored as RGBA8 bytes.
     #[serde(default)]
     pub raster: Option<RasterImage>,
+    /// Incremented whenever the raster mutates, so the UI can re-upload the
+    /// texture only when it actually changed.
+    #[serde(default)]
+    pub raster_version: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -517,6 +521,7 @@ impl Layer {
             shapes: Vec::new(),
             texts: Vec::new(),
             raster: None,
+            raster_version: 0,
         }
     }
 

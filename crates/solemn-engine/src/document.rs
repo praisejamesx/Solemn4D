@@ -162,7 +162,10 @@ impl Document {
             layer.strokes.clear();
             layer.shapes.clear();
             layer.texts.clear();
-            layer.raster = None;
+            if layer.raster.is_some() {
+                layer.raster = None;
+                layer.raster_version = layer.raster_version.wrapping_add(1);
+            }
         }
         true
     }
@@ -233,14 +236,14 @@ impl Document {
             Some(s) => s,
             None => return false,
         };
-        // Take the raster out of the layer so we can mutate it freely.
-        let mut raster = match self
-            .page
-            .layers
-            .iter_mut()
-            .find(|l| l.id == layer_id)
-            .and_then(|l| l.raster.take())
-        {
+        // Get the layer mutably once: bump the raster version and take the
+        // backing bitmap out so we can mutate it freely.
+        let mut raster = None;
+        if let Some(layer) = self.page.layers.iter_mut().find(|l| l.id == layer_id) {
+            layer.raster_version = layer.raster_version.wrapping_add(1);
+            raster = layer.raster.take();
+        }
+        let mut raster = match raster {
             Some(r) => r,
             None => return false,
         };

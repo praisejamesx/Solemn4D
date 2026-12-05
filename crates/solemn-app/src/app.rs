@@ -130,6 +130,9 @@ pub struct SolemnApp {
     pub mcp_log: Vec<String>,
     pub ctx: egui::Context,
     pub image_textures: HashMap<String, egui::TextureHandle>,
+    /// Cached raster textures per layer id, paired with the last uploaded
+    /// raster_version so we only re-upload when the bitmap changes.
+    pub raster_textures: HashMap<String, (egui::TextureHandle, u64)>,
 }
 
 impl SolemnApp {
@@ -172,6 +175,7 @@ impl SolemnApp {
             mcp_log: Vec::new(),
             ctx: cc.egui_ctx.clone(),
             image_textures: HashMap::new(),
+            raster_textures: HashMap::new(),
         };
         app.start_server();
         app
@@ -376,6 +380,33 @@ impl SolemnApp {
         let color_image = egui::ColorImage { size, pixels };
         let handle = ctx.load_texture(asset_id, color_image, Default::default());
         self.image_textures.insert(asset_id.to_string(), handle.clone());
+        Some(handle)
+    }
+
+    /// Upload (or re-upload when `version` changed) a layer's raster bitmap as
+    /// an egui texture. Returns the texture handle.
+    pub fn load_raster_texture(
+        &mut self,
+        ctx: &egui::Context,
+        layer_id: &str,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        version: u64,
+    ) -> Option<egui::TextureHandle> {
+        if let Some((handle, cached_version)) = self.raster_textures.get(layer_id) {
+            if *cached_version == version {
+                return Some(handle.clone());
+            }
+        }
+        let size = [width as usize, height as usize];
+        let tex_pixels: Vec<egui::Color32> = pixels
+            .chunks_exact(4)
+            .map(|c| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
+            .collect();
+        let color_image = egui::ColorImage { size, pixels: tex_pixels };
+        let handle = ctx.load_texture(layer_id, color_image, Default::default());
+        self.raster_textures.insert(layer_id.to_string(), (handle.clone(), version));
         Some(handle)
     }
 

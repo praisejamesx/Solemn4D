@@ -91,7 +91,7 @@ fn rgba(c: [f32; 4]) -> Rgba<u8> {
     ])
 }
 
-fn px(page: &Page, x: f32, y: f32, scale: f32) -> (u32, u32) {
+fn px(_page: &Page, x: f32, y: f32, scale: f32) -> (u32, u32) {
     ((x * scale).round() as u32, (y * scale).round() as u32)
 }
 
@@ -100,11 +100,11 @@ fn px(page: &Page, x: f32, y: f32, scale: f32) -> (u32, u32) {
 /// page units to output pixels.
 fn composite_raster(
     out: &mut RgbaImage,
-    page: &Page,
+    _page: &Page,
     raster: &crate::comic::RasterImage,
     mode: BlendMode,
     opacity: f32,
-    scale: f32,
+    _scale: f32,
 ) {
     let ow = out.width() as i32;
     let oh = out.height() as i32;

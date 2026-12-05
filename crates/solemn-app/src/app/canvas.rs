@@ -85,6 +85,40 @@ impl SolemnApp {
                     painter.image(handle.id(), screen_rect, uv, Color32::WHITE);
                 }
 
+                // Raster paint layers (full-page backing bitmaps), bottom to top.
+                // Drawn after panels so raster art sits on top of panel fills,
+                // but before vector strokes/shapes/text of the same layer.
+                let rasters: Vec<(String, u32, u32, Vec<u8>, u64)> =
+                    self.doc.page.layers.iter()
+                        .filter(|l| l.visible)
+                        .filter_map(|l| {
+                            let raster = l.raster.as_ref()?;
+                            Some((
+                                l.id.clone(),
+                                raster.width,
+                                raster.height,
+                                raster.pixels.clone(),
+                                l.raster_version,
+                            ))
+                        })
+                        .collect();
+                for (layer_id, w, h, pixels, version) in rasters {
+                    let Some(handle) = self.load_raster_texture(
+                        ctx,
+                        &layer_id,
+                        w,
+                        h,
+                        &pixels,
+                        version,
+                    ) else { continue; };
+                    let origin = self.page_origin();
+                    let min = to_screen(origin, zoom, 0.0, 0.0);
+                    let max = to_screen(origin, zoom, self.doc.page.width, self.doc.page.height);
+                    let screen_rect = Rect::from_min_max(min, max);
+                    let uv = egui::Rect::from_x_y_ranges(0.0..=1.0, 0.0..=1.0);
+                    painter.image(handle.id(), screen_rect, uv, Color32::WHITE);
+                }
+
                 // Guides.
                 let page_rect = self.page_rect();
                 if self.show_grid {
