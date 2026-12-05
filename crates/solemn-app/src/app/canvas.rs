@@ -296,6 +296,14 @@ impl SolemnApp {
                 match self.tool {
                     Tool::Pen | Tool::Eraser => {
                         self.doc.begin_undo();
+                        let active_layer_id = self
+                            .doc
+                            .page
+                            .active_layer
+                            .clone()
+                            .unwrap_or("layer-1".to_string());
+                        self.doc.ensure_raster(&active_layer_id);
+                        self.last_paint_pos = Some(page);
                         let mut stroke = if self.tool == Tool::Eraser {
                             InkStroke::eraser(self.width)
                         } else {
@@ -359,6 +367,36 @@ impl SolemnApp {
                                 stroke.points.push(Point::with_pressure(page.x, page.y, 1.0));
                             }
                         }
+                        // Paint into the active layer's raster bitmap (live paint).
+                        if matches!(self.tool, Tool::Pen | Tool::Eraser) {
+                            if let Some(last) = self.last_paint_pos.take() {
+                                let active_layer_id = self
+                                    .doc
+                                    .page
+                                    .active_layer
+                                    .clone()
+                                    .unwrap_or("layer-1".to_string());
+                                let color = if self.tool == Tool::Eraser {
+                                    [1.0, 1.0, 1.0, 1.0]
+                                } else {
+                                    let mut c = color_to_array(self.color);
+                                    c[3] *= self.opacity;
+                                    c
+                                };
+                                let ok = self.doc.paint_stroke(
+                                    &active_layer_id,
+                                    &[
+                                        Point::new(last.x, last.y),
+                                        Point::new(page.x, page.y),
+                                    ],
+                                    color,
+                                    self.width,
+                                );
+                                self.last_paint_pos = if ok { Some(page) } else { None };
+                            } else {
+                                self.last_paint_pos = Some(page);
+                            }
+                        }
                     }
                     DragState::Shape => {
                         self.shape_end = page;
@@ -400,6 +438,7 @@ impl SolemnApp {
         if response.drag_stopped() {
             match self.drag {
                 DragState::Stroke => {
+                    self.last_paint_pos = None;
                     if let Some(stroke) = self.current_stroke.take() {
                         if !stroke.points.is_empty() {
                             self.doc.page.push_stroke(stroke);
