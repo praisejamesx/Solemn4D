@@ -363,8 +363,117 @@ fn slug(input: &str) -> String {
 }
 
 // ────────────────────────────────────────────────────────────────────
-// Blend modes (Photoshop-style layer compositing)
+// Perspective rulers (1/2/3-point) for brush snapping
 // ────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PerspectiveKind {
+    OnePoint,
+    TwoPoint,
+    ThreePoint,
+}
+
+impl Default for PerspectiveKind {
+    fn default() -> Self {
+        PerspectiveKind::TwoPoint
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PerspectiveRuler {
+    pub id: String,
+    pub kind: PerspectiveKind,
+    pub vanishing_points: Vec<(f32, f32)>,
+    pub horizon_y: f32,
+    pub color: [f32; 4],
+    pub visible: bool,
+    pub locked: bool,
+}
+
+impl PerspectiveRuler {
+    pub fn new(id: impl Into<String>, kind: PerspectiveKind, points: Vec<(f32, f32)>, horizon_y: f32) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            vanishing_points: points,
+            horizon_y,
+            color: [0.86, 0.15, 0.15, 0.5],
+            visible: true,
+            locked: false,
+        }
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Screentone / halftone pattern
+// ────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Screentone {
+    pub id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub lines_per_inch: f32,
+    pub density: f32, // 0..1
+    pub angle: f32,   // degrees
+    pub color: [f32; 4],
+    pub visible: bool,
+    pub locked: bool,
+}
+
+impl Screentone {
+    pub fn new(id: impl Into<String>, x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            id: id.into(),
+            x,
+            y,
+            width: width.max(1.0),
+            height: height.max(1.0),
+            lines_per_inch: 60.0,
+            density: 0.5,
+            angle: 45.0,
+            color: [0.07, 0.09, 0.12, 1.0],
+            visible: true,
+            locked: false,
+        }
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Manga effect lines (speed lines, impact lines)
+// ────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EffectLines {
+    pub id: String,
+    pub cx: f32,
+    pub cy: f32,
+    pub radius: f32,
+    pub count: usize,
+    pub width: f32,
+    pub color: [f32; 4],
+    pub visible: bool,
+    pub locked: bool,
+}
+
+impl EffectLines {
+    pub fn new(id: impl Into<String>, cx: f32, cy: f32, radius: f32, count: usize) -> Self {
+        Self {
+            id: id.into(),
+            cx,
+            cy,
+            radius: radius.max(10.0),
+            count: count.max(1),
+            width: 2.0,
+            color: [0.86, 0.15, 0.15, 1.0],
+            visible: true,
+            locked: false,
+        }
+    }
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlendMode {
@@ -560,6 +669,12 @@ pub struct Page {
     pub background: [f32; 4],
     #[serde(default)]
     pub image_instances: Vec<ImageInstance>,
+    #[serde(default)]
+    pub perspective_rulers: Vec<PerspectiveRuler>,
+    #[serde(default)]
+    pub screentones: Vec<Screentone>,
+    #[serde(default)]
+    pub effect_lines: Vec<EffectLines>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -613,6 +728,9 @@ impl Page {
             active_layer: Some("layer-1".to_string()),
             background: PAPER,
             image_instances: Vec::new(),
+            perspective_rulers: Vec::new(),
+            screentones: Vec::new(),
+            effect_lines: Vec::new(),
         }
     }
 
@@ -648,6 +766,18 @@ impl Page {
 
     pub fn find_image_instance(&self, id: &str) -> Option<&ImageInstance> {
         self.image_instances.iter().find(|i| i.id == id)
+    }
+
+    pub fn find_perspective_ruler_mut(&mut self, id: &str) -> Option<&mut PerspectiveRuler> {
+        self.perspective_rulers.iter_mut().find(|r| r.id == id)
+    }
+
+    pub fn find_screentone_mut(&mut self, id: &str) -> Option<&mut Screentone> {
+        self.screentones.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn find_effect_lines_mut(&mut self, id: &str) -> Option<&mut EffectLines> {
+        self.effect_lines.iter_mut().find(|e| e.id == id)
     }
 
     // ── active layer ────────────────────────────────────────────────
@@ -714,6 +844,9 @@ impl Page {
             + self.bubbles.len()
             + self.sound_effects.len()
             + self.image_instances.len()
+            + self.perspective_rulers.len()
+            + self.screentones.len()
+            + self.effect_lines.len()
     }
 
     // ── SVG export ──────────────────────────────────────────────────

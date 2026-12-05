@@ -345,7 +345,7 @@ impl SolemnApp {
                             }
                         }
                     }
-                    Tool::Text | Tool::Pan => {}
+                    Tool::Text | Tool::Pan | Tool::PanelCutter | Tool::Perspective | Tool::Screentone | Tool::EffectLines | Tool::Bubble => {}
                 }
             }
         }

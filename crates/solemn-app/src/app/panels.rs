@@ -183,25 +183,32 @@ impl SolemnApp {
                 );
                 ui.add_space(4.0);
                 egui::Grid::new("tools_grid")
-                    .num_columns(2)
-                    .spacing(egui::vec2(6.0, 6.0))
+                    .num_columns(4)
+                    .spacing(egui::vec2(8.0, 8.0))
                     .show(ui, |ui| {
-                        for (i, tool) in Tool::ALL.iter().enumerate() {
-                            let selected = self.tool == *tool;
-                            let text = format!("{}  {}", tool.label(), tool.key());
-                            if ui
-                                .add_sized(
-                                    [90.0, 30.0],
-                                    egui::SelectableLabel::new(selected, text),
-                                )
-                                .clicked()
-                            {
-                                self.tool = *tool;
+                        for tool in Tool::ALL {
+                            let selected = self.tool == tool;
+                            let icon = match tool {
+                                Tool::Select => "↗",
+                                Tool::Pen => "●",
+                                Tool::Eraser => "○",
+                                Tool::Line => "─",
+                                Tool::Rect => "▭",
+                                Tool::Ellipse => "○",
+                                Tool::Text => "T",
+                                Tool::Pan => "⇆",
+                                Tool::PanelCutter => "✂",
+                                Tool::Perspective => "∠",
+                                Tool::Screentone => "▣",
+                                Tool::EffectLines => "═",
+                                Tool::Bubble => "💬",
+                            };
+                            if theme::tool_chip(ui, icon, tool.label(), selected).clicked() {
+                                self.tool = tool;
                                 self.status = format!("TOOL // {}", tool.label().to_uppercase());
+                                self.selection = Selection::None;
                             }
-                            if i % 2 == 1 {
-                                ui.end_row();
-                            }
+                            ui.end_row();
                         }
                     });
 

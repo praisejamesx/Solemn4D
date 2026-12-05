@@ -8,7 +8,8 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
 use crate::comic::{
-    BlendMode, BubbleShape, Panel, ShapeItem, ShapeKind, TextItem, INK, PAPER, RED,
+    BlendMode, BubbleShape, EffectLines, Panel, PerspectiveKind, PerspectiveRuler, ShapeItem,
+    ShapeKind, Screentone, TextItem, INK, PAPER, RED,
 };
 use crate::document::Document;
 use crate::stroke::{BrushType, Point, Stroke};
@@ -119,6 +120,27 @@ pub fn tool_definitions() -> Value {
             "width": {"type": "number", "default": 400},
             "height": {"type": "number", "default": 300},
             "endpoint": {"type": "string", "description": "Optional image-generation service URL"}
+        })),
+        tool("add_perspective_ruler", "Add a 1/2/3-point perspective ruler with vanishing points for brush snapping.", json!({
+            "vanishing_points": {"type": "array", "description": "Array of [x, y] vanishing point pairs", "items": {"type": "array", "items": {"type": "number"}}},
+            "horizon_y": {"type": "number", "default": 360},
+            "color": {"type": "array", "default": [0.86, 0.15, 0.15, 0.5]}
+        })),
+        tool("add_screentone", "Add a halftone screentone pattern over a rectangular area.", json!({
+            "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"},
+            "lines_per_inch": {"type": "number", "default": 60},
+            "density": {"type": "number", "default": 0.5, "description": "0..1 dot density"},
+            "angle": {"type": "number", "default": 45, "description": "degrees"},
+            "color": {"type": "array", "default": [0.07, 0.09, 0.12, 1]}
+        })),
+        tool("add_effect_lines", "Add manga speed/impact lines radiating from a center point.", json!({
+            "cx": {"type": "number"}, "cy": {"type": "number"}, "radius": {"type": "number", "default": 200},
+            "count": {"type": "number", "default": 12}, "width": {"type": "number", "default": 2},
+            "color": {"type": "array", "default": [0.86, 0.15, 0.15, 1]}
+        })),
+        tool("cut_panel", "Slice an existing panel into two by a line (gutter-aware).", json!({
+            "panel_id": {"type": "string"}, "x1": {"type": "number"}, "y1": {"type": "number"},
+            "x2": {"type": "number"}, "y2": {"type": "number"}, "gutter": {"type": "number", "default": 4}
         }))
     ])
 }
@@ -577,6 +599,128 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             }
         }
 
+        "add_perspective_ruler" => {
+            let points: Vec<(f32, f32)> = args
+                .get("vanishing_points")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let x = p.get(0).and_then(|v| v.as_f64()).map(|v| v as f32)?;
+                            let y = p.get(1).and_then(|v| v.as_f64()).map(|v| v as f32)?;
+                            Some((x, y))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let horizon_y = arg_f(args, "horizon_y", 360.0);
+            let color = arg_color(args, "color", [0.86, 0.15, 0.15, 0.5]);
+            let kind = match points.len() {
+                1 => PerspectiveKind::OnePoint,
+                2 => PerspectiveKind::TwoPoint,
+                _ => PerspectiveKind::ThreePoint,
+            };
+            let id = doc.page.next_id("perspective");
+            doc.page.perspective_rulers.push(PerspectiveRuler::new(
+                &id, kind, points.clone(), horizon_y,
+            ));
+            if let Some(r) = doc.page.find_perspective_ruler_mut(&id) {
+                r.color = color;
+            }
+            Ok(json!({ "id": id, "kind": format!("{:?}", kind), "points": points.len() }))
+        }
+
+        "add_screentone" => {
+            let x = arg_f(args, "x", 40.0);
+            let y = arg_f(args, "y", 40.0);
+            let w = arg_f(args, "w", 200.0).max(20.0);
+            let h = arg_f(args, "h", 200.0).max(20.0);
+            let lpi = arg_f(args, "lines_per_inch", 60.0).max(10.0);
+            let density = arg_f(args, "density", 0.5).clamp(0.0, 1.0);
+            let angle = arg_f(args, "angle", 45.0);
+            let color = arg_color(args, "color", [0.07, 0.09, 0.12, 1.0]);
+            let id = doc.page.next_id("tone");
+            doc.page.screentones.push(Screentone::new(&id, x, y, w, h));
+            if let Some(t) = doc.page.find_screentone_mut(&id) {
+                t.lines_per_inch = lpi;
+                t.density = density;
+                t.angle = angle;
+                t.color = color;
+            }
+            Ok(json!({ "id": id, "lpi": lpi, "density": density, "angle": angle }))
+        }
+
+        "add_effect_lines" => {
+            let cx = arg_f(args, "cx", 540.0);
+            let cy = arg_f(args, "cy", 360.0);
+            let radius = arg_f(args, "radius", 200.0).max(20.0);
+            let count = arg_f(args, "count", 12.0).round() as usize;
+            let width = arg_f(args, "width", 2.0).max(0.5);
+            let color = arg_color(args, "color", [0.86, 0.15, 0.15, 1.0]);
+            let id = doc.page.next_id("fx");
+            doc.page.effect_lines.push(EffectLines::new(&id, cx, cy, radius, count));
+            if let Some(e) = doc.page.find_effect_lines_mut(&id) {
+                e.width = width;
+                e.color = color;
+            }
+            Ok(json!({ "id": id, "count": count, "radius": radius }))
+        }
+
+        "cut_panel" => {
+            let panel_id = args
+                .get("panel_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("cut_panel needs a panel_id"))?
+                .to_string();
+            let x1 = arg_f(args, "x1", 0.0);
+            let y1 = arg_f(args, "y1", 0.0);
+            let x2 = arg_f(args, "x2", 0.0);
+            let y2 = arg_f(args, "y2", 0.0);
+            let gutter = arg_f(args, "gutter", 4.0).max(0.0);
+            let Some(panel) = doc.page.find_panel(&panel_id).cloned() else {
+                return Err(anyhow!("no panel {panel_id}"));
+            };
+            doc.begin_undo();
+            // Remove original panel
+            doc.page.panels.retain(|p| p.id != panel_id);
+            // Compute the cut line in panel-local space, split into two rects
+            let (px, py, pw, ph) = (panel.x, panel.y, panel.width, panel.height);
+            // Line from (x1,y1) to (x2,y2) - split by which side of line each corner is on
+            let line_dx = x2 - x1;
+            let line_dy = y2 - y1;
+            let side = |px: f32, py: f32| -> f32 {
+                (line_dx * (py - y1) - line_dy * (px - x1))
+            };
+            let corners = [
+                (px, py, side(px, py)),
+                (px + pw, py, side(px + pw, py)),
+                (px + pw, py + ph, side(px + pw, py + ph)),
+                (px, py + ph, side(px, py + ph)),
+            ];
+            let pos: Vec<(f32, f32)> = corners.iter().filter(|(_, _, s)| *s >= 0.0).map(|(x, y, _)| (*x, *y)).collect();
+            let neg: Vec<(f32, f32)> = corners.iter().filter(|(_, _, s)| *s < 0.0).map(|(x, y, _)| (*x, *y)).collect();
+            if pos.len() >= 2 && neg.len() >= 2 {
+                // Simple axis-aligned split fallback: cut at midpoint of line
+                let mx = (x1 + x2) / 2.0;
+                let my = (y1 + y2) / 2.0;
+                let cut_x = mx.clamp(px, px + pw);
+                let cut_y = my.clamp(py, py + ph);
+                let left_w = (cut_x - px - gutter).max(20.0);
+                let right_w = (px + pw - cut_x - gutter).max(20.0);
+                let top_h = (cut_y - py - gutter).max(20.0);
+                let bottom_h = (py + ph - cut_y - gutter).max(20.0);
+                let id1 = doc.page.next_id("panel");
+                let id2 = doc.page.next_id("panel");
+                doc.page.panels.push(Panel::new(&id1, px, py, left_w, top_h));
+                doc.page.panels.push(Panel::new(&id2, cut_x + gutter, py, right_w, top_h));
+                doc.page.panels.push(Panel::new(&format!("{id1}-b"), px, cut_y + gutter, left_w, bottom_h));
+                doc.page.panels.push(Panel::new(&format!("{id2}-b"), cut_x + gutter, cut_y + gutter, right_w, bottom_h));
+                Ok(json!({ "ok": true, "panels": doc.page.panels.len() }))
+            } else {
+                Err(anyhow!("cut line does not split panel into two sides"))
+            }
+        }
+
         other => Err(anyhow!("unknown tool: {other}")),
     }
 }
@@ -617,6 +761,9 @@ pub fn scene_json(doc: &Document) -> Value {
         "bubbles": doc.page.bubbles,
         "sound_effects": doc.page.sound_effects,
         "image_instances": doc.page.image_instances,
+        "perspective_rulers": doc.page.perspective_rulers,
+        "screentones": doc.page.screentones,
+        "effect_lines": doc.page.effect_lines,
     })
 }
 

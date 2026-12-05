@@ -27,10 +27,15 @@ pub enum Tool {
     Ellipse,
     Text,
     Pan,
+    PanelCutter,
+    Perspective,
+    Screentone,
+    EffectLines,
+    Bubble,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] = [
+    pub const ALL: [Tool; 13] = [
         Tool::Select,
         Tool::Pen,
         Tool::Eraser,
@@ -39,6 +44,11 @@ impl Tool {
         Tool::Ellipse,
         Tool::Text,
         Tool::Pan,
+        Tool::PanelCutter,
+        Tool::Perspective,
+        Tool::Screentone,
+        Tool::EffectLines,
+        Tool::Bubble,
     ];
 
     pub fn label(self) -> &'static str {
@@ -51,6 +61,11 @@ impl Tool {
             Tool::Ellipse => "Ellipse",
             Tool::Text => "Text",
             Tool::Pan => "Pan",
+            Tool::PanelCutter => "Panel Cutter",
+            Tool::Perspective => "Perspective",
+            Tool::Screentone => "Screentone",
+            Tool::EffectLines => "Effect Lines",
+            Tool::Bubble => "Bubble",
         }
     }
 
@@ -64,6 +79,11 @@ impl Tool {
             Tool::Ellipse => "O",
             Tool::Text => "T",
             Tool::Pan => "H",
+            Tool::PanelCutter => "C",
+            Tool::Perspective => "P",
+            Tool::Screentone => "S",
+            Tool::EffectLines => "F",
+            Tool::Bubble => "Q",
         }
     }
 }
