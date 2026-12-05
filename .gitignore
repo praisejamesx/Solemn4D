@@ -1,4 +1,8 @@
 /target
 /export
+*.log
+build-*.log
+app.err.log
+app.out.log
 **/*.rs.bk
 .DS_Store

@@ -7,12 +7,13 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use image::{GenericImageView, ImageReader};
 use serde::{Deserialize, Serialize};
 
-use crate::asset::AssetLibrary;
+use crate::asset::{Asset, AssetLibrary};
 use crate::comic::{
-    Bubble, BubbleShape, Layer, Page, Panel, ShapeItem, ShapeKind, SoundEffect, TextItem, INK,
-    MUTED_INK, PAPER, RED,
+    Bubble, BubbleShape, ImageInstance, Layer, Page, Panel, ShapeItem, ShapeKind, SoundEffect,
+    TextItem, INK, MUTED_INK, PAPER, RED,
 };
 use crate::stroke::{BrushType, Point, Stroke};
 
@@ -213,6 +214,48 @@ impl Document {
         sfx.y = y;
         self.page.sound_effects.push(sfx);
         id
+    }
+
+    pub fn add_image_instance(&mut self, asset_id: &str, x: f32, y: f32, width: f32, height: f32) -> String {
+        self.begin_undo();
+        let id = self.page.next_id("image");
+        self.page.image_instances.push(ImageInstance::new(&id, asset_id, x, y, width, height));
+        id
+    }
+
+    pub fn remove_image_instance(&mut self, id: &str) -> bool {
+        if !self.page.image_instances.iter().any(|i| i.id == id) {
+            return false;
+        }
+        self.begin_undo();
+        self.page.image_instances.retain(|i| i.id != id);
+        true
+    }
+
+    /// Import an image file into the asset library and place an instance on the page.
+    pub fn import_image(&mut self, path: &str, x: f32, y: f32, width: f32, height: f32) -> Result<String> {
+        let img = ImageReader::open(path)
+            .with_context(|| format!("opening image {}", path))?
+            .decode()
+            .with_context(|| format!("decoding image {}", path))?;
+        let (iw, ih) = img.dimensions();
+        let aspect = iw as f32 / ih as f32;
+        let (w, h) = if width > 0.0 {
+            (width.max(1.0), (width.max(1.0) / aspect).max(1.0))
+        } else if height > 0.0 {
+            ((height.max(1.0) * aspect).max(1.0), height.max(1.0))
+        } else {
+            (200.0, 200.0 / aspect.max(0.01))
+        };
+        let asset_id = self.page.next_id("img-asset");
+        self.library.images.push(Asset {
+            id: asset_id.clone(),
+            name: path.to_string(),
+            tags: vec![],
+            data: serde_json::json!({ "path": path, "w": iw, "h": ih }),
+        });
+        let instance_id = self.add_image_instance(&asset_id, x, y, w, h);
+        Ok(instance_id)
     }
 
     // ── io ──────────────────────────────────────────────────────────

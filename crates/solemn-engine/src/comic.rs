@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::stroke::Stroke;
+use crate::render_png::render_page;
 
 // ────────────────────────────────────────────────────────────────────
 // Theme defaults (light paper, dark ink, red accent)
@@ -425,6 +426,41 @@ pub struct Page {
     pub active_layer: Option<String>,
     #[serde(default)]
     pub background: [f32; 4],
+    #[serde(default)]
+    pub image_instances: Vec<ImageInstance>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImageInstance {
+    pub id: String,
+    pub asset_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub transform: Transform,
+    pub visible: bool,
+    pub locked: bool,
+}
+
+impl ImageInstance {
+    pub fn new(id: impl Into<String>, asset_id: impl Into<String>, x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            id: id.into(),
+            asset_id: asset_id.into(),
+            x,
+            y,
+            width: width.max(1.0),
+            height: height.max(1.0),
+            transform: Transform::new(0.0, 0.0),
+            visible: true,
+            locked: false,
+        }
+    }
+
+    pub fn rect(&self) -> (f32, f32, f32, f32) {
+        (self.x, self.y, self.width.max(1.0), self.height.max(1.0))
+    }
 }
 
 impl Default for Page {
@@ -444,6 +480,7 @@ impl Page {
             layers: vec![Layer::new("layer-1", "Ink")],
             active_layer: Some("layer-1".to_string()),
             background: PAPER,
+            image_instances: Vec::new(),
         }
     }
 
@@ -471,6 +508,14 @@ impl Page {
 
     pub fn find_sfx(&self, id: &str) -> Option<&SoundEffect> {
         self.sound_effects.iter().find(|s| s.id == id)
+    }
+
+    pub fn find_image_instance_mut(&mut self, id: &str) -> Option<&mut ImageInstance> {
+        self.image_instances.iter_mut().find(|i| i.id == id)
+    }
+
+    pub fn find_image_instance(&self, id: &str) -> Option<&ImageInstance> {
+        self.image_instances.iter().find(|i| i.id == id)
     }
 
     // ── active layer ────────────────────────────────────────────────
@@ -536,6 +581,13 @@ impl Page {
             + self.panels.len()
             + self.bubbles.len()
             + self.sound_effects.len()
+            + self.image_instances.len()
+    }
+
+    /// Export the page to a PNG file at `scale` pixels-per-page-unit.
+    pub fn export_png(&self, path: &str, scale: f32) -> anyhow::Result<()> {
+        let img = render_page(self, scale);
+        img.save(path).map_err(|e| anyhow::anyhow!("png save {path}: {e}"))
     }
 
     // ── SVG export ──────────────────────────────────────────────────

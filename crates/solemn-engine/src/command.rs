@@ -90,7 +90,26 @@ pub fn tool_definitions() -> Value {
         tool("export_svg", "Export the page to an SVG file.", json!({"path": {"type": "string"}})),
         tool("save_project", "Save the project JSON.", json!({"path": {"type": "string"}})),
         tool("load_project", "Load a project JSON file.", json!({"path": {"type": "string"}})),
-        tool("load_demo", "Load the built-in demo comic page.", json!({}))
+        tool("load_demo", "Load the built-in demo comic page.", json!({})),
+        tool("import_image", "Import an image file into the asset library and place an instance on the page.", json!({
+            "path": {"type": "string", "description": "Path to a PNG/JPG image file"},
+            "x": {"type": "number", "default": 100},
+            "y": {"type": "number", "default": 100},
+            "width": {"type": "number", "default": 0},
+            "height": {"type": "number", "default": 0}
+        })),
+        tool("export_png", "Render the page to a PNG file.", json!({
+            "path": {"type": "string", "default": "export/solemn4d.png"},
+            "scale": {"type": "number", "default": 2}
+        })),
+        tool("ai_generate_panel", "Generate panel art from a prompt via the configured image endpoint and place it on the page.", json!({
+            "prompt": {"type": "string", "description": "Image generation prompt"},
+            "x": {"type": "number", "default": 100},
+            "y": {"type": "number", "default": 100},
+            "width": {"type": "number", "default": 400},
+            "height": {"type": "number", "default": 300},
+            "endpoint": {"type": "string", "description": "Optional image-generation service URL"}
+        }))
     ])
 }
 
@@ -440,6 +459,71 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             Ok(json!({ "ok": true }))
         }
 
+        "import_image" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("import_image needs a path"))?
+                .to_string();
+            let x = arg_f(args, "x", 100.0);
+            let y = arg_f(args, "y", 100.0);
+            let width = arg_f(args, "width", 0.0);
+            let height = arg_f(args, "height", 0.0);
+            let id = doc.import_image(&path, x, y, width, height)?;
+            Ok(json!({ "id": id, "path": path }))
+        }
+
+        "export_png" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("export/solemn4d.png")
+                .to_string();
+            let scale = arg_f(args, "scale", 2.0).max(0.5);
+            doc.page.export_png(&path, scale)?;
+            Ok(json!({ "path": path, "scale": scale }))
+        }
+
+        "ai_generate_panel" => {
+            let prompt = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("ai_generate_panel needs a prompt"))?
+                .to_string();
+            let x = arg_f(args, "x", 100.0);
+            let y = arg_f(args, "y", 100.0);
+            let width = arg_f(args, "width", 400.0).max(50.0);
+            let height = arg_f(args, "height", 300.0).max(50.0);
+            let endpoint = args.get("endpoint").and_then(|v| v.as_str());
+            if let Some(ep) = endpoint {
+                match http_post_image(&ep, &prompt) {
+                    Ok(saved_path) => {
+                        let placed_id = doc.import_image(&saved_path, x, y, width, height)?;
+                        let note = format!("generated from {}", ep);
+                        return Ok(json!({ "id": placed_id, "prompt": prompt, "note": note }));
+                    }
+                    Err(err) => {
+                        // fallback: place a red placeholder panel so the page isn't blank
+                        let placed_id = doc.add_panel(x, y, width, height);
+                        if let Some(p) = doc.page.find_panel_mut(&placed_id) {
+                            p.fill_color = [0.86, 0.15, 0.15, 1.0];
+                            p.border_color = INK;
+                        }
+                        let note = format!("endpoint unreachable ({err}), placeholder placed");
+                        return Ok(json!({ "id": placed_id, "prompt": prompt, "note": note }));
+                    }
+                }
+            } else {
+                let placed_id = doc.add_panel(x, y, width, height);
+                if let Some(p) = doc.page.find_panel_mut(&placed_id) {
+                    p.fill_color = [0.2, 0.25, 0.3, 1.0];
+                    p.border_color = INK;
+                }
+                let note = "no endpoint configured; placeholder placed".to_string();
+                return Ok(json!({ "id": placed_id, "prompt": prompt, "note": note }));
+            }
+        }
+
         other => Err(anyhow!("unknown tool: {other}")),
     }
 }
@@ -477,6 +561,7 @@ pub fn scene_json(doc: &Document) -> Value {
         "panels": doc.page.panels,
         "bubbles": doc.page.bubbles,
         "sound_effects": doc.page.sound_effects,
+        "image_instances": doc.page.image_instances,
     })
 }
 
@@ -766,3 +851,70 @@ pub fn palette() -> Vec<(&'static str, [f32; 4])> {
         ("LIGHT GREY", [0.80, 0.82, 0.85, 1.0]),
     ]
 }
+
+// ── tiny HTTP client (no external deps) ────────────────────────────────
+
+fn http_post_image(endpoint: &str, prompt: &str) -> Result<String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let url = endpoint.strip_prefix("http://").unwrap_or(endpoint);
+    let (host_port, path) = match url.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (url, "/".to_string()),
+    };
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(80)),
+        None => (host_port.to_string(), 80),
+    };
+
+    let body = serde_json::json!({ "prompt": prompt }).to_string();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+
+    let mut stream = TcpStream::connect((host.as_str(), port))
+        .map_err(|e| anyhow!("connect {endpoint}: {e}"))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    stream.write_all(request.as_bytes())?;
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+
+    let text = String::from_utf8_lossy(&response);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head.lines().next().unwrap_or("");
+    if !status.starts_with("HTTP/1.1 2") && !status.starts_with("HTTP/1.0 2") {
+        return Err(anyhow!("image endpoint returned: {status}"));
+    }
+
+    // Save body as a PNG. Many endpoints return JSON with a URL; if body isn't
+    // PNG magic, treat it as JSON and look for an image url field.
+    if body.starts_with("\u{89}PNG") {
+        let out = format!("export/generated-{}.png", slug(prompt));
+        std::fs::create_dir_all("export")?;
+        std::fs::write(&out, body.as_bytes())?;
+        return Ok(out);
+    }
+    // JSON response: try to extract an image url
+    let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let img_url = json.get("url").or_else(|| json.get("image")).and_then(|v| v.as_str());
+    if let Some(url) = img_url {
+        return Err(anyhow!("endpoint returned image url {url}; download not yet wired"));
+    }
+    Err(anyhow!("image endpoint returned no usable image body"))
+}
+
+fn slug(input: &str) -> String {
+    let mut out = String::new();
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() || ch == ' ' {
+            out.push(ch);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').replace(' ', "-").to_lowercase()
+}
+

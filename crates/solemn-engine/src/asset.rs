@@ -33,6 +33,8 @@ pub struct AssetLibrary {
     pub bubbles: Vec<Asset>,
     #[serde(default)]
     pub sound_effects: Vec<Asset>,
+    #[serde(default)]
+    pub images: Vec<Asset>,
 }
 
 impl AssetLibrary {
@@ -64,6 +66,7 @@ impl AssetLibrary {
             + self.backgrounds.len()
             + self.bubbles.len()
             + self.sound_effects.len()
+            + self.images.len()
     }
 }
 
