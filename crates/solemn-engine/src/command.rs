@@ -822,7 +822,7 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 smooth,
             });
             for p in &points {
-                brush.feed(p.x, p.y, p.pressure);
+                brush.feed(p.x, p.y, p.pressure, None);
             }
             let stroke = brush.into_stroke(color, width);
             let smoothed = smooth::smooth_stroke(&stroke, 3);

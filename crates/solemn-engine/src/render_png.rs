@@ -86,6 +86,12 @@ pub fn render_page(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
         }
     }
 
+    // screentones (halftone patterns)
+    for tone in &page.screentones {
+        if !tone.visible { continue; }
+        draw_screentone(&mut img, page, tone, scale);
+    }
+
     // sound effects (colored box placeholder)
     for sfx in &page.sound_effects {
         if !sfx.visible { continue; }
@@ -95,6 +101,77 @@ pub fn render_page(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
     }
 
     img
+}
+
+/// Render a halftone screentone pattern over a rectangular area.
+/// Uses rotated dot grid: dots at angle, size varies with density.
+fn draw_screentone(img: &mut RgbaImage, page: &Page, tone: &crate::comic::Screentone, scale: f32) {
+    let (ox, oy) = px(page, tone.x, tone.y, scale);
+    let w_px = (tone.width * scale).round() as i32;
+    let h_px = (tone.height * scale).round() as i32;
+    let (iw, ih) = img.dimensions();
+    let ox = ox as i32;
+    let oy = oy as i32;
+    if ox < 0 || oy < 0 || ox >= iw as i32 || oy >= ih as i32 {
+        return;
+    }
+
+    let angle_rad = tone.angle.to_radians();
+    let cos_a = angle_rad.cos();
+    let sin_a = angle_rad.sin();
+
+    // Dot spacing in pixels based on lines per inch.
+    // Assume 96 DPI screen: lpi dots per inch -> 96/lpi dots per pixel -> spacing in pixels.
+    let spacing_px = 96.0 / tone.lines_per_inch.max(1.0);
+    let max_dot = spacing_px * 0.9;
+
+    let color = tone.color;
+
+    for dy in 0..h_px {
+        let yy = oy as i32 + dy;
+        if yy < 0 || yy >= ih as i32 { continue; }
+        for dx in 0..w_px {
+            let xx = ox as i32 + dx;
+            if xx < 0 || xx >= iw as i32 { continue; }
+
+            // Relative position in screentone space.
+            let rel_x = dx as f32;
+            let rel_y = dy as f32;
+
+            // Rotate coordinates by angle.
+            let rx = rel_x * cos_a - rel_y * sin_a;
+            let ry = rel_x * sin_a + rel_y * cos_a;
+
+            // Grid position.
+            let gx = rx / spacing_px;
+            let gy = ry / spacing_px;
+
+            // Distance to nearest grid center.
+            let cx = gx.round();
+            let cy = gy.round();
+            let dx_grid = (gx - cx).abs();
+            let dy_grid = (gy - cy).abs();
+            let dist = (dx_grid * dx_grid + dy_grid * dy_grid).sqrt() * spacing_px;
+
+            // Dot radius based on density.
+            let dot_radius = max_dot * tone.density;
+
+            if dist <= dot_radius {
+                let existing = img.get_pixel(xx as u32, yy as u32);
+                let out = BlendMode::Normal.blend(
+                    [color[0], color[1], color[2], color[3]],
+                    [existing[0] as f32 / 255.0, existing[1] as f32 / 255.0, existing[2] as f32 / 255.0, existing[3] as f32 / 255.0],
+                    1.0,
+                );
+                img.put_pixel(xx as u32, yy as u32, Rgba([
+                    (out[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (out[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (out[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (out[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+                ]));
+            }
+        }
+    }
 }
 
 fn rgba(c: [f32; 4]) -> Rgba<u8> {
