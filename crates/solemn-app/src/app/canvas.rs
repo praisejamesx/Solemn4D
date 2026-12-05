@@ -158,6 +158,33 @@ impl SolemnApp {
                     }
                 }
 
+                // Live agent drawing strokes — rendered with a red glow so you
+                // can watch the agent draw in real time.
+                self.agent_phase += 0.15;
+                if self.agent_strokes.is_empty() && self.agent_session.is_some() {
+                    self.agent_session = None;
+                }
+                for stroke in &self.doc.agent_strokes {
+                    let points: Vec<Pos2> = stroke
+                        .points
+                        .iter()
+                        .map(|p| to_screen(origin, zoom, p.x, p.y))
+                        .collect();
+                    if points.len() >= 2 {
+                        let width = (stroke.width * zoom).max(1.0);
+                        let color = scaled_color(stroke.color, 1.0);
+                        // Glow trail
+                        let glow_width = width * 2.5;
+                        let glow_color = theme::red_alpha(60);
+                        painter.add(egui::Shape::line(
+                            points.clone(),
+                            egui::Stroke::new(glow_width, glow_color),
+                        ));
+                        // Core stroke
+                        painter.add(egui::Shape::line(points, egui::Stroke::new(width, color)));
+                    }
+                }
+
                 // In-progress stroke / shape previews.
                 if let Some(stroke) = &self.current_stroke {
                     render_stroke(&painter, stroke, origin, zoom, 1.0);

@@ -11,7 +11,7 @@ use crate::comic::{
     BlendMode, BubbleShape, EffectLines, Panel, PerspectiveKind, PerspectiveRuler, ShapeItem,
     ShapeKind, Screentone, TextItem, INK, PAPER, RED,
 };
-use crate::document::Document;
+use crate::document::{AgentStroke, Document};
 use crate::stroke::{BrushType, Point, Stroke};
 
 // ────────────────────────────────────────────────────────────────────
@@ -141,6 +141,21 @@ pub fn tool_definitions() -> Value {
         tool("cut_panel", "Slice an existing panel into two by a line (gutter-aware).", json!({
             "panel_id": {"type": "string"}, "x1": {"type": "number"}, "y1": {"type": "number"},
             "x2": {"type": "number"}, "y2": {"type": "number"}, "gutter": {"type": "number", "default": 4}
+        })),
+        tool("agent_begin_session", "Begin a live agent drawing session. Strokes drawn during the session appear in real time on the canvas.", json!({
+            "session": {"type": "string", "description": "Agent session ID"},
+            "color": {"type": "array", "default": [0.86, 0.15, 0.15, 1], "description": "Agent stroke color RGBA 0..1"}
+        })),
+        tool("agent_draw_stroke", "Draw a stroke as part of a live agent session. Points are page pixels.", json!({
+            "session": {"type": "string", "description": "Agent session ID"},
+            "points": {"type": "array", "description": "Array of [x, y] pairs", "items": {"type": "array", "items": {"type": "number"}}},
+            "color": {"type": "array", "default": [0.86, 0.15, 0.15, 1], "description": "Agent stroke color RGBA 0..1"},
+            "width": {"type": "number", "default": 6},
+            "commit": {"type": "boolean", "default": true, "description": "When true, stroke is committed to the document and removed from live view"}
+        })),
+        tool("agent_end_session", "End the current live agent drawing session.", json!({
+            "session": {"type": "string", "description": "Agent session ID"},
+            "commit_all": {"type": "boolean", "default": true, "description": "Commit all remaining live strokes to the document"}
         }))
     ])
 }
@@ -721,8 +736,114 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             }
         }
 
+        "agent_begin_session" => agent_begin_session(doc, args),
+        "agent_draw_stroke" => agent_draw_stroke(doc, args),
+        "agent_end_session" => agent_end_session(doc, args),
+
         other => Err(anyhow!("unknown tool: {other}")),
     }
+}
+
+fn agent_begin_session(doc: &mut Document, args: &Value) -> Result<Value> {
+    let session = args
+        .get("session")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("agent_begin_session needs a session"))?
+        .to_string();
+    let color = arg_color(args, "color", [0.86, 0.15, 0.15, 1.0]);
+    doc.agent_session = Some(session.clone());
+    doc.agent_strokes.clear();
+    doc.agent_phase = 0.0;
+    Ok(json!({
+        "ok": true,
+        "session": session,
+        "color": color,
+        "message": "agent session begun"
+    }))
+}
+
+fn agent_draw_stroke(doc: &mut Document, args: &Value) -> Result<Value> {
+    let session = args
+        .get("session")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("agent_draw_stroke needs a session"))?;
+    if doc.agent_session.as_deref() != Some(session) {
+        return Err(anyhow!("no active agent session"));
+    }
+    let mut points = parse_points(args.get("points"))?;
+    if points.len() < 2 {
+        return Err(anyhow!("agent_draw_stroke needs at least two points"));
+    }
+    let color = arg_color(args, "color", [0.86, 0.15, 0.15, 1.0]);
+    let width = arg_f(args, "width", 6.0).max(0.5);
+    let commit = args.get("commit").and_then(|v| v.as_bool()).unwrap_or(true);
+    let stroke = AgentStroke {
+        points: points.clone(),
+        color,
+        width,
+        session: session.to_string(),
+        t: 1.0,
+    };
+    if commit {
+        // Commit to the document as a real vector stroke on the active layer
+        let layer_id = doc.page.active_layer.clone().unwrap_or("layer-1".to_string());
+        let n = points.len();
+        doc.add_stroke(crate::stroke::Stroke::from_points(
+            points,
+            color,
+            width,
+            crate::stroke::BrushType::Ink,
+        ));
+        Ok(json!({
+            "ok": true,
+            "session": session,
+            "committed": true,
+            "layer": layer_id,
+            "points": n
+        }))
+    } else {
+        // Keep as live stroke for real-time visualization
+        doc.agent_strokes.push(stroke);
+        Ok(json!({
+            "ok": true,
+            "session": session,
+            "committed": false,
+            "live": doc.agent_strokes.len()
+        }))
+    }
+}
+
+fn agent_end_session(doc: &mut Document, args: &Value) -> Result<Value> {
+    let session = args
+        .get("session")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("agent_end_session needs a session"))?;
+    if doc.agent_session.as_deref() != Some(session) {
+        return Err(anyhow!("no active agent session"));
+    }
+    let commit_all = args.get("commit_all").and_then(|v| v.as_bool()).unwrap_or(true);
+    let mut committed = 0;
+    if commit_all {
+        let strokes: Vec<AgentStroke> = doc.agent_strokes.drain(..).collect();
+        for stroke in strokes {
+            doc.add_stroke(crate::stroke::Stroke::from_points(
+                stroke.points,
+                stroke.color,
+                stroke.width,
+                crate::stroke::BrushType::Ink,
+            ));
+            committed += 1;
+        }
+    }
+    doc.agent_session = None;
+    doc.agent_strokes.clear();
+    doc.agent_phase = 0.0;
+    Ok(json!({
+        "ok": true,
+        "session": session,
+        "committed": committed,
+        "message": "agent session ended"
+    }))
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -764,6 +885,9 @@ pub fn scene_json(doc: &Document) -> Value {
         "perspective_rulers": doc.page.perspective_rulers,
         "screentones": doc.page.screentones,
         "effect_lines": doc.page.effect_lines,
+        "agent_session": doc.agent_session,
+        "agent_strokes": doc.agent_strokes.len(),
+        "agent_phase": doc.agent_phase,
     })
 }
 

@@ -26,6 +26,23 @@ pub struct Document {
     undo_stack: Vec<Page>,
     #[serde(skip)]
     redo_stack: Vec<Page>,
+    // ── live agent drawing ─────────────────────────────────────────
+    #[serde(skip)]
+    pub agent_session: Option<String>,
+    #[serde(skip)]
+    pub agent_strokes: Vec<AgentStroke>,
+    #[serde(skip)]
+    pub agent_phase: f32,
+}
+
+/// A stroke being drawn live by an MCP agent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentStroke {
+    pub points: Vec<crate::stroke::Point>,
+    pub color: [f32; 4],
+    pub width: f32,
+    pub session: String,
+    pub t: f32, // 0..1 completion along the stroke
 }
 
 impl Default for Document {
@@ -42,6 +59,9 @@ impl Document {
             library: AssetLibrary::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            agent_session: None,
+            agent_strokes: Vec::new(),
+            agent_phase: 0.0,
         }
     }
 

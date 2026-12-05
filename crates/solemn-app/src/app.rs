@@ -13,7 +13,7 @@ use solemn_engine::comic::{Bubble, Panel, ShapeItem, SoundEffect, TextItem};
 use solemn_engine::command;
 use solemn_engine::document::{demo_document, Document};
 use solemn_engine::server::{self, Job, ServerHandle};
-use solemn_engine::stroke::{BrushType, Stroke};
+use solemn_engine::stroke::{BrushType, Point, Stroke};
 
 use crate::theme;
 
@@ -138,8 +138,8 @@ pub struct SolemnApp {
     pub last_page: Pos2,
     pub last_paint_pos: Option<Pos2>,
     pub resize_orig: Option<Rect>,
-    pub status: String,
     pub project_path: String,
+    pub status: String,
     pub export_path: String,
     pub show_file: bool,
     pub job_tx: Sender<Job>,
@@ -154,6 +154,20 @@ pub struct SolemnApp {
     /// Cached raster textures per layer id, paired with the last uploaded
     /// raster_version so we only re-upload when the bitmap changes.
     pub raster_textures: HashMap<String, (egui::TextureHandle, u64)>,
+    // ── live agent drawing ─────────────────────────────────────────
+    pub agent_session: Option<String>,
+    pub agent_strokes: Vec<AgentStroke>,
+    pub agent_phase: f32,
+}
+
+/// A stroke being drawn live by an MCP agent.
+#[derive(Clone, Debug)]
+pub struct AgentStroke {
+    pub points: Vec<Point>,
+    pub color: [f32; 4],
+    pub width: f32,
+    pub session: String,
+    pub t: f32, // 0..1 completion along the stroke
 }
 
 impl SolemnApp {
@@ -198,6 +212,9 @@ impl SolemnApp {
             ctx: cc.egui_ctx.clone(),
             image_textures: HashMap::new(),
             raster_textures: HashMap::new(),
+            agent_session: None,
+            agent_strokes: Vec::new(),
+            agent_phase: 0.0,
         };
         app.start_server();
         app
