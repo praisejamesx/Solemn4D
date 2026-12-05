@@ -14,7 +14,9 @@ pub mod project;
 pub mod raster;
 pub mod render_png;
 pub mod server;
+pub mod smooth;
 pub mod stroke;
+pub mod vectorize;
 
 pub use document::{demo_document, Document, Project};
 

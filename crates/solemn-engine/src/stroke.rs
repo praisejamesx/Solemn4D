@@ -31,6 +31,12 @@ pub enum BrushType {
     Airbrush,
 }
 
+impl Default for BrushType {
+    fn default() -> Self {
+        BrushType::Ink
+    }
+}
+
 impl BrushType {
     pub const ALL: [BrushType; 4] = [
         BrushType::Ink,
