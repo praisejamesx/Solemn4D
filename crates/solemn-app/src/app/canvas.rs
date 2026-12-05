@@ -5,7 +5,7 @@ use super::*;
 use eframe::egui::{
     Align2, Color32, CursorIcon, FontFamily, FontId, Pos2, Rect, Rounding, Stroke,
 };
-use solemn_engine::comic::{BubbleShape, ShapeKind};
+use solemn_engine::comic::{BubbleShape, PAPER, ShapeKind};
 use solemn_engine::stroke::{Point, Stroke as InkStroke};
 use crate::ui;
 
@@ -24,10 +24,13 @@ impl SolemnApp {
                     self.fit_page();
                 }
 
-                // Zoom around the pointer.
+                // Wheel zooms around the pointer; Shift+wheel pans horizontally.
                 if response.hovered() {
-                    let scroll = ui.input(|i| i.raw_scroll_delta.y);
-                    if scroll.abs() > 0.01 {
+                    let (scroll, shift) =
+                        ui.input(|i| (i.raw_scroll_delta.y, i.modifiers.shift));
+                    if shift && scroll.abs() > 0.01 {
+                        self.pan.x += scroll;
+                    } else if scroll.abs() > 0.01 {
                         let old = self.zoom;
                         let new = (old * (1.0 + scroll * 0.0018)).clamp(0.05, 8.0);
                         if let Some(pointer) = response.hover_pos() {
@@ -37,6 +40,7 @@ impl SolemnApp {
                                 pointer.x - rect.min.x - page.x * new,
                                 pointer.y - rect.min.y - page.y * new,
                             );
+                            self.centered = true;
                         }
                     }
                 }
@@ -45,6 +49,11 @@ impl SolemnApp {
                 let middle = ui.input(|i| i.pointer.middle_down());
                 if middle && response.hovered() {
                     self.pan += ui.input(|i| i.pointer.delta());
+                }
+                if response.hovered() {
+                    if let Some(p) = response.hover_pos() {
+                        self.cursor_page = self.screen_to_page(p);
+                    }
                 }
 
                 self.draw_surface(&painter, rect);
@@ -158,30 +167,58 @@ impl SolemnApp {
                     }
                 }
 
-                // Live agent drawing strokes — rendered with a red glow so you
-                // can watch the agent draw in real time.
-                self.agent_phase += 0.15;
+                // Live agent drawing strokes — revealed progressively along the
+                // path with a hot red glow so you can watch the machine draw.
+                self.agent_phase += ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
                 if self.agent_strokes.is_empty() && self.agent_session.is_some() {
                     self.agent_session = None;
                 }
-                for stroke in &self.doc.agent_strokes {
-                    let points: Vec<Pos2> = stroke
-                        .points
-                        .iter()
-                        .map(|p| to_screen(origin, zoom, p.x, p.y))
-                        .collect();
-                    if points.len() >= 2 {
-                        let width = (stroke.width * zoom).max(1.0);
-                        let color = scaled_color(stroke.color, 1.0);
-                        // Glow trail
-                        let glow_width = width * 2.5;
-                        let glow_color = theme::red_alpha(60);
-                        painter.add(egui::Shape::line(
-                            points.clone(),
-                            egui::Stroke::new(glow_width, glow_color),
-                        ));
-                        // Core stroke
-                        painter.add(egui::Shape::line(points, egui::Stroke::new(width, color)));
+                for (si, stroke) in self.doc.agent_strokes.iter().enumerate() {
+                    let n = stroke.points.len();
+                    if n < 2 {
+                        continue;
+                    }
+                    let delay = si as f32 * 0.18;
+                    let duration = (0.35 + n as f32 * 0.0035).clamp(0.35, 1.6);
+                    let phase = ((self.agent_phase - delay) / duration).clamp(0.0, 1.0);
+                    if phase <= 0.0 {
+                        continue;
+                    }
+                    let reveal = ((n as f32 * phase).ceil() as usize).clamp(2, n);
+                    let base = (stroke.width * zoom).max(1.4);
+                    let color = scaled_color(stroke.color, 1.0);
+
+                    let mut draw: Vec<(Pos2, f32)> = Vec::with_capacity(reveal);
+                    for (i, p) in stroke.points.iter().take(reveal).enumerate() {
+                        let t = i as f32 / (n - 1) as f32;
+                        let edge = (t * 7.0).clamp(0.0, 1.0).min(((1.0 - t) * 7.0).clamp(0.0, 1.0));
+                        let taper = 0.55 + 0.45 * edge;
+                        let pressure = 0.55 + 0.75 * p.pressure.clamp(0.05, 1.4);
+                        let w = (base * pressure * taper).max(1.0);
+                        draw.push((to_screen(origin, zoom, p.x, p.y), w));
+                    }
+
+                    // Outer bloom, inner bloom, core.
+                    let bloom: Vec<(Pos2, f32)> = draw.iter().map(|(p, w)| (*p, w * 3.4)).collect();
+                    tessellate(&painter, &bloom, theme::red_alpha(48));
+                    let inner: Vec<(Pos2, f32)> = draw.iter().map(|(p, w)| (*p, w * 1.8)).collect();
+                    tessellate(&painter, &inner, theme::red_alpha(74));
+                    tessellate(&painter, &draw, color);
+
+                    // Drawing cursor at the tip.
+                    if let Some((tip, _)) = draw.last() {
+                        let pulse = (self.agent_phase * 6.0).sin() * 1.5 + 6.5;
+                        painter.circle_filled(*tip, pulse, theme::PRIMARY_RED);
+                        painter.circle_stroke(
+                            *tip,
+                            pulse + 2.0,
+                            egui::Stroke::new(1.2, Color32::WHITE),
+                        );
+                        painter.circle_stroke(
+                            *tip,
+                            pulse + 6.0,
+                            egui::Stroke::new(1.0, theme::red_alpha(110)),
+                        );
                     }
                 }
 
@@ -204,7 +241,7 @@ impl SolemnApp {
                         self.shape_end.x,
                         self.shape_end.y,
                         color_to_array(self.color),
-                        self.width,
+                        self.brush_preset.base_width,
                     );
                     preview.color[3] = self.opacity;
                     render_shape(&painter, &preview, origin, zoom, 1.0);
@@ -255,11 +292,172 @@ impl SolemnApp {
                     }
                 }
 
+                // ── Floating viewport HUD ─────────────────────────────
+                {
+                    // Tool plate (top-left).
+                    let plate = Rect::from_min_size(
+                        rect.left_top() + egui::vec2(10.0, 10.0),
+                        egui::vec2(150.0, 26.0),
+                    );
+                    painter.rect_filled(
+                        plate,
+                        Rounding::ZERO,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 226),
+                    );
+                    painter.rect_stroke(
+                        plate,
+                        Rounding::ZERO,
+                        Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                    );
+                    theme::corner_marks(&painter, plate, 5.0, theme::PRIMARY_RED);
+                    icons::draw(
+                        &painter,
+                        Rect::from_center_size(
+                            egui::pos2(plate.left() + 14.0, plate.center().y),
+                            egui::vec2(13.0, 13.0),
+                        ),
+                        self.tool.icon(),
+                        theme::PRIMARY_RED,
+                        1.2,
+                    );
+                    painter.text(
+                        egui::pos2(plate.left() + 24.0, plate.center().y),
+                        Align2::LEFT_CENTER,
+                        self.tool.label().to_uppercase(),
+                        FontId::new(9.0, FontFamily::Monospace),
+                        theme::INK,
+                    );
+                    painter.text(
+                        egui::pos2(plate.right() - 8.0, plate.center().y),
+                        Align2::RIGHT_CENTER,
+                        self.tool.key(),
+                        FontId::new(8.0, FontFamily::Monospace),
+                        theme::FAINT,
+                    );
+
+                    // Grid + fit toggles beside the plate.
+                    let grid_r = Rect::from_min_size(
+                        egui::pos2(plate.right() + 6.0, plate.top()),
+                        egui::vec2(26.0, 26.0),
+                    );
+                    let fit_r = grid_r.translate(egui::vec2(30.0, 0.0));
+                    for (r, icon, on, id, tip) in [
+                        (grid_r, icons::Icon::Grid, self.show_grid, "grid", "Toggle grid"),
+                        (fit_r, icons::Icon::Fit, false, "fit", "Fit page"),
+                    ] {
+                        painter.rect_filled(
+                            r,
+                            Rounding::ZERO,
+                            if on {
+                                theme::PRIMARY_RED_SOFT
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+                            },
+                        );
+                        painter.rect_stroke(
+                            r,
+                            Rounding::ZERO,
+                            Stroke::new(1.0_f32, if on { theme::PRIMARY_RED } else { theme::HAIR }),
+                        );
+                        icons::draw(
+                            &painter,
+                            r.shrink(7.0),
+                            icon,
+                            if on { theme::PRIMARY_RED } else { theme::INK_SOFT },
+                            1.1,
+                        );
+                        let resp = ui.interact(
+                            r,
+                            egui::Id::new(("canvas_hud", id)),
+                            egui::Sense::click(),
+                        );
+                        if resp.on_hover_text(tip).clicked() {
+                            if id == "grid" {
+                                self.show_grid = !self.show_grid;
+                            } else {
+                                self.centered = false;
+                                self.fit_page();
+                            }
+                        }
+                    }
+
+                    // Zoom cluster (bottom-right).
+                    let cluster = Rect::from_min_size(
+                        egui::pos2(rect.right() - 156.0, rect.bottom() - 34.0),
+                        egui::vec2(146.0, 24.0),
+                    );
+                    painter.rect_filled(
+                        cluster,
+                        Rounding::ZERO,
+                        Color32::from_rgba_unmultiplied(17, 24, 39, 232),
+                    );
+                    painter.rect_stroke(
+                        cluster,
+                        Rounding::ZERO,
+                        Stroke::new(1.0_f32, theme::PRIMARY_RED),
+                    );
+                    painter.text(
+                        egui::pos2(cluster.left() + 8.0, cluster.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{:.0}%", self.zoom * 100.0),
+                        FontId::new(8.5, FontFamily::Monospace),
+                        Color32::WHITE,
+                    );
+                    let mut zoom_action: Option<f32> = None;
+                    let mut fit_clicked = false;
+                    for (i, icon) in [
+                        icons::Icon::ZoomOut,
+                        icons::Icon::ZoomIn,
+                        icons::Icon::Target,
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let r = Rect::from_min_size(
+                            egui::pos2(cluster.right() - 72.0 + i as f32 * 24.0, cluster.top()),
+                            egui::vec2(24.0, 24.0),
+                        );
+                        icons::draw(
+                            &painter,
+                            r.shrink(7.0),
+                            *icon,
+                            Color32::from_rgb(226, 230, 238),
+                            1.1,
+                        );
+                        if ui
+                            .interact(r, egui::Id::new(("zoom_btn", i)), egui::Sense::click())
+                            .clicked()
+                        {
+                            match i {
+                                0 => zoom_action = Some(0.8),
+                                1 => zoom_action = Some(1.25),
+                                _ => fit_clicked = true,
+                            }
+                        }
+                    }
+                    if let Some(factor) = zoom_action {
+                        let pointer = rect.center();
+                        let page = self.screen_to_page(pointer);
+                        self.zoom = (self.zoom * factor).clamp(0.05, 8.0);
+                        self.pan = egui::vec2(
+                            pointer.x - rect.min.x - page.x * self.zoom,
+                            pointer.y - rect.min.y - page.y * self.zoom,
+                        );
+                        self.centered = true;
+                    }
+                    if fit_clicked {
+                        self.centered = false;
+                        self.fit_page();
+                    }
+                }
+
                 // Cursor affordance.
                 if response.hovered() {
                     let icon = match self.tool {
-                        Tool::Pan => CursorIcon::Grab,
+                        Tool::Hand => CursorIcon::Grab,
                         Tool::Select => CursorIcon::Default,
+                        Tool::Move => CursorIcon::Move,
+                        Tool::Text => CursorIcon::Text,
                         _ => CursorIcon::Crosshair,
                     };
                     ui.ctx().output_mut(|o| o.cursor_icon = icon);
@@ -317,7 +515,8 @@ impl SolemnApp {
         let pointer_page = pointer_screen.map(|p| self.screen_to_page(p));
 
         if response.drag_started() {
-            if middle || space || self.tool == Tool::Pan {
+            let secondary = ui.input(|i| i.pointer.secondary_down());
+            if middle || secondary || space || self.tool == Tool::Hand {
                 self.drag = DragState::Pan;
             } else if let Some(page) = pointer_page {
                 match self.tool {
@@ -331,14 +530,27 @@ impl SolemnApp {
                             .unwrap_or("layer-1".to_string());
                         self.doc.ensure_raster(&active_layer_id);
                         self.last_paint_pos = Some(page);
-                        let mut stroke = if self.tool == Tool::Eraser {
-                            InkStroke::eraser(self.width)
+                        self.lazy_brush.reset();
+
+                        let stroke_color = if self.tool == Tool::Eraser {
+                            PAPER
                         } else {
-                            let mut color = color_to_array(self.color);
-                            color[3] *= self.opacity;
-                            InkStroke::new(color, self.width, self.brush)
+                            let mut c = color_to_array(self.color);
+                            c[3] *= self.opacity;
+                            c
                         };
-                        stroke.points.push(Point::new(page.x, page.y));
+
+                        let mut stroke = InkStroke::new(
+                            stroke_color,
+                            self.brush_preset.base_width,
+                            self.brush_preset.brush_type,
+                        );
+                        stroke.erase = self.tool == Tool::Eraser;
+
+                        // Seed the lazy brush with the first point.
+                        if let Some(emitted) = self.lazy_brush.feed(page.x, page.y, 1.0, None) {
+                            stroke.points.push(Point::with_pressure(emitted.x, emitted.y, emitted.pressure));
+                        }
                         self.current_stroke = Some(stroke);
                         self.drag = DragState::Stroke;
                     }
@@ -348,7 +560,7 @@ impl SolemnApp {
                         self.shape_end = page;
                         self.drag = DragState::Shape;
                     }
-                    Tool::Select => {
+                    Tool::Select | Tool::Move => {
                         if let Some(screen) = pointer_screen {
                             if let Some(corner) = self.handle_at(screen) {
                                 if matches!(
@@ -372,7 +584,7 @@ impl SolemnApp {
                             }
                         }
                     }
-                    Tool::Text | Tool::Pan | Tool::PanelCutter | Tool::Perspective | Tool::Screentone | Tool::EffectLines | Tool::Bubble => {}
+                    _ => {}
                 }
             }
         }
@@ -391,7 +603,15 @@ impl SolemnApp {
                                 None => true,
                             };
                             if should_add {
-                                stroke.points.push(Point::with_pressure(page.x, page.y, 1.0));
+                                // Simulate pressure: faster = lighter touch (mouse has no real pressure).
+                                let dt = 1.0 / 60.0;
+                                let speed = ((page.x - stroke.points.last().unwrap().x).powi(2)
+                                    + (page.y - stroke.points.last().unwrap().y).powi(2)).sqrt();
+                                let pressure = (1.0 - (speed * 0.02).clamp(0.0, 1.0)).clamp(0.3, 1.0);
+
+                                if let Some(emitted) = self.lazy_brush.feed(page.x, page.y, pressure, None) {
+                                    stroke.points.push(Point::with_pressure(emitted.x, emitted.y, pressure));
+                                }
                             }
                         }
                         // Paint into the active layer's raster bitmap (live paint).
@@ -417,7 +637,7 @@ impl SolemnApp {
                                         Point::new(page.x, page.y),
                                     ],
                                     color,
-                                    self.width,
+                                    self.brush_preset.base_width,
                                 );
                                 self.last_paint_pos = if ok { Some(page) } else { None };
                             } else {
@@ -496,7 +716,7 @@ impl SolemnApp {
                                 end.x,
                                 end.y,
                                 color,
-                                self.width,
+                                self.brush_preset.base_width,
                             );
                             shape.filled = false;
                             self.doc.page.push_shape(shape);
@@ -512,7 +732,7 @@ impl SolemnApp {
         if response.clicked() {
             if let Some(page) = pointer_page {
                 match self.tool {
-                    Tool::Select => {
+                    Tool::Select | Tool::Move => {
                         let hit = self.hit_test(page);
                         self.selection = hit;
                         match hit {
@@ -543,11 +763,11 @@ impl SolemnApp {
                     Tool::Pen | Tool::Eraser => {
                         self.doc.begin_undo();
                         let mut stroke = if self.tool == Tool::Eraser {
-                            InkStroke::eraser(self.width)
+                            InkStroke::eraser(self.brush_preset.base_width)
                         } else {
                             let mut color = color_to_array(self.color);
                             color[3] *= self.opacity;
-                            InkStroke::new(color, self.width, self.brush)
+                            InkStroke::new(color, self.brush_preset.base_width, self.brush_preset.brush_type)
                         };
                         stroke.points.push(Point::new(page.x, page.y));
                         self.doc.page.push_stroke(stroke);
@@ -615,13 +835,14 @@ fn render_stroke(
     zoom: f32,
     layer_opacity: f32,
 ) {
-    let (width_mult, alpha_mult) = match stroke.brush {
-        solemn_engine::stroke::BrushType::Ink => (1.0, 1.0),
-        solemn_engine::stroke::BrushType::Pencil => (0.65, 0.9),
-        solemn_engine::stroke::BrushType::Marker => (1.7, 0.5),
-        solemn_engine::stroke::BrushType::Airbrush => (1.25, 0.28),
+    use solemn_engine::stroke::BrushType;
+    let (width_mult, alpha_mult, taper_strength) = match stroke.brush {
+        BrushType::Ink => (1.0, 1.0, 0.55),
+        BrushType::Pencil => (0.72, 0.88, 0.35),
+        BrushType::Marker => (1.85, 0.46, 0.18),
+        BrushType::Airbrush => (1.5, 0.22, 0.30),
     };
-    let width = (stroke.width * zoom * width_mult).max(1.0);
+    let taper_strength = taper_strength * stroke.taper.clamp(0.0, 2.0);
     let opacity = if stroke.erase {
         1.0
     } else {
@@ -631,23 +852,51 @@ fn render_stroke(
 
     if stroke.points.len() == 1 {
         if let Some(point) = stroke.points.first() {
-            painter.circle_filled(
-                to_screen(origin, zoom, point.x, point.y),
-                (width * 0.5).max(1.0),
-                color,
-            );
+            let w = (stroke.width * zoom * width_mult).max(1.0);
+            painter.circle_filled(to_screen(origin, zoom, point.x, point.y), (w * 0.5).max(1.0), color);
         }
         return;
     }
 
-    let points: Vec<Pos2> = stroke
-        .smoothed()
-        .iter()
-        .map(|p| to_screen(origin, zoom, p.x, p.y))
-        .collect();
-    if points.len() >= 2 {
-        painter.add(egui::Shape::line(points, Stroke::new(width, color)));
+    let pts = stroke.points.as_slice();
+    let n = pts.len();
+    let base = (stroke.width * zoom * width_mult).max(0.8);
+    let stride = (n / 520).max(1);
+
+    let mut draw = Vec::with_capacity(n / stride + 2);
+    for (i, p) in pts.iter().enumerate() {
+        if i % stride != 0 && i != n - 1 {
+            continue;
+        }
+        let t = i as f32 / (n - 1) as f32;
+        let edge = (t * 7.0).clamp(0.0, 1.0).min(((1.0 - t) * 7.0).clamp(0.0, 1.0));
+        let taper = 1.0 - (1.0 - edge) * taper_strength;
+        let pressure = 0.55 + 0.75 * p.pressure.clamp(0.05, 1.4);
+        let w = (base * pressure * taper).max(0.7);
+        draw.push((to_screen(origin, zoom, p.x, p.y), w));
     }
+    tessellate(painter, &draw, color);
+}
+
+/// Paint a variable-width polyline as round-capped segments. This is what makes
+/// simulated pressure read as real ink instead of a constant-width ribbon.
+fn tessellate(painter: &egui::Painter, points: &[(Pos2, f32)], color: Color32) {
+    if points.is_empty() {
+        return;
+    }
+    if points.len() == 1 {
+        painter.circle_filled(points[0].0, (points[0].1 * 0.5).max(0.6), color);
+        return;
+    }
+    for i in 0..points.len() - 1 {
+        let (a, wa) = points[i];
+        let (b, wb) = points[i + 1];
+        let w = ((wa + wb) * 0.5).max(0.6);
+        painter.line_segment([a, b], Stroke::new(w, color));
+        // Round joints / caps keep the silhouette smooth.
+        painter.circle_filled(a, w * 0.5, color);
+    }
+    painter.circle_filled(points[points.len() - 1].0, (points[points.len() - 1].1 * 0.5).max(0.6), color);
 }
 
 fn render_shape(
@@ -698,7 +947,7 @@ fn render_text_item(
         painter,
         to_screen(origin, zoom, text.x, text.y),
         &text.text,
-        FontId::new((text.size * zoom).max(6.0), FontFamily::Monospace),
+        theme::letter_font((text.size * zoom).max(6.0)),
         scaled_color(text.color, layer_opacity),
         text.rotation,
         false,
@@ -849,7 +1098,7 @@ fn render_bubble(
             egui::pos2(center.x, start_y + i as f32 * line_height),
             Align2::CENTER_CENTER,
             line,
-            FontId::new((14.0 * zoom).max(5.0), FontFamily::Monospace),
+            theme::letter_font((14.0 * zoom).max(5.0)),
             text_color,
         );
     }
@@ -863,7 +1112,7 @@ fn render_sfx(
 ) {
     let pos = to_screen(origin, zoom, sfx.x, sfx.y);
     let size = (28.0 * sfx.scale * zoom).max(6.0);
-    let font = FontId::new(size, FontFamily::Monospace);
+    let font = theme::display_font(size);
     // A soft knock-out keeps the effect readable over art.
     draw_text(
         painter,

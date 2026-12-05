@@ -66,6 +66,13 @@ pub struct Stroke {
     /// can be exported faithfully as vector paths.
     #[serde(default)]
     pub erase: bool,
+    /// 1.0 = normal brush taper, 0.0 = flat colour fill with hard ends.
+    #[serde(default = "one")]
+    pub taper: f32,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 impl Stroke {
@@ -76,6 +83,7 @@ impl Stroke {
             width,
             brush,
             erase: false,
+            taper: 1.0,
         }
     }
 
@@ -86,6 +94,7 @@ impl Stroke {
             width,
             brush: BrushType::Ink,
             erase: true,
+            taper: 1.0,
         }
     }
 
@@ -96,6 +105,7 @@ impl Stroke {
             width,
             brush,
             erase: false,
+            taper: 1.0,
         }
     }
 

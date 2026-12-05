@@ -11,81 +11,117 @@ use image::GenericImageView;
 use solemn_engine::asset::AssetLibrary;
 use solemn_engine::comic::{Bubble, BubbleShape, Panel, ShapeItem, SoundEffect, TextItem};
 use solemn_engine::command;
-use solemn_engine::document::{demo_document, Document};
+use solemn_engine::document::Document;
 use solemn_engine::server::{self, Job, ServerHandle};
-use solemn_engine::stroke::{BrushType, Point};
+use solemn_engine::smooth::{self, BrushPreset, PressureCurve, LazyBrush, LazyBrushConfig, stroke_width};
+use solemn_engine::stroke::{Point, BrushType};
 use solemn_engine::stroke::Stroke as EngineStroke;
 
+use crate::icons::{self, Icon};
 use crate::theme;
 use panels::{top_bar, bottom_bar, left_panel, right_panel};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Select,
+    Hand,
+    Move,
     Pen,
     Eraser,
     Line,
     Rect,
     Ellipse,
     Text,
-    Pan,
+    Bubble,
     PanelCutter,
     Perspective,
     Screentone,
     EffectLines,
-    Bubble,
+    Eyebrow,
+    Mask,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 13] = [
+    pub const ALL: [Tool; 16] = [
         Tool::Select,
+        Tool::Hand,
+        Tool::Move,
         Tool::Pen,
         Tool::Eraser,
         Tool::Line,
         Tool::Rect,
         Tool::Ellipse,
         Tool::Text,
-        Tool::Pan,
+        Tool::Bubble,
         Tool::PanelCutter,
         Tool::Perspective,
         Tool::Screentone,
         Tool::EffectLines,
-        Tool::Bubble,
+        Tool::Eyebrow,
+        Tool::Mask,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Tool::Select => "Select",
+            Tool::Hand => "Pan",
+            Tool::Move => "Move",
             Tool::Pen => "Pen",
             Tool::Eraser => "Eraser",
             Tool::Line => "Line",
             Tool::Rect => "Rect",
             Tool::Ellipse => "Ellipse",
             Tool::Text => "Text",
-            Tool::Pan => "Pan",
-            Tool::PanelCutter => "Panel Cutter",
+            Tool::Bubble => "Bubble",
+            Tool::PanelCutter => "Panel",
             Tool::Perspective => "Perspective",
             Tool::Screentone => "Screentone",
-            Tool::EffectLines => "Effect Lines",
-            Tool::Bubble => "Bubble",
+            Tool::EffectLines => "FX Lines",
+            Tool::Eyebrow => "Eyebrow",
+            Tool::Mask => "Mask",
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
             Tool::Select => "V",
+            Tool::Hand => "H",
+            Tool::Move => "M",
             Tool::Pen => "B",
             Tool::Eraser => "E",
             Tool::Line => "L",
             Tool::Rect => "R",
             Tool::Ellipse => "O",
             Tool::Text => "T",
-            Tool::Pan => "H",
+            Tool::Bubble => "Q",
             Tool::PanelCutter => "C",
             Tool::Perspective => "P",
             Tool::Screentone => "S",
             Tool::EffectLines => "F",
-            Tool::Bubble => "Q",
+            Tool::Eyebrow => "Y",
+            Tool::Mask => "K",
+        }
+    }
+
+    pub fn icon(self) -> crate::icons::Icon {
+        use crate::icons::Icon;
+        match self {
+            Tool::Select => Icon::Cursor,
+            Tool::Hand => Icon::Hand,
+            Tool::Move => Icon::Move,
+            Tool::Pen => Icon::Pen,
+            Tool::Eraser => Icon::Eraser,
+            Tool::Line => Icon::Line,
+            Tool::Rect => Icon::Rect,
+            Tool::Ellipse => Icon::Ellipse,
+            Tool::Text => Icon::Text,
+            Tool::Bubble => Icon::Bubble,
+            Tool::PanelCutter => Icon::Panel,
+            Tool::Perspective => Icon::Perspective,
+            Tool::Screentone => Icon::Halftone,
+            Tool::EffectLines => Icon::Burst,
+            Tool::Eyebrow => Icon::Pen,
+            Tool::Mask => Icon::Mask,
         }
     }
 }
@@ -124,17 +160,24 @@ pub struct SolemnApp {
     pub library: AssetLibrary,
     pub tool: Tool,
     pub color: Color32,
-    pub width: f32,
     pub opacity: f32,
-    pub brush: BrushType,
+    pub brush_preset: BrushPreset,
+    pub active_preset: usize,
+    pub brush_presets: Vec<BrushPreset>,
     pub zoom: f32,
     pub pan: Vec2,
     pub centered: bool,
     pub show_grid: bool,
+    pub show_inspector: bool,
+    pub show_command: bool,
+    pub command_query: String,
+    pub cursor_page: Pos2,
+    pub page_number: u32,
     pub right_tab: RightTab,
     pub selection: Selection,
     pub drag: DragState,
     pub current_stroke: Option<EngineStroke>,
+    pub lazy_brush: LazyBrush,
     pub shape_start: Option<Pos2>,
     pub shape_end: Pos2,
     pub last_page: Pos2,
@@ -175,7 +218,8 @@ pub struct AgentStroke {
 impl SolemnApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let library = AssetLibrary::load("assets/library.json").unwrap_or_default();
-        let mut doc = demo_document();
+        let mut doc = Document::new("NIGHT SHIFT // S4D");
+        crate::demo::build_agent_demo(&mut doc);
         doc.library = library.clone();
         let (job_tx, job_rx) = channel();
 
@@ -184,17 +228,30 @@ impl SolemnApp {
             library,
             tool: Tool::Pen,
             color: theme::INK,
-            width: 3.0,
             opacity: 1.0,
-            brush: BrushType::Ink,
+            brush_preset: BrushPreset::ink(),
+            active_preset: 0,
+            brush_presets: vec![
+                BrushPreset::ink(),
+                BrushPreset::pencil(),
+                BrushPreset::marker(),
+                BrushPreset::airbrush(),
+                BrushPreset::eraser(),
+            ],
             zoom: 1.0,
             pan: Vec2::ZERO,
             centered: false,
             show_grid: false,
+            show_inspector: true,
+            show_command: false,
+            command_query: String::new(),
+            cursor_page: Pos2::ZERO,
+            page_number: 1,
             right_tab: RightTab::Layers,
             selection: Selection::None,
             drag: DragState::None,
             current_stroke: None,
+            lazy_brush: LazyBrush::new(LazyBrushConfig::default()),
             shape_start: None,
             shape_end: Pos2::ZERO,
             last_page: Pos2::ZERO,
@@ -343,11 +400,13 @@ impl SolemnApp {
     }
 
     pub fn load_demo(&mut self) {
-        self.doc = demo_document();
+        self.doc = Document::new("NIGHT SHIFT // S4D");
+        crate::demo::build_agent_demo(&mut self.doc);
         self.library = self.doc.library.clone();
         self.selection = Selection::None;
         self.centered = false;
-        self.status = "DEMO PAGE LOADED".to_string();
+        self.fit_page();
+        self.status = "DEMO PAGE LOADED // KERNEL".to_string();
     }
 
     // ── geometry ────────────────────────────────────────────────────
@@ -636,34 +695,45 @@ impl SolemnApp {
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::O)) {
             self.open_project();
         }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::N)) {
+            self.new_doc();
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::K)) {
+            self.show_command = true;
+            self.command_query.clear();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_command = false;
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !ctx.wants_keyboard_input() {
             self.delete_selection();
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.wants_keyboard_input() {
+            self.show_inspector = !self.show_inspector;
+        }
 
-        if !ctx.wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(egui::Key::V)) {
-                self.tool = Tool::Select;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::B)) {
-                self.tool = Tool::Pen;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::E)) && !ctrl {
-                self.tool = Tool::Eraser;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::L)) {
-                self.tool = Tool::Line;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::R)) {
-                self.tool = Tool::Rect;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::O)) && !ctrl {
-                self.tool = Tool::Ellipse;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::T)) {
-                self.tool = Tool::Text;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::H)) {
-                self.tool = Tool::Pan;
+        if !ctx.wants_keyboard_input() && !self.show_command {
+            for (key, tool) in [
+                (egui::Key::V, Tool::Select),
+                (egui::Key::B, Tool::Pen),
+                (egui::Key::E, Tool::Eraser),
+                (egui::Key::L, Tool::Line),
+                (egui::Key::R, Tool::Rect),
+                (egui::Key::O, Tool::Ellipse),
+                (egui::Key::T, Tool::Text),
+                (egui::Key::H, Tool::Hand),
+                (egui::Key::M, Tool::Move),
+                (egui::Key::Q, Tool::Bubble),
+                (egui::Key::C, Tool::PanelCutter),
+                (egui::Key::P, Tool::Perspective),
+                (egui::Key::S, Tool::Screentone),
+                (egui::Key::F, Tool::EffectLines),
+                (egui::Key::Y, Tool::Eyebrow),
+                (egui::Key::K, Tool::Mask),
+            ] {
+                if ctx.input(|i| i.key_pressed(key)) && !ctrl {
+                    self.tool = tool;
+                }
             }
         }
     }
@@ -671,117 +741,223 @@ impl SolemnApp {
     // ── agent showcase ──────────────────────────────────────────────
 
     pub fn run_agent_demo(&mut self) {
-        use serde_json::json;
-
-        let id = self.doc.add_layer(Some("AGENT INK".to_string()));
-        let _ = self.doc.set_active_layer(&id);
-
-        let commands: Vec<(&str, serde_json::Value)> = vec![
-            ("draw_line", json!({"x1": 50.0, "y1": 618.0, "x2": 1030.0, "y2": 618.0, "color": [0.07,0.09,0.12,1.0], "width": 3.0})),
-            ("draw_rect", json!({"x": 90.0, "y": 420.0, "w": 130.0, "h": 198.0, "filled": true, "fill": [0.82,0.85,0.88,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
-            ("draw_rect", json!({"x": 240.0, "y": 360.0, "w": 120.0, "h": 258.0, "filled": true, "fill": [0.90,0.92,0.94,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
-            ("draw_rect", json!({"x": 380.0, "y": 460.0, "w": 150.0, "h": 158.0, "filled": true, "fill": [0.76,0.80,0.84,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
-            ("draw_rect", json!({"x": 550.0, "y": 400.0, "w": 110.0, "h": 218.0, "filled": true, "fill": [0.86,0.88,0.90,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
-            ("draw_rect", json!({"x": 690.0, "y": 330.0, "w": 150.0, "h": 288.0, "filled": true, "fill": [0.72,0.76,0.80,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
-            ("draw_rect", json!({"x": 870.0, "y": 480.0, "w": 120.0, "h": 138.0, "filled": true, "fill": [0.88,0.90,0.92,1.0], "color": [0.07,0.09,0.12,1.0], "width": 2.0})),
-            ("draw_ellipse", json!({"x": 840.0, "y": 90.0, "w": 130.0, "h": 130.0, "filled": true, "fill": [0.98,0.90,0.78,1.0], "color": [0.86,0.15,0.15,1.0], "width": 2.0})),
-            ("draw_stroke", json!({"points": [[120,380],[200,340],[260,360],[320,320]], "color": [0.07,0.09,0.12,1.0], "width": 2.0, "brush": "pencil"})),
-            ("draw_stroke", json!({"points": [[700,120],[760,170],[820,140],[880,200]], "color": [0.86,0.15,0.15,1.0], "width": 3.0, "brush": "marker"})),
-            ("add_text", json!({"x": 70.0, "y": 80.0, "text": "NIGHT SHIFT", "size": 46.0, "color": [0.07,0.09,0.12,1.0]})),
-            ("add_bubble", json!({"x": 120.0, "y": 170.0, "w": 300.0, "h": 92.0, "text": "THE CITY NEVER SLEEPS.", "shape": "round"})),
-            ("add_sfx", json!({"x": 640.0, "y": 210.0, "text": "SKREEE", "scale": 2.6, "rotation": -9.0, "color": [0.86,0.15,0.15,1.0]})),
-        ];
-
-        let mut ok = 0;
-        for (name, args) in commands {
-            if command::apply(&mut self.doc, name, &args).is_ok() {
-                ok += 1;
-            }
-        }
+        self.doc = Document::new("NIGHT SHIFT // S4D");
+        let ok = crate::demo::build_agent_demo(&mut self.doc);
+        self.library = self.doc.library.clone();
         self.selection = Selection::None;
+        self.centered = false;
         self.right_tab = RightTab::Ai;
-        self.status = format!("AGENT DEMO // {ok} COMMANDS APPLIED");
-        self.push_log(format!("agent demo: {ok} commands"));
+        self.fit_page();
+        self.status = format!("AGENT DEMO // {ok} COMMANDS // KERNEL");
+        self.push_log(format!("kernel demo: {ok} commands"));
+        self.push_log("generative core: skeleton + hatch + burst + taper".to_string());
     }
-
-    // ── layer inspector ─────────────────────────────────────────────
-
     pub fn layer_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new("LAYERS")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
-        ui.add_space(8.0);
+        use panels::{icon_button, list_row, mini_button, section_header};
 
-        let active_id = self.doc.page.active_layer.clone();
-        for idx in (0..self.doc.page.layers.len()).rev() {
-            let mut layer = self.doc.page.layers[idx].clone();
-            let active = self.doc.page.active_layer.as_deref() == Some(&layer.id);
-
-            ui.horizontal(|ui| {
-                let vis_btn = if layer.visible { "●" } else { "○" };
-                if ui.button(vis_btn).clicked() {
-                    if let Some(l) = self.doc.page.layers.get_mut(idx) {
-                        l.visible = !l.visible;
-                    }
+        section_header(ui, icons::Icon::Brush, "MEDIUM");
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            for (i, preset) in self.brush_presets.iter().enumerate() {
+                let name = preset.name.to_uppercase();
+                if mini_button(ui, &name, self.active_preset == i).clicked() {
+                    self.active_preset = i;
+                    self.brush_preset = self.brush_presets[i].clone();
                 }
-
-                egui::ComboBox::from_id_source(format!("blend_{idx}"))
-                    .width(80.0)
-                    .selected_text(layer.blend_mode.label())
-                    .show_ui(ui, |ui| {
-                        for bm in [
-                            solemn_engine::comic::BlendMode::Normal,
-                            solemn_engine::comic::BlendMode::Multiply,
-                            solemn_engine::comic::BlendMode::Screen,
-                            solemn_engine::comic::BlendMode::Overlay,
-                        ] {
-                            ui.selectable_value(&mut layer.blend_mode, bm, bm.label());
-                        }
-                    });
-
-                ui.add_space(4.0);
-
-                ui.label(
-                    egui::RichText::new(&layer.id)
-                        .size(10.0)
-                        .color(if active { theme::PRIMARY_RED } else { theme::INK })
-                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-                );
-                ui.label(
-                    egui::RichText::new(format!("({} items)", layer.item_count()))
-                        .size(9.0)
-                        .color(theme::MUTED)
-                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-                );
-            });
-        }
-
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(8.0);
-
+            }
+        });
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            if ui.button("ADD LAYER").clicked() {
+            ui.label(micro_text("SIZE"));
+            ui.add(
+                egui::Slider::new(&mut self.brush_preset.base_width, 0.5..=48.0)
+                    .show_value(true)
+                    .fixed_decimals(1),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(micro_text("FLOW"));
+            ui.add(egui::Slider::new(&mut self.opacity, 0.05..=1.0).show_value(true));
+        });
+
+        ui.add_space(6.0);
+        section_header(ui, icons::Icon::Layers, "LAYER STACK");
+        ui.horizontal(|ui| {
+            if icon_button(ui, Icon::Plus, 20.0, false, "Add layer").clicked() {
                 self.doc.add_layer(None);
             }
-            if ui.button("DELETE LAYER").clicked() {
+            if icon_button(ui, Icon::Trash, 20.0, false, "Delete active layer").clicked() {
                 let active = self.doc.page.active_layer.clone();
-                if let Some(active_id) = active {
-                    self.doc.delete_layer(&active_id);
+                if let Some(id) = active {
+                    self.doc.delete_layer(&id);
+                }
+            }
+            if icon_button(ui, Icon::Duplicate, 20.0, false, "Clear active layer").clicked() {
+                let active = self.doc.page.active_layer.clone();
+                if let Some(id) = active {
+                    self.doc.clear_layer(&id);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(micro_text(&format!("{:02} LAYERS", self.doc.page.layers.len())));
+            });
+        });
+        ui.add_space(1.0);
+
+        let mut toggle_vis: Option<usize> = None;
+        let mut select: Option<usize> = None;
+        let rows: Vec<(String, String, bool, bool, String)> = self
+            .doc
+            .page
+            .layers
+            .iter()
+            .map(|l| {
+                (
+                    l.id.clone(),
+                    l.name.clone(),
+                    l.visible,
+                    self.doc.page.active_layer.as_deref() == Some(l.id.as_str()),
+                    l.blend_mode.label().to_string(),
+                )
+            })
+            .collect();
+        for (idx, (_id, name, visible, active, blend)) in rows.iter().enumerate().rev() {
+            ui.horizontal(|ui| {
+                let eye = if *visible { Icon::Eye } else { Icon::EyeOff };
+                if icon_button(ui, eye, 18.0, false, "Toggle visibility").clicked() {
+                    toggle_vis = Some(idx);
+                }
+                let count = self.doc.page.layers[idx].item_count();
+                if list_row(ui, Icon::Layers, name, &format!("· {}", count), *active, blend)
+                    .clicked()
+                {
+                    select = Some(idx);
+                }
+            });
+        }
+        if let Some(idx) = toggle_vis {
+            if let Some(l) = self.doc.page.layers.get_mut(idx) {
+                l.visible = !l.visible;
+            }
+        }
+        if let Some(idx) = select {
+            if let Some(id) = self.doc.page.layers.get(idx).map(|l| l.id.clone()) {
+                self.doc.set_active_layer(&id);
+            }
+        }
+
+        ui.add_space(6.0);
+        section_header(ui, icons::Icon::Palette, "PALETTE");
+        ui.add_space(2.0);
+        egui::Grid::new("palette_grid")
+            .num_columns(10)
+            .spacing(egui::vec2(2.0, 2.0))
+            .show(ui, |ui| {
+                for (i, (_name, rgba)) in command::palette().iter().enumerate() {
+                    let color = color_from_array(*rgba);
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 18.0), egui::Sense::click());
+                    ui.painter().rect_filled(rect, Rounding::ZERO, color);
+                    ui.painter().rect_stroke(
+                        rect,
+                        Rounding::ZERO,
+                        Stroke::new(
+                            1.0_f32,
+                            if self.color == color {
+                                theme::INK
+                            } else {
+                                theme::BORDER
+                            },
+                        ),
+                    );
+                    if response.clicked() {
+                        self.color = color;
+                        self.status = format!(
+                            "COLOUR // #{:02X}{:02X}{:02X}",
+                            color.r(),
+                            color.g(),
+                            color.b()
+                        );
+                    }
+                    if i % 10 == 9 {
+                        ui.end_row();
+                    }
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.color_edit_button_srgba(&mut self.color);
+            ui.label(micro_text(&format!(
+                "#{:02X}{:02X}{:02X}",
+                self.color.r(),
+                self.color.g(),
+                self.color.b()
+            )));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, Icon::Grid, 20.0, self.show_grid, "Toggle grid").clicked() {
+                    self.show_grid = !self.show_grid;
+                }
+                if icon_button(ui, Icon::Fit, 20.0, false, "Fit page").clicked() {
+                    self.centered = false;
+                    self.fit_page();
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        section_header(ui, icons::Icon::Panel, "PAGE FORMAT");
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            for (label, w, h) in [
+                ("SCREEN", 1080.0, 720.0),
+                ("US COMIC", 1080.0, 1620.0),
+                ("A4", 1080.0, 1527.0),
+                ("WEBTOON", 800.0, 1280.0),
+                ("SQUARE", 1080.0, 1080.0),
+            ] {
+                if mini_button(ui, label, false).clicked() {
+                    self.doc.begin_undo();
+                    self.doc.page.width = w;
+                    self.doc.page.height = h;
+                    self.centered = false;
+                    self.fit_page();
+                    self.status = format!("PAGE // {}×{}", w, h);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(micro_text("STOCK"));
+            for stock in [
+                [1.0, 1.0, 1.0, 1.0],
+                [0.984, 0.976, 0.953, 1.0],
+                [0.941, 0.956, 0.976, 1.0],
+            ] {
+                let c = color_from_array(stock);
+                let (r, resp) =
+                    ui.allocate_exact_size(egui::vec2(22.0, 16.0), egui::Sense::click());
+                ui.painter().rect_filled(r, Rounding::ZERO, c);
+                ui.painter().rect_stroke(
+                    r,
+                    Rounding::ZERO,
+                    Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                );
+                if resp.clicked() {
+                    self.doc.page.background = stock;
                 }
             }
         });
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button("CLEAR LAYER").clicked() {
-                let active = self.doc.page.active_layer.clone();
-                if let Some(active_id) = active {
-                    self.doc.clear_layer(&active_id);
-                }
+        ui.horizontal_wrapped(|ui| {
+            if mini_button(ui, "EXPORT PNG", false).clicked() {
+                self.export_png("export/solemn4d.png", 2.0);
+            }
+            if mini_button(ui, "EXPORT SVG", false).clicked() {
+                self.export_svg();
+            }
+            if mini_button(ui, "LOAD DEMO", false).clicked() {
+                self.load_demo();
+            }
+            if mini_button(ui, "AGENT DEMO", true).clicked() {
+                self.run_agent_demo();
             }
         });
     }
@@ -789,112 +965,119 @@ impl SolemnApp {
     // ── panel inspector ─────────────────────────────────────────────
 
     pub fn panel_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new("PANELS")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
-        ui.add_space(8.0);
+        use panels::{list_row, mini_button, section_header};
 
+        section_header(ui, icons::Icon::Panel, "PAGE GRID");
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            for (name, rows, cols) in [
+                ("4·GRID", 2, 2),
+                ("3·ROW", 1, 3),
+                ("3·COL", 3, 1),
+                ("6·WIDE", 2, 3),
+                ("6·TALL", 3, 2),
+                ("SPLASH", 1, 1),
+            ] {
+                if mini_button(ui, name, false).clicked() {
+                    self.doc.begin_undo();
+                    self.doc.page.panels.clear();
+                    self.doc.page.layout_panels(rows, cols, 30.0, 20.0);
+                    self.status = "PANEL GRID // LAYOUT".to_string();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        section_header(ui, icons::Icon::Panel, &format!("PANELS  {:02}", self.doc.page.panels.len()));
+        ui.add_space(2.0);
         for (i, panel) in self.doc.page.panels.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(&panel.id)
-                        .size(9.0)
-                        .color(theme::MUTED)
-                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-                );
-                ui.label(
-                    egui::RichText::new(format!("{:.0}×{:.0}", panel.width, panel.height))
-                        .size(9.0)
-                        .color(theme::MUTED)
-                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-                );
-            });
-        }
-
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        ui.label(
-            egui::RichText::new("LAYOUTS")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
-        ui.add_space(4.0);
-
-        let templates = [
-            ("4-Panel Grid", 2, 2),
-            ("3-Panel Row", 1, 3),
-            ("3-Panel Col", 3, 1),
-            ("6-Panel Grid", 3, 2),
-            ("6-Panel Grid", 2, 3),
-            ("Full Splash", 1, 1),
-        ];
-        for (name, rows, cols) in templates {
-            if ui.button(name).clicked() {
-                self.doc.page.panels.clear();
-                self.doc.page.layout_panels(rows, cols, 32.0, 24.0);
+            let active = matches!(self.selection, Selection::Panel(p) if p == i);
+            if list_row(
+                ui,
+                Icon::Panel,
+                &panel.id,
+                &format!("{:.0}×{:.0}", panel.width, panel.height),
+                active,
+                if panel.visible { "ON" } else { "OFF" },
+            )
+            .clicked()
+            {
+                self.selection = Selection::Panel(i);
             }
         }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if mini_button(ui, "ADD PANEL", false).clicked() {
+                self.doc.page.panels.push(Panel::new(
+                    format!("panel-{}", self.doc.page.panels.len() + 1),
+                    60.0,
+                    60.0,
+                    320.0,
+                    220.0,
+                ));
+            }
+            if mini_button(ui, "DELETE", false).clicked() {
+                if let Selection::Panel(i) = self.selection {
+                    if i < self.doc.page.panels.len() {
+                        self.doc.begin_undo();
+                        self.doc.page.panels.remove(i);
+                        self.selection = Selection::None;
+                    }
+                }
+            }
+        });
     }
 
     // ── bubble inspector ────────────────────────────────────────────
 
     pub fn bubble_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new("BUBBLES")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
-        ui.add_space(8.0);
+        use panels::{list_row, mini_button, section_header};
 
+        section_header(ui, icons::Icon::Bubble, &format!("BALLOONS  {:02}", self.doc.page.bubbles.len()));
+        ui.add_space(2.0);
         for (i, bubble) in self.doc.page.bubbles.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(&bubble.id)
-                        .size(9.0)
-                        .color(theme::MUTED)
-                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-                );
-                ui.label(
-                    egui::RichText::new(&bubble.text)
-                        .size(9.0)
-                        .color(theme::INK)
-                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-                );
-            });
+            let active = matches!(self.selection, Selection::Bubble(b) if b == i);
+            let preview: String = bubble.text.chars().take(22).collect();
+            if list_row(ui, Icon::Bubble, &bubble.id, &preview, active, &format!("{:?}", bubble.shape).to_uppercase())
+                .clicked()
+            {
+                self.selection = Selection::Bubble(i);
+            }
         }
-
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        ui.label(
-            egui::RichText::new("ADD BUBBLE")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
         ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (name, shape) in [
+                ("SPEECH", BubbleShape::Round),
+                ("SHOUT", BubbleShape::Shout),
+                ("WHISPER", BubbleShape::Whisper),
+                ("CAPTION", BubbleShape::Rect),
+            ] {
+                if mini_button(ui, name, false).clicked() {
+                    self.doc.add_bubble(100.0, 100.0, 240.0, 96.0, "NEW LINE", shape);
+                    self.selection = Selection::Bubble(self.doc.page.bubbles.len().saturating_sub(1));
+                }
+            }
+        });
 
-        let types = [
-            ("Speech", BubbleShape::Round),
-            ("Shout", BubbleShape::Shout),
-            ("Whisper", BubbleShape::Whisper),
-            ("Caption", BubbleShape::Rect),
-        ];
-        for (name, shape) in types {
-            if ui.button(name).clicked() {
-                self.doc.add_bubble(100.0, 100.0, 240.0, 100.0, "TEXT", shape);
+        if let Selection::Bubble(i) = self.selection {
+            if i < self.doc.page.bubbles.len() {
+                ui.add_space(6.0);
+                section_header(ui, icons::Icon::Text, "COPY");
+                let mut text = self.doc.page.bubbles[i].text.clone();
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                );
+                if resp.changed() {
+                    self.doc.page.bubbles[i].text = text;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(micro_text("W"));
+                    ui.add(egui::DragValue::new(&mut self.doc.page.bubbles[i].width).speed(1.0));
+                    ui.label(micro_text("H"));
+                    ui.add(egui::DragValue::new(&mut self.doc.page.bubbles[i].height).speed(1.0));
+                });
             }
         }
     }
@@ -902,203 +1085,234 @@ impl SolemnApp {
     // ── sfx inspector ───────────────────────────────────────────────
 
     pub fn sfx_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new("SFX")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
-        ui.add_space(8.0);
+        use panels::{list_row, mini_button, section_header};
 
-        for sfx in &self.doc.page.sound_effects {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(&sfx.id)
-                        .size(9.0)
-                        .color(theme::MUTED)
-                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-                );
-                ui.label(
-                    egui::RichText::new(&sfx.text)
-                        .size(9.0)
-                        .color(theme::INK)
-                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-                );
-            });
+        section_header(
+            ui,
+            icons::Icon::Burst,
+            &format!("SOUND FX  {:02}", self.doc.page.sound_effects.len()),
+        );
+        ui.add_space(2.0);
+        for (i, sfx) in self.doc.page.sound_effects.iter().enumerate() {
+            let active = matches!(self.selection, Selection::Sfx(s) if s == i);
+            if list_row(ui, Icon::Burst, &sfx.text, &sfx.id, active, &format!("{:.1}×", sfx.scale)).clicked()
+            {
+                self.selection = Selection::Sfx(i);
+            }
         }
-
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        ui.label(
-            egui::RichText::new("ADD SFX")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
         ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (label, word) in [("THWIP", "THWIP"), ("KRAKOOM", "KRAKOOM"), ("WHAM", "WHAM")] {
+                if mini_button(ui, label, false).clicked() {
+                    self.doc.add_sfx(120.0, 160.0, word);
+                    self.selection = Selection::Sfx(self.doc.page.sound_effects.len().saturating_sub(1));
+                }
+            }
+        });
 
-        if ui.button("ADD SFX").clicked() {
-            self.doc.add_sfx(100.0, 100.0, "SFX");
+        if let Selection::Sfx(i) = self.selection {
+            if i < self.doc.page.sound_effects.len() {
+                ui.add_space(6.0);
+                section_header(ui, icons::Icon::Burst, "LETTERING");
+                let mut text = self.doc.page.sound_effects[i].text.clone();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut text)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::FontId::new(11.0, egui::FontFamily::Monospace)),
+                    )
+                    .changed()
+                {
+                    self.doc.page.sound_effects[i].text = text;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(micro_text("SCALE"));
+                    ui.add(
+                        egui::Slider::new(&mut self.doc.page.sound_effects[i].scale, 0.5..=6.0)
+                            .show_value(true),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(micro_text("ROT"));
+                    ui.add(
+                        egui::Slider::new(&mut self.doc.page.sound_effects[i].rotation, -45.0..=45.0)
+                            .suffix("°")
+                            .show_value(true),
+                    );
+                });
+            }
         }
     }
 
     // ── text inspector ──────────────────────────────────────────────
 
     pub fn text_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new("TEXT")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
-        ui.add_space(8.0);
+        use panels::{list_row, mini_button, section_header};
 
-        for layer in &self.doc.page.layers {
-            for text in &layer.texts {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(&text.id)
-                            .size(9.0)
-                            .color(theme::MUTED)
-                            .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-                    );
-                    ui.label(
-                        egui::RichText::new(&text.text)
-                            .size(9.0)
-                            .color(theme::INK)
-                            .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-                    );
-                });
+        section_header(ui, icons::Icon::Text, "TYPE SET");
+        ui.add_space(2.0);
+        let mut pick: Option<(usize, usize)> = None;
+        for (li, layer) in self.doc.page.layers.iter().enumerate() {
+            for (ti, text) in layer.texts.iter().enumerate() {
+                let active = matches!(self.selection, Selection::Text(l, t) if l == li && t == ti);
+                let preview: String = text.text.chars().take(20).collect();
+                if list_row(ui, Icon::Text, &preview, &text.id, active, &format!("{:.0}pt", text.size))
+                    .clicked()
+                {
+                    pick = Some((li, ti));
+                }
             }
         }
-
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        ui.label(
-            egui::RichText::new("ADD TEXT")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
+        if let Some((li, ti)) = pick {
+            self.selection = Selection::Text(li, ti);
+        }
         ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (label, size) in [("CAPTION 12", 12.0), ("BODY 18", 18.0), ("TITLE 36", 36.0), ("SFX 64", 64.0)] {
+                if mini_button(ui, label, false).clicked() {
+                    let id = self.doc.page.next_id("text");
+                    let text = TextItem::new(id, "TYPE", 120.0, 120.0, size);
+                    self.doc.page.push_text(text);
+                }
+            }
+        });
 
-        if ui.button("ADD TEXT").clicked() {
-            self.doc.page.push_text(solemn_engine::comic::TextItem::new(
-                "text",
-                "TEXT",
-                100.0,
-                100.0,
-                28.0,
-            ));
+        if let Selection::Text(li, ti) = self.selection {
+            if let Some(layer) = self.doc.page.layers.get_mut(li) {
+                if let Some(item) = layer.texts.get_mut(ti) {
+                    ui.add_space(6.0);
+                    section_header(ui, icons::Icon::Text, "CONTENT");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut item.text)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::FontId::new(11.0, egui::FontFamily::Monospace)),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(micro_text("SIZE"));
+                        ui.add(egui::Slider::new(&mut item.size, 6.0..=220.0).show_value(true));
+                    });
+                }
+            }
         }
     }
 
     // ── AI / MCP inspector ──────────────────────────────────────────
 
     pub fn ai_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new("AI / MCP")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
-        ui.add_space(8.0);
+        use panels::{mini_button, section_header};
 
         let running = self.server.is_some();
         let port = self.server_port;
 
+        section_header(ui, icons::Icon::Terminal, "MCP LINK");
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            if running {
-                if ui.button("STOP SERVER").clicked() {
+            theme::led(
+                ui.painter(),
+                egui::pos2(ui.cursor().left() + 4.0, ui.cursor().top() + 9.0),
+                running,
+                theme::GREEN,
+            );
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new(if running { "ENDPOINT LIVE" } else { "ENDPOINT OFFLINE" })
+                    .size(9.0)
+                    .color(if running { theme::GREEN } else { theme::MUTED })
+                    .font(egui::FontId::new(9.0, egui::FontFamily::Monospace)),
+            );
+        });
+        if running {
+            ui.label(
+                egui::RichText::new(format!("127.0.0.1:{port}/mcp"))
+                    .size(9.0)
+                    .color(theme::INK)
+                    .font(egui::FontId::new(9.0, egui::FontFamily::Monospace)),
+            );
+        }
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            if mini_button(ui, if running { "STOP" } else { "START" }, running).clicked() {
+                if running {
                     self.stop_server();
+                } else {
+                    self.start_server();
                 }
-            } else if ui.button("START SERVER").clicked() {
-                self.start_server();
             }
-            if ui.button("COPY MCP CONFIG").clicked() {
-                let config = format!(
-                    "{{\n  \"mcpServers\": {{\n    \"solemn4d\": {{\n      \"command\": \"node\",\n      \"args\": [\"bridge/server.mjs\"]\n    }}\n  }}\n}}"
-                );
-                ui.output_mut(|o| o.copied_text = config);
+            if mini_button(ui, "COPY STDIO", false).clicked() {
+                let config = "{\n  \"mcpServers\": {\n    \"solemn4d\": {\n      \"command\": \"node\",\n      \"args\": [\"bridge/server.mjs\"]\n    }\n  }\n}";
+                ui.output_mut(|o| o.copied_text = config.to_string());
                 self.status = "MCP STDIO CONFIG COPIED".to_string();
             }
-            if ui.button("COPY HTTP URL").clicked() {
-                ui.output_mut(|o| {
-                    o.copied_text = format!("http://127.0.0.1:{port}/mcp");
-                });
+            if mini_button(ui, "COPY HTTP", false).clicked() {
+                ui.output_mut(|o| o.copied_text = format!("http://127.0.0.1:{port}/mcp"));
                 self.status = "MCP HTTP URL COPIED".to_string();
             }
         });
 
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(8.0);
-
+        ui.add_space(6.0);
+        section_header(ui, icons::Icon::Spark, "AGENT");
+        ui.add_space(2.0);
+        if mini_button(ui, "RUN SHOWCASE", true).clicked() {
+            self.run_agent_demo();
+        }
         ui.label(
-            egui::RichText::new("HOW TO CONNECT")
-                .strong()
-                .size(10.0)
+            egui::RichText::new("Agents draw through native MCP tools; every call lands in the live document and renders stroke by stroke.")
+                .size(8.5)
                 .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                .font(egui::FontId::new(8.5, egui::FontFamily::Monospace)),
         );
+
+        let tool_count = command::tool_definitions()
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        ui.add_space(6.0);
+        section_header(ui, icons::Icon::Nodes, &format!("TOOL SURFACE  {:02}", tool_count));
+        ui.add_space(2.0);
+        let names: Vec<String> = command::tool_definitions()
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
         ui.label(
-            egui::RichText::new(
-                "Use the copied stdio config for Claude Desktop, OpenCode, Cursor and other hosts that launch a command. HTTP-capable clients can POST JSON-RPC straight to /mcp. Both paths drive the same live document.",
-            )
-            .size(9.5)
-            .color(theme::MUTED)
-            .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+            egui::RichText::new(names.join("  ·  "))
+                .size(8.0)
+                .color(theme::INK_SOFT)
+                .font(egui::FontId::new(8.0, egui::FontFamily::Monospace)),
         );
 
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        ui.label(
-            egui::RichText::new("TOOLS (26)")
-                .strong()
-                .size(10.0)
-                .color(theme::MUTED)
-                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-        );
-        ui.add_space(4.0);
-
-        let categories = [
-            ("Structure", vec!["layout_panels", "add_panel", "delete_element"]),
-            ("Drawing", vec!["draw_stroke", "draw_line", "draw_rect", "draw_ellipse"]),
-            ("Lettering", vec!["add_bubble", "add_text", "add_sfx"]),
-            ("Layers", vec!["add_layer", "select_layer", "set_layer", "delete_layer", "clear_layer"]),
-            ("Editing", vec!["move_element", "set_element", "undo", "redo", "clear_page"]),
-            ("IO", vec!["export_svg", "export_png", "save_project", "load_project", "load_demo"]),
-        ];
-        for (name, tools) in categories {
-            ui.label(
-                egui::RichText::new(name)
-                    .size(9.0)
-                    .color(theme::PRIMARY_RED)
-                    .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-            );
-            ui.label(
-                egui::RichText::new(tools.join(", "))
-                    .size(9.0)
-                    .color(theme::INK)
-                    .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
-            );
-            ui.add_space(4.0);
+        ui.add_space(6.0);
+        section_header(ui, icons::Icon::Terminal, "LIVE LOG");
+        ui.add_space(2.0);
+        if self.mcp_log.is_empty() {
+            ui.label(micro_text("waiting for agent traffic…"));
+        } else {
+            for line in self.mcp_log.iter().rev().take(9) {
+                ui.label(
+                    egui::RichText::new(format!("› {line}"))
+                        .size(8.0)
+                        .color(theme::MUTED)
+                        .font(egui::FontId::new(8.0, egui::FontFamily::Monospace)),
+                );
+            }
         }
     }
 }
 
 // ── colour helpers ──────────────────────────────────────────────────
+
+fn micro_text(text: &str) -> egui::RichText {
+    egui::RichText::new(text)
+        .size(8.5)
+        .color(theme::MUTED)
+        .font(egui::FontId::new(8.5, egui::FontFamily::Monospace))
+}
 
 pub fn color_to_array(color: Color32) -> [f32; 4] {
     [
@@ -1159,6 +1373,222 @@ pub fn text_rect(text: &TextItem) -> Rect {
     )
 }
 
+impl SolemnApp {
+    fn command_palette(&mut self, ctx: &egui::Context) {
+        use crate::icons::Icon;
+        if !self.show_command {
+            return;
+        }
+
+        #[derive(Clone, Copy)]
+        enum Cmd {
+            New,
+            Open,
+            Save,
+            ExportSvg,
+            ExportPng,
+            Demo,
+            AgentDemo,
+            Undo,
+            Redo,
+            Fit,
+            Grid,
+            Inspector,
+            AddLayer,
+            Layout6,
+            Clear,
+            Mcp,
+        }
+
+        let commands: [(&str, &str, Icon, Cmd); 16] = [
+            ("New page", "Ctrl N", Icon::New, Cmd::New),
+            ("Open project", "Ctrl O", Icon::Open, Cmd::Open),
+            ("Save project", "Ctrl S", Icon::Save, Cmd::Save),
+            ("Export SVG", "Ctrl E", Icon::Export, Cmd::ExportSvg),
+            ("Export PNG @2x", "", Icon::Image, Cmd::ExportPng),
+            ("Load demo page", "", Icon::Play, Cmd::Demo),
+            ("Run agent showcase", "", Icon::Spark, Cmd::AgentDemo),
+            ("Undo", "Ctrl Z", Icon::Undo, Cmd::Undo),
+            ("Redo", "Ctrl Shift Z", Icon::Redo, Cmd::Redo),
+            ("Fit page", "", Icon::Fit, Cmd::Fit),
+            ("Toggle grid", "", Icon::Grid, Cmd::Grid),
+            ("Toggle inspector", "Tab", Icon::Layers, Cmd::Inspector),
+            ("Add layer", "", Icon::Plus, Cmd::AddLayer),
+            ("6-panel grid", "", Icon::Panel, Cmd::Layout6),
+            ("Clear page", "", Icon::Trash, Cmd::Clear),
+            ("Toggle MCP server", "", Icon::Terminal, Cmd::Mcp),
+        ];
+
+        let q = self.command_query.to_lowercase();
+        let filtered: Vec<usize> = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, _, _, _))| q.is_empty() || label.to_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect();
+
+        let mut chosen: Option<Cmd> = None;
+        let mut close = false;
+
+        egui::Area::new(egui::Id::new("command_palette"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+            .show(ctx, |ui| {
+                let frame = egui::Frame::none()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
+                    .inner_margin(egui::Margin::same(8.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, 10.0),
+                        blur: 26.0,
+                        spread: 0.0,
+                        color: Color32::from_rgba_unmultiplied(15, 23, 42, 40),
+                    });
+                frame.show(ui, |ui| {
+                    ui.set_width(430.0);
+                    let (head, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 16.0),
+                        egui::Sense::hover(),
+                    );
+                    theme::corner_marks(ui.painter(), head, 5.0, theme::PRIMARY_RED);
+                    ui.painter().text(
+                        egui::pos2(head.left() + 6.0, head.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "COMMAND DECK",
+                        egui::FontId::new(8.5, egui::FontFamily::Monospace),
+                        theme::MUTED,
+                    );
+                    ui.painter().text(
+                        egui::pos2(head.right() - 4.0, head.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        "ESC TO CLOSE",
+                        egui::FontId::new(8.0, egui::FontFamily::Monospace),
+                        theme::FAINT,
+                    );
+                    ui.add_space(4.0);
+
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.command_query)
+                            .hint_text("type a command…")
+                            .desired_width(f32::INFINITY)
+                            .font(egui::FontId::new(12.0, egui::FontFamily::Monospace)),
+                    );
+                    resp.request_focus();
+                    ui.add_space(4.0);
+
+                    let mut enter = false;
+                    ui.input(|i| enter = i.key_pressed(egui::Key::Enter));
+
+                    for (rank, idx) in filtered.iter().enumerate() {
+                        let (label, shortcut, icon, cmd) = commands[*idx];
+                        let (r, row) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 22.0),
+                            egui::Sense::click(),
+                        );
+                        let hot = row.hovered() || (rank == 0 && resp.has_focus());
+                        if hot {
+                            ui.painter().rect_filled(r, Rounding::ZERO, theme::PRIMARY_RED_SOFT);
+                        }
+                        ui.painter().line_segment(
+                            [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
+                            Stroke::new(1.0_f32, theme::HAIR),
+                        );
+                        icons::draw(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                egui::pos2(r.left() + 12.0, r.center().y),
+                                egui::vec2(12.0, 12.0),
+                            ),
+                            icon,
+                            if hot { theme::PRIMARY_RED } else { theme::INK_SOFT },
+                            1.1,
+                        );
+                        ui.painter().text(
+                            egui::pos2(r.left() + 24.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            egui::FontId::new(10.0, egui::FontFamily::Monospace),
+                            theme::INK,
+                        );
+                        ui.painter().text(
+                            egui::pos2(r.right() - 4.0, r.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            shortcut,
+                            egui::FontId::new(8.0, egui::FontFamily::Monospace),
+                            theme::FAINT,
+                        );
+                        if row.clicked() || (enter && rank == 0) {
+                            chosen = Some(cmd);
+                        }
+                    }
+
+                    if filtered.is_empty() {
+                        ui.label(
+                            egui::RichText::new("no matching command")
+                                .size(9.0)
+                                .color(theme::FAINT)
+                                .font(egui::FontId::new(9.0, egui::FontFamily::Monospace)),
+                        );
+                    }
+
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+
+        if let Some(cmd) = chosen {
+            match cmd {
+                Cmd::New => self.new_doc(),
+                Cmd::Open => self.open_project(),
+                Cmd::Save => self.save_project(),
+                Cmd::ExportSvg => self.export_svg(),
+                Cmd::ExportPng => self.export_png("export/solemn4d.png", 2.0),
+                Cmd::Demo => self.load_demo(),
+                Cmd::AgentDemo => self.run_agent_demo(),
+                Cmd::Undo => self.undo(),
+                Cmd::Redo => self.redo(),
+                Cmd::Fit => {
+                    self.centered = false;
+                    self.fit_page();
+                }
+                Cmd::Grid => self.show_grid = !self.show_grid,
+                Cmd::Inspector => self.show_inspector = !self.show_inspector,
+                Cmd::AddLayer => {
+                    self.doc.add_layer(None);
+                }
+                Cmd::Layout6 => {
+                    self.doc.page.panels.clear();
+                    self.doc.page.layout_panels(2, 3, 34.0, 22.0);
+                }
+                Cmd::Clear => {
+                    self.doc.begin_undo();
+                    self.doc.page.layers.iter_mut().for_each(|l| {
+                        l.strokes.clear();
+                        l.shapes.clear();
+                        l.texts.clear();
+                        l.raster = None;
+                    });
+                    self.doc.page.bubbles.clear();
+                    self.doc.page.sound_effects.clear();
+                }
+                Cmd::Mcp => {
+                    if self.server.is_some() {
+                        self.stop_server();
+                    } else {
+                        self.start_server();
+                    }
+                }
+            }
+            close = true;
+        }
+        if close {
+            self.show_command = false;
+            self.command_query.clear();
+        }
+    }
+}
+
 impl eframe::App for SolemnApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_jobs();
@@ -1169,6 +1599,7 @@ impl eframe::App for SolemnApp {
         left_panel(self, ctx);
         right_panel(self, ctx);
         self.canvas(ctx);
+        self.command_palette(ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_millis(60));
     }

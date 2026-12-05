@@ -1,4 +1,6 @@
 mod app;
+mod demo;
+mod icons;
 mod theme;
 mod ui;
 
@@ -7,9 +9,10 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1500.0, 940.0])
-            .with_min_inner_size([1180.0, 720.0])
-            .with_title("Solemn4D — Comic Studio"),
+            .with_inner_size([1240.0, 635.0])
+            .with_min_inner_size([900.0, 500.0])
+            .with_maximized(true)
+            .with_title("Solemn4D"),
         ..Default::default()
     };
 
