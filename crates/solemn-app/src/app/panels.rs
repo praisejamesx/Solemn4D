@@ -104,6 +104,20 @@ impl SolemnApp {
                                 .size(12.0)
                                 .color(if running { theme::GREEN } else { theme::FAINT }),
                         );
+                        // Agent drawing indicator
+                        if let Some(session) = &self.doc.agent_session {
+                            let live = self.doc.agent_strokes.len();
+                            ui.label(
+                                RichText::new(format!("AGENT: {session} ({live} live)"))
+                                    .size(10.0)
+                                    .color(theme::PRIMARY_RED),
+                            );
+                            ui.label(
+                                RichText::new("●")
+                                    .size(12.0)
+                                    .color(theme::PRIMARY_RED),
+                            );
+                        }
                     });
                 });
             });
