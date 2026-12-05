@@ -3,9 +3,11 @@
 mod canvas;
 mod panels;
 
+use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
+use image::GenericImageView;
 use solemn_engine::asset::AssetLibrary;
 use solemn_engine::comic::{Bubble, Panel, ShapeItem, SoundEffect, TextItem};
 use solemn_engine::command;
@@ -127,6 +129,7 @@ pub struct SolemnApp {
     pub canvas_rect: Rect,
     pub mcp_log: Vec<String>,
     pub ctx: egui::Context,
+    pub image_textures: HashMap<String, egui::TextureHandle>,
 }
 
 impl SolemnApp {
@@ -168,6 +171,7 @@ impl SolemnApp {
             canvas_rect: Rect::NOTHING,
             mcp_log: Vec::new(),
             ctx: cc.egui_ctx.clone(),
+            image_textures: HashMap::new(),
         };
         app.start_server();
         app
@@ -346,6 +350,33 @@ impl SolemnApp {
         self.pan = (self.canvas_rect.size() - size) * 0.5;
         self.centered = true;
         self.status = format!("FIT // {:.0}%", self.zoom * 100.0);
+    }
+
+    /// Load (and cache) an egui texture for an image asset. Returns None if the
+    /// file can't be read. Textures are keyed by asset id and reloaded if the
+    /// handle is lost.
+    pub fn load_image_texture(
+        &mut self,
+        ctx: &egui::Context,
+        asset_id: &str,
+        path: &str,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(handle) = self.image_textures.get(asset_id) {
+            return Some(handle.clone());
+        }
+        let img = image::ImageReader::open(path).ok()?.decode().ok()?;
+        let (w, h) = img.dimensions();
+        let rgba = img.to_rgba8();
+        let size = [w as usize, h as usize];
+        let pixels: Vec<egui::Color32> = rgba
+            .as_raw()
+            .chunks_exact(4)
+            .map(|c| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
+            .collect();
+        let color_image = egui::ColorImage { size, pixels };
+        let handle = ctx.load_texture(asset_id, color_image, Default::default());
+        self.image_textures.insert(asset_id.to_string(), handle.clone());
+        Some(handle)
     }
 
     // ── selection ───────────────────────────────────────────────────

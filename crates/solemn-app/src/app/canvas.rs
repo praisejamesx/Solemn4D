@@ -60,6 +60,31 @@ impl SolemnApp {
                     }
                 }
 
+                // Placed image instances (imported or AI-generated plate art).
+                let instances: Vec<(String, f32, f32, f32, f32, String)> =
+                    self.doc.page.image_instances.iter()
+                        .filter(|i| i.visible)
+                        .filter_map(|i| {
+                            let path = self.library.images.iter().find_map(|a| {
+                                if a.id == i.asset_id {
+                                    a.data.get("path").and_then(|v| v.as_str()).map(|s| s.to_string())
+                                } else { None }
+                            })?;
+                            Some((i.asset_id.clone(), i.x, i.y, i.width, i.height, path))
+                        })
+                        .collect();
+
+                for (asset_id, x, y, w, h, path) in instances {
+                    let Some(handle) = self.load_image_texture(ctx, &asset_id, &path) else {
+                        continue;
+                    };
+                    let min = to_screen(origin, zoom, x, y);
+                    let max = to_screen(origin, zoom, x + w, y + h);
+                    let screen_rect = Rect::from_min_max(min, max);
+                    let uv = egui::Rect::from_x_y_ranges(0.0..=1.0, 0.0..=1.0);
+                    painter.image(handle.id(), screen_rect, uv, Color32::WHITE);
+                }
+
                 // Guides.
                 let page_rect = self.page_rect();
                 if self.show_grid {

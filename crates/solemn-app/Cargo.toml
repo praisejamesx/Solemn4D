@@ -11,3 +11,4 @@ egui = "0.27.2"
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+image.workspace = true

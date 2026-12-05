@@ -2315,6 +2315,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "egui",
+ "image 0.25.10",
  "serde",
  "serde_json",
  "solemn-engine",
