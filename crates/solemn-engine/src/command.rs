@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
 use crate::comic::{
-    BubbleShape, Panel, ShapeItem, ShapeKind, TextItem, INK, PAPER, RED,
+    BlendMode, BubbleShape, Panel, ShapeItem, ShapeKind, TextItem, INK, PAPER, RED,
 };
 use crate::document::Document;
 use crate::stroke::{BrushType, Point, Stroke};
@@ -40,6 +40,16 @@ pub fn tool_definitions() -> Value {
         tool("draw_ellipse", "Draw an ellipse (optionally filled).", json!({
             "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"},
             "color": {"type": "array"}, "width": {"type": "number"}, "filled": {"type": "boolean"}, "fill": {"type": "array"}, "layer": {"type": "string"}
+        })),
+        tool("paint_stroke", "Paint pixels directly into a layer's backing bitmap (raster layer).", json!({
+            "points": {"type": "array", "description": "Array of [x, y] pairs", "items": {"type": "array", "items": {"type": "number"}}},
+            "color": {"type": "array", "description": "RGBA 0..1 or 0..255", "items": {"type": "number"}},
+            "width": {"type": "number", "default": 5},
+            "layer": {"type": "string", "description": "Target layer id"}
+        })),
+        tool("set_layer_blend_mode", "Set a layer's blend mode (normal, multiply, screen, overlay, darken, lighten, color_dodge, color_burn).", json!({
+            "id": {"type": "string"},
+            "mode": {"type": "string", "enum": ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color_dodge", "color_burn"]}
         })),
         tool("add_panel", "Add a comic panel rectangle.", json!({
             "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"},
@@ -217,6 +227,47 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             shape.fill_color = arg_color(args, "fill", PAPER);
             push_shape(doc, shape, args);
             Ok(json!({ "ok": true }))
+        }
+
+        "paint_stroke" => {
+            let mut points = parse_points(args.get("points"))?;
+            if points.len() < 2 {
+                return Err(anyhow!("paint_stroke needs at least two points"));
+            }
+            let color = arg_color(args, "color", INK);
+            let width = arg_f(args, "width", 5.0).max(0.5);
+            let layer_id = args
+                .get("layer")
+                .and_then(|v| v.as_str())
+                .unwrap_or(doc.page.active_layer.as_deref().unwrap_or("layer-1"))
+                .to_string();
+            let ok = doc.paint_stroke(&layer_id, &points, color, width);
+            Ok(json!({ "ok": ok, "layer": layer_id, "points": points.len() }))
+        }
+
+        "set_layer_blend_mode" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("set_layer_blend_mode needs an id"))?;
+            let mode = match args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("normal")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "multiply" => BlendMode::Multiply,
+                "screen" => BlendMode::Screen,
+                "overlay" => BlendMode::Overlay,
+                "darken" => BlendMode::Darken,
+                "lighten" => BlendMode::Lighten,
+                "color_dodge" => BlendMode::ColorDodge,
+                "color_burn" => BlendMode::ColorBurn,
+                _ => BlendMode::Normal,
+            };
+            let ok = doc.set_layer_blend_mode(id, mode);
+            Ok(json!({ "ok": ok, "id": id, "mode": mode.label() }))
         }
 
         "add_panel" => {
@@ -415,10 +466,12 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             doc.page.panels.clear();
             doc.page.bubbles.clear();
             doc.page.sound_effects.clear();
+            doc.page.image_instances.clear();
             for layer in &mut doc.page.layers {
                 layer.strokes.clear();
                 layer.shapes.clear();
                 layer.texts.clear();
+                layer.raster = None;
             }
             Ok(json!({ "ok": true }))
         }
@@ -544,9 +597,11 @@ pub fn scene_json(doc: &Document) -> Value {
                 "visible": l.visible,
                 "locked": l.locked,
                 "opacity": l.opacity,
+                "blend_mode": l.blend_mode.label(),
                 "strokes": l.strokes.len(),
                 "shapes": l.shapes.len(),
                 "texts": l.texts.len(),
+                "raster": l.raster.is_some(),
             })
         })
         .collect();

@@ -162,6 +162,7 @@ impl Document {
             layer.strokes.clear();
             layer.shapes.clear();
             layer.texts.clear();
+            layer.raster = None;
         }
         true
     }
@@ -181,6 +182,99 @@ impl Document {
     pub fn add_text(&mut self, text: TextItem) {
         self.begin_undo();
         self.page.push_text(text);
+    }
+
+    // ── raster painting ─────────────────────────────────────────────
+
+    /// Ensure the layer has a backing bitmap sized to the page. Creates a
+    /// transparent bitmap if none exists; never resizes an existing one.
+    pub fn ensure_raster(&mut self, layer_id: &str) -> bool {
+        let Some(layer) = self.page.layers.iter_mut().find(|l| l.id == layer_id) else {
+            return false;
+        };
+        if layer.raster.is_some() {
+            return true;
+        }
+        let w = self.page.width.max(1.0) as u32;
+        let h = self.page.height.max(1.0) as u32;
+        layer.raster = Some(crate::comic::RasterImage {
+            width: w,
+            height: h,
+            pixels: vec![0; (w * h * 4) as usize],
+        });
+        true
+    }
+
+    /// Rasterize a stroke directly into a layer's backing bitmap.
+    /// Creates the bitmap if missing (page-sized). Not undoable per-sample;
+    /// call begin_undo once per gesture before painting.
+    pub fn paint_stroke(
+        &mut self,
+        layer_id: &str,
+        points: &[Point],
+        color: [f32; 4],
+        width: f32,
+    ) -> bool {
+        let (blend_mode, opacity) = match self.page.layers.iter().find(|l| l.id == layer_id) {
+            Some(layer) => (layer.blend_mode, layer.opacity),
+            None => return false,
+        };
+        let needs_raster = self
+            .page
+            .layers
+            .iter()
+            .any(|l| l.id == layer_id && l.raster.is_none());
+        if needs_raster {
+            if !self.ensure_raster(layer_id) {
+                return false;
+            }
+        }
+        let (w, h) = match self.layer_raster_size(layer_id) {
+            Some(s) => s,
+            None => return false,
+        };
+        // Take the raster out of the layer so we can mutate it freely.
+        let mut raster = match self
+            .page
+            .layers
+            .iter_mut()
+            .find(|l| l.id == layer_id)
+            .and_then(|l| l.raster.take())
+        {
+            Some(r) => r,
+            None => return false,
+        };
+        let mut img = image::ImageBuffer::from_vec(w, h, std::mem::take(&mut raster.pixels))
+            .expect("raster dimensions match pixel count");
+        let stroke = crate::stroke::Stroke::from_points(
+            points.to_vec(),
+            color,
+            width,
+            crate::stroke::BrushType::Ink,
+        );
+        crate::raster::rasterize_stroke(&mut img, &stroke, blend_mode, opacity);
+        raster.pixels = img.into_raw();
+        if let Some(layer) = self.page.layers.iter_mut().find(|l| l.id == layer_id) {
+            layer.raster = Some(raster);
+        }
+        true
+    }
+
+    pub fn set_layer_blend_mode(&mut self, id: &str, mode: crate::comic::BlendMode) -> bool {
+        if let Some(layer) = self.page.layers.iter_mut().find(|l| l.id == id) {
+            layer.blend_mode = mode;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn layer_raster_size(&self, layer_id: &str) -> Option<(u32, u32)> {
+        self.page
+            .layers
+            .iter()
+            .find(|l| l.id == layer_id)
+            .and_then(|l| l.raster.as_ref().map(|r| (r.width, r.height)))
     }
 
     // ── page elements ───────────────────────────────────────────────

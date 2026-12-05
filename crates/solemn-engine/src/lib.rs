@@ -10,6 +10,7 @@ pub mod comic;
 pub mod command;
 pub mod document;
 pub mod project;
+pub mod raster;
 pub mod render_png;
 pub mod server;
 pub mod stroke;

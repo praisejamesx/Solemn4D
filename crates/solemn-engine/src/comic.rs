@@ -7,7 +7,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::stroke::Stroke;
-use crate::render_png::render_page;
 
 // ────────────────────────────────────────────────────────────────────
 // Theme defaults (light paper, dark ink, red accent)
@@ -364,6 +363,118 @@ fn slug(input: &str) -> String {
 }
 
 // ────────────────────────────────────────────────────────────────────
+// Blend modes (Photoshop-style layer compositing)
+// ────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+}
+
+impl Default for BlendMode {
+    fn default() -> Self {
+        BlendMode::Normal
+    }
+}
+
+impl BlendMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "NORMAL",
+            BlendMode::Multiply => "MULTIPLY",
+            BlendMode::Screen => "SCREEN",
+            BlendMode::Overlay => "OVERLAY",
+            BlendMode::Darken => "DARKEN",
+            BlendMode::Lighten => "LIGHTEN",
+            BlendMode::ColorDodge => "COLOR_DODGE",
+            BlendMode::ColorBurn => "COLOR_BURN",
+        }
+    }
+
+    /// Composite `src` over `dst` with this blend mode, then apply `opacity` (0..1).
+    pub fn blend(self, src: [f32; 4], dst: [f32; 4], opacity: f32) -> [f32; 4] {
+        let o = opacity.clamp(0.0, 1.0);
+        let blended = match self {
+            BlendMode::Normal => src,
+            BlendMode::Multiply => [
+                src[0] * dst[0],
+                src[1] * dst[1],
+                src[2] * dst[2],
+                src[3],
+            ],
+            BlendMode::Screen => [
+                1.0 - (1.0 - src[0]) * (1.0 - dst[0]),
+                1.0 - (1.0 - src[1]) * (1.0 - dst[1]),
+                1.0 - (1.0 - src[2]) * (1.0 - dst[2]),
+                src[3],
+            ],
+            BlendMode::Overlay => {
+                let f = |s: f32, d: f32| {
+                    if d < 0.5 {
+                        2.0 * s * d
+                    } else {
+                        1.0 - 2.0 * (1.0 - s) * (1.0 - d)
+                    }
+                };
+                [f(src[0], dst[0]), f(src[1], dst[1]), f(src[2], dst[2]), src[3]]
+            }
+            BlendMode::Darken => [
+                src[0].min(dst[0]),
+                src[1].min(dst[1]),
+                src[2].min(dst[2]),
+                src[3],
+            ],
+            BlendMode::Lighten => [
+                src[0].max(dst[0]),
+                src[1].max(dst[1]),
+                src[2].max(dst[2]),
+                src[3],
+            ],
+            BlendMode::ColorDodge => {
+                let f = |s: f32, d: f32| {
+                    if d >= 1.0 {
+                        1.0
+                    } else {
+                        (s / (1.0 - d)).min(1.0).max(0.0)
+                    }
+                };
+                [f(src[0], dst[0]), f(src[1], dst[1]), f(src[2], dst[2]), src[3]]
+            }
+            BlendMode::ColorBurn => {
+                let f = |s: f32, d: f32| {
+                    if d <= 0.0 {
+                        0.0
+                    } else {
+                        (1.0 - ((1.0 - s) / d)).max(0.0).min(1.0)
+                    }
+                };
+                [f(src[0], dst[0]), f(src[1], dst[1]), f(src[2], dst[2]), src[3]]
+            }
+        };
+        // Porter-Duff src-over with opacity on the blended result
+        let sa = blended[3] * o;
+        let da = dst[3] * (1.0 - sa);
+        let out_a = sa + da;
+        if out_a <= 0.0 {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        [
+            (blended[0] * sa + dst[0] * da) / out_a,
+            (blended[1] * sa + dst[1] * da) / out_a,
+            (blended[2] * sa + dst[2] * da) / out_a,
+            out_a,
+        ]
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────
 // Layer
 // ────────────────────────────────────────────────────────────────────
 
@@ -374,12 +485,23 @@ pub struct Layer {
     pub visible: bool,
     pub locked: bool,
     pub opacity: f32,
+    pub blend_mode: BlendMode,
     #[serde(default)]
     pub strokes: Vec<Stroke>,
     #[serde(default)]
     pub shapes: Vec<ShapeItem>,
     #[serde(default)]
     pub texts: Vec<TextItem>,
+    /// Optional backing bitmap for raster painting. Stored as RGBA8 bytes.
+    #[serde(default)]
+    pub raster: Option<RasterImage>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RasterImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
 }
 
 impl Layer {
@@ -390,14 +512,19 @@ impl Layer {
             visible: true,
             locked: false,
             opacity: 1.0,
+            blend_mode: BlendMode::Normal,
             strokes: Vec::new(),
             shapes: Vec::new(),
             texts: Vec::new(),
+            raster: None,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.strokes.is_empty() && self.shapes.is_empty() && self.texts.is_empty()
+        self.strokes.is_empty()
+            && self.shapes.is_empty()
+            && self.texts.is_empty()
+            && self.raster.is_none()
     }
 
     pub fn item_count(&self) -> usize {
@@ -582,12 +709,6 @@ impl Page {
             + self.bubbles.len()
             + self.sound_effects.len()
             + self.image_instances.len()
-    }
-
-    /// Export the page to a PNG file at `scale` pixels-per-page-unit.
-    pub fn export_png(&self, path: &str, scale: f32) -> anyhow::Result<()> {
-        let img = render_page(self, scale);
-        img.save(path).map_err(|e| anyhow::anyhow!("png save {path}: {e}"))
     }
 
     // ── SVG export ──────────────────────────────────────────────────

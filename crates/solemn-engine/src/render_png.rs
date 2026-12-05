@@ -1,8 +1,12 @@
 //! Rasterize a page to an in-memory RGBA image for PNG export.
 //! Software rasterizer (no GPU dependency) so PNG export works headlessly.
+//!
+//! Render order: background -> panels -> layer content (raster bitmap first,
+//! then vector strokes/shapes/text) -> bubbles -> SFX. Each layer's raster
+//! bitmap is composited with the layer's blend mode and opacity.
 
 use image::{ImageBuffer, Rgba, RgbaImage};
-use crate::comic::{BubbleShape, Page, ShapeKind};
+use crate::comic::{BlendMode, BubbleShape, Page, ShapeKind};
 use crate::stroke::Stroke;
 
 pub fn render_page(page: &Page, scale: f32) -> RgbaImage {
@@ -14,35 +18,41 @@ pub fn render_page(page: &Page, scale: f32) -> RgbaImage {
     for panel in &page.panels {
         if !panel.visible { continue; }
         draw_rect(&mut img, page, panel.x, panel.y, panel.width, panel.height, scale,
-            panel.fill_color, panel.border_color, panel.border);
+            panel.fill_color, panel.border_color, panel.border, BlendMode::Normal, 1.0);
     }
 
-    // layer content
+    // layer content: raster bitmap then vector strokes/shapes/text
     for layer in &page.layers {
         if !layer.visible { continue; }
-        let alpha = (layer.opacity.clamp(0.0, 1.0) * 255.0) as u8;
+        // Composite the layer's backing bitmap (raster painting) first.
+        if let Some(raster) = &layer.raster {
+            composite_raster(&mut img, page, raster, layer.blend_mode, layer.opacity, scale);
+        }
+        let opacity = layer.opacity.clamp(0.0, 1.0);
+        let alpha = (opacity * 255.0) as u8;
         for stroke in &layer.strokes {
-            draw_stroke(&mut img, page, stroke, scale, alpha);
+            draw_stroke_into(&mut img, page, stroke, scale, alpha, layer.blend_mode);
         }
         for shape in &layer.shapes {
             if !shape.visible { continue; }
             let a = ((shape.color[3] * layer.opacity) * 255.0) as u8;
+            let alpha = (a as f32 / 255.0).clamp(0.0, 1.0);
             match shape.kind {
                 ShapeKind::Rect => draw_rect(&mut img, page, shape.x1, shape.y1,
                     (shape.x2 - shape.x1).abs(), (shape.y2 - shape.y1).abs(), scale,
-                    shape.fill_color, shape.color, shape.width),
+                    shape.fill_color, shape.color, shape.width, layer.blend_mode, alpha),
                 ShapeKind::Ellipse => draw_ellipse(&mut img, page, shape.x1, shape.y1,
                     (shape.x2 - shape.x1).abs(), (shape.y2 - shape.y1).abs(), scale,
-                    shape.fill_color, shape.color, shape.width),
+                    shape.fill_color, shape.color, shape.width, layer.blend_mode, alpha),
                 ShapeKind::Line => draw_line(&mut img, page, shape.x1, shape.y1, shape.x2, shape.y2,
-                    scale, shape.color, shape.width, a),
+                    scale, shape.color, shape.width, a, layer.blend_mode),
             }
         }
         for text in &layer.texts {
             if !text.visible { continue; }
             let size = (text.size * scale).max(2.0);
             draw_rect(&mut img, page, text.x, text.y - size * 0.8, size, size, scale,
-                text.color, text.color, 0.0);
+                text.color, text.color, 0.0, BlendMode::Normal, 1.0);
         }
     }
 
@@ -52,11 +62,11 @@ pub fn render_page(page: &Page, scale: f32) -> RgbaImage {
         match bubble.shape {
             BubbleShape::Rect => {
                 draw_rect(&mut img, page, bubble.x, bubble.y, bubble.width, bubble.height, scale,
-                    bubble.fill_color, bubble.border_color, 1.5);
+                    bubble.fill_color, bubble.border_color, 1.5, BlendMode::Normal, 1.0);
             }
             _ => {
                 draw_ellipse(&mut img, page, bubble.x, bubble.y, bubble.width, bubble.height, scale,
-                    bubble.fill_color, bubble.border_color, 1.5);
+                    bubble.fill_color, bubble.border_color, 1.5, BlendMode::Normal, 1.0);
             }
         }
     }
@@ -66,7 +76,7 @@ pub fn render_page(page: &Page, scale: f32) -> RgbaImage {
         if !sfx.visible { continue; }
         let size = (28.0 * sfx.scale * scale).max(8.0);
         draw_rect(&mut img, page, sfx.x, sfx.y - size * 0.5, size, size, scale,
-            sfx.color, sfx.color, 0.0);
+            sfx.color, sfx.color, 0.0, BlendMode::Normal, 1.0);
     }
 
     img
@@ -81,18 +91,65 @@ fn rgba(c: [f32; 4]) -> Rgba<u8> {
     ])
 }
 
-fn px(_page: &Page, x: f32, y: f32, scale: f32) -> (u32, u32) {
+fn px(page: &Page, x: f32, y: f32, scale: f32) -> (u32, u32) {
     ((x * scale).round() as u32, (y * scale).round() as u32)
 }
 
-fn set_px(img: &mut RgbaImage, x: i32, y: i32, c: Rgba<u8>) {
+/// Composite a layer's backing bitmap onto the output image using the layer's
+/// blend mode and opacity. The raster is stored at page resolution; scale maps
+/// page units to output pixels.
+fn composite_raster(
+    out: &mut RgbaImage,
+    page: &Page,
+    raster: &crate::comic::RasterImage,
+    mode: BlendMode,
+    opacity: f32,
+    scale: f32,
+) {
+    let ow = out.width() as i32;
+    let oh = out.height() as i32;
+    let rw = raster.width as i32;
+    let rh = raster.height as i32;
+    // Map raster (page) pixels to output pixels by scale.
+    let sx = ow as f32 / rw.max(1) as f32;
+    let sy = oh as f32 / rh.max(1) as f32;
+    for ry in 0..rh {
+        for rx in 0..rw {
+            let i = ((ry * rw + rx) * 4) as usize;
+            if i + 3 >= raster.pixels.len() { continue; }
+            let src = Rgba([
+                raster.pixels[i],
+                raster.pixels[i + 1],
+                raster.pixels[i + 2],
+                raster.pixels[i + 3],
+            ]);
+            if src[3] == 0 { continue; }
+            let ox = (rx as f32 * sx).round() as i32;
+            let oy = (ry as f32 * sy).round() as i32;
+            let existing = out.get_pixel(ox as u32, oy as u32);
+            let out_c = mode.blend(
+                [src[0] as f32/255.0, src[1] as f32/255.0, src[2] as f32/255.0, src[3] as f32/255.0],
+                [existing[0] as f32/255.0, existing[1] as f32/255.0, existing[2] as f32/255.0, existing[3] as f32/255.0],
+                opacity,
+            );
+            out.put_pixel(ox as u32, oy as u32, Rgba([
+                (out_c[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (out_c[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (out_c[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (out_c[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+            ]));
+        }
+    }
+}
+
+fn set_px_local(img: &mut RgbaImage, x: i32, y: i32, c: Rgba<u8>) {
     let (iw, ih) = img.dimensions();
     if x < 0 || y < 0 || x >= iw as i32 || y >= ih as i32 { return; }
     img.put_pixel(x as u32, y as u32, c);
 }
 
 fn draw_rect(img: &mut RgbaImage, page: &Page, x: f32, y: f32, w: f32, h: f32, scale: f32,
-             fill: [f32; 4], stroke: [f32; 4], border: f32) {
+             fill: [f32; 4], stroke: [f32; 4], border: f32, mode: BlendMode, opacity: f32) {
     let (ox, oy) = px(page, x, y, scale);
     let w_px = (w * scale).round() as i32;
     let h_px = (h * scale).round() as i32;
@@ -106,7 +163,18 @@ fn draw_rect(img: &mut RgbaImage, page: &Page, x: f32, y: f32, w: f32, h: f32, s
         for dx in 0..w_px {
             let xx = ox as i32 + dx;
             if xx < 0 || xx >= iw as i32 { continue; }
-            img.put_pixel(xx as u32, yy as u32, fc);
+            let existing = img.get_pixel(xx as u32, yy as u32);
+            let out_c = mode.blend(
+                [fc[0] as f32/255.0, fc[1] as f32/255.0, fc[2] as f32/255.0, fc[3] as f32/255.0],
+                [existing[0] as f32/255.0, existing[1] as f32/255.0, existing[2] as f32/255.0, existing[3] as f32/255.0],
+                opacity,
+            );
+            img.put_pixel(xx as u32, yy as u32, Rgba([
+                (out_c[0]*255.0).round().clamp(0.0,255.0) as u8,
+                (out_c[1]*255.0).round().clamp(0.0,255.0) as u8,
+                (out_c[2]*255.0).round().clamp(0.0,255.0) as u8,
+                (out_c[3]*255.0).round().clamp(0.0,255.0) as u8,
+            ]));
         }
     }
     if b > 0 {
@@ -114,23 +182,23 @@ fn draw_rect(img: &mut RgbaImage, page: &Page, x: f32, y: f32, w: f32, h: f32, s
             let yy = oy as i32 + dy;
             if yy < 0 || yy >= ih as i32 { continue; }
             for dx in 0..b {
-                set_px(img, ox as i32 + dx, yy, sc);
-                set_px(img, ox as i32 + w_px - 1 - dx, yy, sc);
+                set_px_local(img, ox as i32 + dx, yy, sc);
+                set_px_local(img, ox as i32 + w_px - 1 - dx, yy, sc);
             }
         }
         for dx in 0..w_px {
             let xx = ox as i32 + dx;
             if xx < 0 || xx >= iw as i32 { continue; }
             for dy in 0..b {
-                set_px(img, xx, oy as i32 + dy, sc);
-                set_px(img, xx, oy as i32 + h_px - 1 - dy, sc);
+                set_px_local(img, xx, oy as i32 + dy, sc);
+                set_px_local(img, xx, oy as i32 + h_px - 1 - dy, sc);
             }
         }
     }
 }
 
 fn draw_line(img: &mut RgbaImage, page: &Page, x1: f32, y1: f32, x2: f32, y2: f32, scale: f32,
-             color: [f32; 4], width: f32, alpha: u8) {
+             color: [f32; 4], width: f32, alpha: u8, mode: BlendMode) {
     let c = Rgba([(color[0].clamp(0.0,1.0)*255.0) as u8, (color[1].clamp(0.0,1.0)*255.0) as u8,
                   (color[2].clamp(0.0,1.0)*255.0) as u8, alpha]);
     let (mut x0, mut y0) = px(page, x1, y1, scale);
@@ -144,7 +212,22 @@ fn draw_line(img: &mut RgbaImage, page: &Page, x1: f32, y1: f32, x2: f32, y2: f3
     loop {
         for dy2 in -w..=w {
             for dx2 in -w..=w {
-                set_px(img, x0 as i32 + dx2, y0 as i32 + dy2, c);
+                let x = x0 as i32 + dx2;
+                let y = y0 as i32 + dy2;
+                let (iw, ih) = img.dimensions();
+                if x < 0 || y < 0 || x >= iw as i32 || y >= ih as i32 { continue; }
+                let existing = img.get_pixel(x as u32, y as u32);
+                let out_c = mode.blend(
+                    [c[0] as f32/255.0, c[1] as f32/255.0, c[2] as f32/255.0, c[3] as f32/255.0],
+                    [existing[0] as f32/255.0, existing[1] as f32/255.0, existing[2] as f32/255.0, existing[3] as f32/255.0],
+                    1.0,
+                );
+                img.put_pixel(x as u32, y as u32, Rgba([
+                    (out_c[0]*255.0).round().clamp(0.0,255.0) as u8,
+                    (out_c[1]*255.0).round().clamp(0.0,255.0) as u8,
+                    (out_c[2]*255.0).round().clamp(0.0,255.0) as u8,
+                    (out_c[3]*255.0).round().clamp(0.0,255.0) as u8,
+                ]));
             }
         }
         if x0 == x1p && y0 == y1p { break; }
@@ -155,7 +238,7 @@ fn draw_line(img: &mut RgbaImage, page: &Page, x1: f32, y1: f32, x2: f32, y2: f3
 }
 
 fn draw_ellipse(img: &mut RgbaImage, _page: &Page, x: f32, y: f32, w: f32, h: f32, scale: f32,
-                fill: [f32; 4], stroke: [f32; 4], border: f32) {
+                fill: [f32; 4], stroke: [f32; 4], border: f32, mode: BlendMode, opacity: f32) {
     let cx = (x + w * 0.5) * scale;
     let cy = (y + h * 0.5) * scale;
     let rx = (w * 0.5 * scale).max(1.0);
@@ -172,13 +255,29 @@ fn draw_ellipse(img: &mut RgbaImage, _page: &Page, x: f32, y: f32, w: f32, h: f3
             let on_edge = b > 0 && dd > rr && dd <= (rr + (rx_i.max(ry_i) as f64) * 2.0);
             if dd <= rr || on_edge {
                 let xx = cx_i + dx; let yy = cy_i + dy;
-                set_px(img, xx, yy, if dd <= rr { fc } else { sc });
+                let (iw, ih) = img.dimensions();
+                if xx < 0 || yy < 0 || xx >= iw as i32 || yy >= ih as i32 { continue; }
+                let existing = img.get_pixel(xx as u32, yy as u32);
+                let use_fill = dd <= rr;
+                let col = if use_fill { fc } else { sc };
+                let op = if use_fill { opacity } else { 1.0 };
+                let out_c = mode.blend(
+                    [col[0] as f32/255.0, col[1] as f32/255.0, col[2] as f32/255.0, col[3] as f32/255.0],
+                    [existing[0] as f32/255.0, existing[1] as f32/255.0, existing[2] as f32/255.0, existing[3] as f32/255.0],
+                    op,
+                );
+                img.put_pixel(xx as u32, yy as u32, Rgba([
+                    (out_c[0]*255.0).round().clamp(0.0,255.0) as u8,
+                    (out_c[1]*255.0).round().clamp(0.0,255.0) as u8,
+                    (out_c[2]*255.0).round().clamp(0.0,255.0) as u8,
+                    (out_c[3]*255.0).round().clamp(0.0,255.0) as u8,
+                ]));
             }
         }
     }
 }
 
-fn draw_stroke(img: &mut RgbaImage, page: &Page, stroke: &Stroke, scale: f32, alpha: u8) {
+fn draw_stroke_into(img: &mut RgbaImage, page: &Page, stroke: &Stroke, scale: f32, alpha: u8, mode: BlendMode) {
     let points = stroke.smoothed();
     if points.len() < 2 { return; }
     let c = Rgba([(stroke.color[0].clamp(0.0,1.0)*255.0) as u8,
@@ -188,11 +287,11 @@ fn draw_stroke(img: &mut RgbaImage, page: &Page, stroke: &Stroke, scale: f32, al
     for pair in points.windows(2) {
         let (x0, y0) = px(page, pair[0].x, pair[0].y, scale);
         let (x1, y1) = px(page, pair[1].x, pair[1].y, scale);
-        draw_line_px(img, x0 as i32, y0 as i32, x1 as i32, y1 as i32, w, c);
+        draw_line_vector(img, x0 as i32, y0 as i32, x1 as i32, y1 as i32, w.max(1), c, mode);
     }
 }
 
-fn draw_line_px(img: &mut RgbaImage, mut x0: i32, mut y0: i32, x1: i32, y1: i32, w: i32, c: Rgba<u8>) {
+fn draw_line_vector(img: &mut RgbaImage, mut x0: i32, mut y0: i32, x1: i32, y1: i32, w: i32, c: Rgba<u8>, mode: BlendMode) {
     let dx = (x1 - x0).abs();
     let dy = (y1 - y0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
@@ -201,12 +300,35 @@ fn draw_line_px(img: &mut RgbaImage, mut x0: i32, mut y0: i32, x1: i32, y1: i32,
     loop {
         for dy2 in -w..=w {
             for dx2 in -w..=w {
-                set_px(img, x0 + dx2, y0 + dy2, c);
+                let x = x0 + dx2;
+                let y = y0 + dy2;
+                let (iw, ih) = img.dimensions();
+                if x < 0 || y < 0 || x >= iw as i32 || y >= ih as i32 { continue; }
+                let existing = img.get_pixel(x as u32, y as u32);
+                let out_c = mode.blend(
+                    [c[0] as f32/255.0, c[1] as f32/255.0, c[2] as f32/255.0, c[3] as f32/255.0],
+                    [existing[0] as f32/255.0, existing[1] as f32/255.0, existing[2] as f32/255.0, existing[3] as f32/255.0],
+                    1.0,
+                );
+                img.put_pixel(x as u32, y as u32, Rgba([
+                    (out_c[0]*255.0).round().clamp(0.0,255.0) as u8,
+                    (out_c[1]*255.0).round().clamp(0.0,255.0) as u8,
+                    (out_c[2]*255.0).round().clamp(0.0,255.0) as u8,
+                    (out_c[3]*255.0).round().clamp(0.0,255.0) as u8,
+                ]));
             }
         }
         if x0 == x1 && y0 == y1 { break; }
         let e2 = 2 * err;
         if e2 > -dy { err -= dy; x0 += sx; }
         if e2 < dx { err += dx; y0 += sy; }
+    }
+}
+
+impl Page {
+    /// Export the page to a PNG file at `scale` pixels-per-page-unit.
+    pub fn export_png(&self, path: &str, scale: f32) -> anyhow::Result<()> {
+        let img = render_page(self, scale);
+        img.save(path).map_err(|e| anyhow::anyhow!("png save {path}: {e}"))
     }
 }
