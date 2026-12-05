@@ -312,7 +312,7 @@ impl Document {
         id
     }
 
-    pub fn add_bubble(&mut self, x: f32, y: f32, w: f32, h: f32, text: &str) -> String {
+    pub fn add_bubble(&mut self, x: f32, y: f32, w: f32, h: f32, text: &str, shape: BubbleShape) -> String {
         self.begin_undo();
         let id = self.page.next_id("bubble");
         let mut bubble = Bubble::new(&id, text);
@@ -320,6 +320,7 @@ impl Document {
         bubble.y = y;
         bubble.width = w;
         bubble.height = h;
+        bubble.shape = shape;
         bubble.tail_x = x + w * 0.4;
         bubble.tail_y = y + h + 34.0;
         self.page.bubbles.push(bubble);

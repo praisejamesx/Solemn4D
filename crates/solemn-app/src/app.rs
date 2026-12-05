@@ -6,16 +6,18 @@ mod panels;
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
+use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Rounding, Stroke, Vec2};
 use image::GenericImageView;
 use solemn_engine::asset::AssetLibrary;
-use solemn_engine::comic::{Bubble, Panel, ShapeItem, SoundEffect, TextItem};
+use solemn_engine::comic::{Bubble, BubbleShape, Panel, ShapeItem, SoundEffect, TextItem};
 use solemn_engine::command;
 use solemn_engine::document::{demo_document, Document};
 use solemn_engine::server::{self, Job, ServerHandle};
-use solemn_engine::stroke::{BrushType, Point, Stroke};
+use solemn_engine::stroke::{BrushType, Point};
+use solemn_engine::stroke::Stroke as EngineStroke;
 
 use crate::theme;
+use panels::{top_bar, bottom_bar, left_panel, right_panel};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -132,7 +134,7 @@ pub struct SolemnApp {
     pub right_tab: RightTab,
     pub selection: Selection,
     pub drag: DragState,
-    pub current_stroke: Option<Stroke>,
+    pub current_stroke: Option<EngineStroke>,
     pub shape_start: Option<Pos2>,
     pub shape_end: Pos2,
     pub last_page: Pos2,
@@ -449,6 +451,11 @@ impl SolemnApp {
         Some(handle)
     }
 
+    pub fn export_png(&mut self, path: &str, scale: f32) {
+        self.doc.page.export_png(path, scale).ok();
+        self.status = format!("EXPORT PNG // {}", path);
+    }
+
     // ── selection ───────────────────────────────────────────────────
 
     pub fn selection_rect(&self) -> Option<Rect> {
@@ -696,6 +703,399 @@ impl SolemnApp {
         self.status = format!("AGENT DEMO // {ok} COMMANDS APPLIED");
         self.push_log(format!("agent demo: {ok} commands"));
     }
+
+    // ── layer inspector ─────────────────────────────────────────────
+
+    pub fn layer_inspector(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("LAYERS")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(8.0);
+
+        let active_id = self.doc.page.active_layer.clone();
+        for idx in (0..self.doc.page.layers.len()).rev() {
+            let mut layer = self.doc.page.layers[idx].clone();
+            let active = self.doc.page.active_layer.as_deref() == Some(&layer.id);
+
+            ui.horizontal(|ui| {
+                let vis_btn = if layer.visible { "●" } else { "○" };
+                if ui.button(vis_btn).clicked() {
+                    if let Some(l) = self.doc.page.layers.get_mut(idx) {
+                        l.visible = !l.visible;
+                    }
+                }
+
+                egui::ComboBox::from_id_source(format!("blend_{idx}"))
+                    .width(80.0)
+                    .selected_text(layer.blend_mode.label())
+                    .show_ui(ui, |ui| {
+                        for bm in [
+                            solemn_engine::comic::BlendMode::Normal,
+                            solemn_engine::comic::BlendMode::Multiply,
+                            solemn_engine::comic::BlendMode::Screen,
+                            solemn_engine::comic::BlendMode::Overlay,
+                        ] {
+                            ui.selectable_value(&mut layer.blend_mode, bm, bm.label());
+                        }
+                    });
+
+                ui.add_space(4.0);
+
+                ui.label(
+                    egui::RichText::new(&layer.id)
+                        .size(10.0)
+                        .color(if active { theme::PRIMARY_RED } else { theme::INK })
+                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                );
+                ui.label(
+                    egui::RichText::new(format!("({} items)", layer.item_count()))
+                        .size(9.0)
+                        .color(theme::MUTED)
+                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                );
+            });
+        }
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            if ui.button("ADD LAYER").clicked() {
+                self.doc.add_layer(None);
+            }
+            if ui.button("DELETE LAYER").clicked() {
+                let active = self.doc.page.active_layer.clone();
+                if let Some(active_id) = active {
+                    self.doc.delete_layer(&active_id);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("CLEAR LAYER").clicked() {
+                let active = self.doc.page.active_layer.clone();
+                if let Some(active_id) = active {
+                    self.doc.clear_layer(&active_id);
+                }
+            }
+        });
+    }
+
+    // ── panel inspector ─────────────────────────────────────────────
+
+    pub fn panel_inspector(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("PANELS")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(8.0);
+
+        for (i, panel) in self.doc.page.panels.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(&panel.id)
+                        .size(9.0)
+                        .color(theme::MUTED)
+                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{:.0}×{:.0}", panel.width, panel.height))
+                        .size(9.0)
+                        .color(theme::MUTED)
+                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                );
+            });
+        }
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.label(
+            egui::RichText::new("LAYOUTS")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(4.0);
+
+        let templates = [
+            ("4-Panel Grid", 2, 2),
+            ("3-Panel Row", 1, 3),
+            ("3-Panel Col", 3, 1),
+            ("6-Panel Grid", 3, 2),
+            ("6-Panel Grid", 2, 3),
+            ("Full Splash", 1, 1),
+        ];
+        for (name, rows, cols) in templates {
+            if ui.button(name).clicked() {
+                self.doc.page.panels.clear();
+                self.doc.page.layout_panels(rows, cols, 32.0, 24.0);
+            }
+        }
+    }
+
+    // ── bubble inspector ────────────────────────────────────────────
+
+    pub fn bubble_inspector(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("BUBBLES")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(8.0);
+
+        for (i, bubble) in self.doc.page.bubbles.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(&bubble.id)
+                        .size(9.0)
+                        .color(theme::MUTED)
+                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                );
+                ui.label(
+                    egui::RichText::new(&bubble.text)
+                        .size(9.0)
+                        .color(theme::INK)
+                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                );
+            });
+        }
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.label(
+            egui::RichText::new("ADD BUBBLE")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(4.0);
+
+        let types = [
+            ("Speech", BubbleShape::Round),
+            ("Shout", BubbleShape::Shout),
+            ("Whisper", BubbleShape::Whisper),
+            ("Caption", BubbleShape::Rect),
+        ];
+        for (name, shape) in types {
+            if ui.button(name).clicked() {
+                self.doc.add_bubble(100.0, 100.0, 240.0, 100.0, "TEXT", shape);
+            }
+        }
+    }
+
+    // ── sfx inspector ───────────────────────────────────────────────
+
+    pub fn sfx_inspector(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("SFX")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(8.0);
+
+        for sfx in &self.doc.page.sound_effects {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(&sfx.id)
+                        .size(9.0)
+                        .color(theme::MUTED)
+                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                );
+                ui.label(
+                    egui::RichText::new(&sfx.text)
+                        .size(9.0)
+                        .color(theme::INK)
+                        .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                );
+            });
+        }
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.label(
+            egui::RichText::new("ADD SFX")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(4.0);
+
+        if ui.button("ADD SFX").clicked() {
+            self.doc.add_sfx(100.0, 100.0, "SFX");
+        }
+    }
+
+    // ── text inspector ──────────────────────────────────────────────
+
+    pub fn text_inspector(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("TEXT")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(8.0);
+
+        for layer in &self.doc.page.layers {
+            for text in &layer.texts {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&text.id)
+                            .size(9.0)
+                            .color(theme::MUTED)
+                            .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                    );
+                    ui.label(
+                        egui::RichText::new(&text.text)
+                            .size(9.0)
+                            .color(theme::INK)
+                            .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+                    );
+                });
+            }
+        }
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.label(
+            egui::RichText::new("ADD TEXT")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(4.0);
+
+        if ui.button("ADD TEXT").clicked() {
+            self.doc.page.push_text(solemn_engine::comic::TextItem::new(
+                "text",
+                "TEXT",
+                100.0,
+                100.0,
+                28.0,
+            ));
+        }
+    }
+
+    // ── AI / MCP inspector ──────────────────────────────────────────
+
+    pub fn ai_inspector(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("AI / MCP")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(8.0);
+
+        let running = self.server.is_some();
+        let port = self.server_port;
+
+        ui.horizontal(|ui| {
+            if running {
+                if ui.button("STOP SERVER").clicked() {
+                    self.stop_server();
+                }
+            } else if ui.button("START SERVER").clicked() {
+                self.start_server();
+            }
+            if ui.button("COPY MCP CONFIG").clicked() {
+                let config = format!(
+                    "{{\n  \"mcpServers\": {{\n    \"solemn4d\": {{\n      \"command\": \"node\",\n      \"args\": [\"bridge/server.mjs\"]\n    }}\n  }}\n}}"
+                );
+                ui.output_mut(|o| o.copied_text = config);
+                self.status = "MCP STDIO CONFIG COPIED".to_string();
+            }
+            if ui.button("COPY HTTP URL").clicked() {
+                ui.output_mut(|o| {
+                    o.copied_text = format!("http://127.0.0.1:{port}/mcp");
+                });
+                self.status = "MCP HTTP URL COPIED".to_string();
+            }
+        });
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.label(
+            egui::RichText::new("HOW TO CONNECT")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Use the copied stdio config for Claude Desktop, OpenCode, Cursor and other hosts that launch a command. HTTP-capable clients can POST JSON-RPC straight to /mcp. Both paths drive the same live document.",
+            )
+            .size(9.5)
+            .color(theme::MUTED)
+            .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.label(
+            egui::RichText::new("TOOLS (26)")
+                .strong()
+                .size(10.0)
+                .color(theme::MUTED)
+                .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+        );
+        ui.add_space(4.0);
+
+        let categories = [
+            ("Structure", vec!["layout_panels", "add_panel", "delete_element"]),
+            ("Drawing", vec!["draw_stroke", "draw_line", "draw_rect", "draw_ellipse"]),
+            ("Lettering", vec!["add_bubble", "add_text", "add_sfx"]),
+            ("Layers", vec!["add_layer", "select_layer", "set_layer", "delete_layer", "clear_layer"]),
+            ("Editing", vec!["move_element", "set_element", "undo", "redo", "clear_page"]),
+            ("IO", vec!["export_svg", "export_png", "save_project", "load_project", "load_demo"]),
+        ];
+        for (name, tools) in categories {
+            ui.label(
+                egui::RichText::new(name)
+                    .size(9.0)
+                    .color(theme::PRIMARY_RED)
+                    .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+            );
+            ui.label(
+                egui::RichText::new(tools.join(", "))
+                    .size(9.0)
+                    .color(theme::INK)
+                    .font(egui::FontId::new(10.0, egui::FontFamily::Monospace)),
+            );
+            ui.add_space(4.0);
+        }
+    }
 }
 
 // ── colour helpers ──────────────────────────────────────────────────
@@ -764,12 +1164,11 @@ impl eframe::App for SolemnApp {
         self.pump_jobs();
         self.shortcuts(ctx);
 
-        self.top_bar(ctx);
-        self.bottom_bar(ctx);
-        self.left_panel(ctx);
-        self.right_panel(ctx);
+        top_bar(self, ctx);
+        bottom_bar(self, ctx);
+        left_panel(self, ctx);
+        right_panel(self, ctx);
         self.canvas(ctx);
-        self.file_dialog(ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_millis(60));
     }

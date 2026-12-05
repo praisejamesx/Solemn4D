@@ -200,7 +200,22 @@ pub fn tool_definitions() -> Value {
         tool("agent_end_session", "End the current live agent drawing session.", json!({
             "session": {"type": "string", "description": "Agent session ID"},
             "commit_all": {"type": "boolean", "default": true, "description": "Commit all remaining live strokes to the document"}
-        }))
+        })),
+        tool("layout_3panel_row", "Replace page with 3 horizontal panels (manga tier layout).", json!({
+            "margin": {"type": "number", "default": 32},
+            "gutter": {"type": "number", "default": 24}
+        })),
+        tool("layout_4panel_grid", "Replace page with 2x2 grid panels.", json!({
+            "margin": {"type": "number", "default": 32},
+            "gutter": {"type": "number", "default": 24}
+        })),
+        tool("layout_6panel_grid", "Replace page with 3x2 grid panels.", json!({
+            "margin": {"type": "number", "default": 32},
+            "gutter": {"type": "number", "default": 24}
+        })),
+        tool("layout_splash", "Replace page with single full-page splash panel.", json!({
+            "margin": {"type": "number", "default": 32}
+        })),
     ])
 }
 
@@ -395,6 +410,82 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             }))
         }
 
+        "layout_3panel_row" => {
+            let margin = arg_f(args, "margin", 32.0).max(0.0);
+            let gutter = arg_f(args, "gutter", 24.0).max(0.0);
+            let page_w = doc.page.width;
+            let page_h = doc.page.height;
+            let cell_w = ((page_w - margin * 2.0 - gutter * 2.0) / 3.0).max(20.0);
+            let cell_h = (page_h - margin * 2.0).max(20.0);
+            doc.begin_undo();
+            doc.page.panels.clear();
+            for i in 0..3 {
+                let x = margin + i as f32 * (cell_w + gutter);
+                doc.page.panels.push(Panel::new(
+                    format!("panel-{}", i + 1),
+                    x, margin, cell_w, cell_h,
+                ));
+            }
+            Ok(json!({ "panels": 3, "cell": [cell_w, cell_h] }))
+        }
+
+        "layout_4panel_grid" => {
+            let margin = arg_f(args, "margin", 32.0).max(0.0);
+            let gutter = arg_f(args, "gutter", 24.0).max(0.0);
+            let page_w = doc.page.width;
+            let page_h = doc.page.height;
+            let cell_w = ((page_w - margin * 2.0 - gutter) / 2.0).max(20.0);
+            let cell_h = ((page_h - margin * 2.0 - gutter) / 2.0).max(20.0);
+            doc.begin_undo();
+            doc.page.panels.clear();
+            for row in 0..2 {
+                for col in 0..2 {
+                    let x = margin + col as f32 * (cell_w + gutter);
+                    let y = margin + row as f32 * (cell_h + gutter);
+                    doc.page.panels.push(Panel::new(
+                        format!("panel-{}", row * 2 + col + 1),
+                        x, y, cell_w, cell_h,
+                    ));
+                }
+            }
+            Ok(json!({ "panels": 4, "cell": [cell_w, cell_h] }))
+        }
+
+        "layout_6panel_grid" => {
+            let margin = arg_f(args, "margin", 32.0).max(0.0);
+            let gutter = arg_f(args, "gutter", 24.0).max(0.0);
+            let page_w = doc.page.width;
+            let page_h = doc.page.height;
+            let cell_w = ((page_w - margin * 2.0 - gutter) / 2.0).max(20.0);
+            let cell_h = ((page_h - margin * 2.0 - gutter * 2.0) / 3.0).max(20.0);
+            doc.begin_undo();
+            doc.page.panels.clear();
+            for row in 0..3 {
+                for col in 0..2 {
+                    let x = margin + col as f32 * (cell_w + gutter);
+                    let y = margin + row as f32 * (cell_h + gutter);
+                    doc.page.panels.push(Panel::new(
+                        format!("panel-{}", row * 2 + col + 1),
+                        x, y, cell_w, cell_h,
+                    ));
+                }
+            }
+            Ok(json!({ "panels": 6, "cell": [cell_w, cell_h] }))
+        }
+
+        "layout_splash" => {
+            let margin = arg_f(args, "margin", 32.0).max(0.0);
+            let page_w = doc.page.width;
+            let page_h = doc.page.height;
+            doc.begin_undo();
+            doc.page.panels.clear();
+            doc.page.panels.push(Panel::new(
+                "panel-1",
+                margin, margin, page_w - margin * 2.0, page_h - margin * 2.0,
+            ));
+            Ok(json!({ "panels": 1, "cell": [page_w - margin * 2.0, page_h - margin * 2.0] }))
+        }
+
         "add_bubble" => {
             let id = doc.add_bubble(
                 arg_f(args, "x", 60.0),
@@ -402,6 +493,7 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 arg_f(args, "w", 240.0),
                 arg_f(args, "h", 100.0),
                 args.get("text").and_then(|v| v.as_str()).unwrap_or("TEXT"),
+                BubbleShape::Round,
             );
             if let Some(bubble) = doc.page.find_bubble_mut(&id) {
                 bubble.shape = shape_from(args.get("shape").and_then(|v| v.as_str()));

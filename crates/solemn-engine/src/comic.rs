@@ -804,6 +804,23 @@ impl Page {
         self.layers.get(self.active_layer_index())
     }
 
+    pub fn layout_panels(&mut self, rows: usize, cols: usize, margin: f32, gutter: f32) {
+        self.panels.clear();
+        let page_w = self.width.max(1.0);
+        let page_h = self.height.max(1.0);
+        let cell_w = ((page_w - margin * 2.0 - gutter * (cols as f32 - 1.0)) / cols as f32).max(20.0);
+        let cell_h = ((page_h - margin * 2.0 - gutter * (rows as f32 - 1.0)) / rows as f32).max(20.0);
+        let mut n = 0;
+        for row in 0..rows {
+            for col in 0..cols {
+                n += 1;
+                let x = margin + col as f32 * (cell_w + gutter);
+                let y = margin + row as f32 * (cell_h + gutter);
+                self.panels.push(Panel::new(format!("panel-{n}"), x, y, cell_w, cell_h));
+            }
+        }
+    }
+
     pub fn push_stroke(&mut self, stroke: Stroke) {
         let idx = self.active_layer_index();
         if let Some(layer) = self.layers.get_mut(idx) {
