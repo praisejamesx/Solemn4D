@@ -1402,6 +1402,42 @@ impl Builder {
         }
     }
 
+    fn head_rim(&mut self, c: [f32; 2], hr: f32) {
+        let jaw = [
+            [c[0] - hr * 0.91, c[1] - hr * 0.12],
+            [c[0] - hr * 0.86, c[1] + hr * 0.30],
+            [c[0] - hr * 0.70, c[1] + hr * 0.62],
+            [c[0] - hr * 0.30, c[1] + hr * 0.94],
+            [c[0] + hr * 0.02, c[1] + hr * 1.04],
+        ];
+        self.stroke(
+            self.l_detail,
+            &jaw,
+            (hr * 0.030).max(1.2),
+            [0.90, 0.88, 0.84, 0.9],
+            0.15,
+        );
+    }
+
+    /// A short collar + one hanging end for busts. The full scarf tails read as
+    /// a bow tie at close-up scale, so close-ups get their own tailoring.
+    fn collar_at(&mut self, c: [f32; 2], hr: f32, accent: [f32; 4]) {
+        let band = [
+            [c[0] - hr * 0.48, c[1] - hr * 0.03],
+            [c[0] + hr * 0.48, c[1] - hr * 0.06],
+            [c[0] + hr * 0.42, c[1] + hr * 0.09],
+            [c[0] - hr * 0.42, c[1] + hr * 0.07],
+        ];
+        let tail = [
+            [c[0] + hr * 0.22, c[1] + hr * 0.05],
+            [c[0] + hr * 0.42, c[1] + hr * 0.46],
+            [c[0] + hr * 0.24, c[1] + hr * 0.42],
+            [c[0] + hr * 0.08, c[1] + hr * 0.08],
+        ];
+        self.poly(self.l_detail, &band, accent);
+        self.poly(self.l_detail, &tail, accent);
+    }
+
     fn coat_shape(&mut self, p: &Pose2, a: &Actor, t: f32, body: [f32; 4], ground: f32) {
         let cx = (p.ls[0] + p.rs[0]) * 0.5;
         let sh_half = dist2(p.ls, p.rs) * 0.5;
@@ -1556,6 +1592,9 @@ impl Builder {
         if a.look.scarf {
             self.scarf_at(p.neck, hr, a.look.accent, rect);
         }
+        if a.look.rim {
+            self.head_rim(p.head, hr);
+        }
     }
 
     fn draw_bust_v2(&mut self, rect: Rect, a: &Actor) {
@@ -1587,13 +1626,16 @@ impl Builder {
         );
 
         if a.look.scarf {
-            self.scarf_at([cx, cy + hr * 1.12], hr, a.look.accent, rect);
+            self.collar_at([cx, cy + hr * 1.12], hr, a.look.accent);
         }
 
         self.hair_back([cx, cy], hr, a.look.hair, body);
         self.head_shape([cx, cy], hr * 1.04, body);
         self.hair_cap([cx, cy], hr, a.look.hair, body);
         self.face_detail([cx, cy], hr, &a.look);
+        if a.look.rim {
+            self.head_rim([cx, cy], hr);
+        }
     }
 }
 
