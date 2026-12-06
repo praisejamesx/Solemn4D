@@ -31,6 +31,11 @@ pub fn tool_definitions() -> Value {
             "erase": {"type": "boolean"},
             "layer": {"type": "string"}
         })),
+        tool("draw_composition", "Compile a drawing-kernel composition into pressure-tapered vector strokes. Ops include stroke, line, polyline, bezier, ellipse, arc, hatch, stipple, burst, skeleton and figure. This is the primary tool for authored figure/comic art.", json!({
+            "ops": {"type": "array", "description": "Composition ops; see kernel.rs. Example: {\"op\":\"figure\",\"x\":100,\"y\":80,\"height\":420,\"pose\":\"hero\"}", "items": {"type": "object"}},
+            "layer": {"type": "string", "description": "Existing layer id or a new layer name"},
+            "clear": {"type": "boolean", "description": "Clear the target layer before compiling"}
+        })),
         tool("draw_line", "Draw a straight line.", json!({
             "x1": {"type": "number"}, "y1": {"type": "number"},
             "x2": {"type": "number"}, "y2": {"type": "number"},
@@ -269,6 +274,31 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 doc.add_stroke(stroke);
             }
             Ok(json!({ "ok": true, "layer": doc.page.active_layer, "total": doc.page.total_items() }))
+        }
+
+        "draw_composition" => {
+            let strokes = crate::kernel::compile_value(args)?;
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(id) if doc.page.layers.iter().any(|l| l.id == id) => id.to_string(),
+                Some(name) => doc.add_layer(Some(name.to_string())),
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            doc.begin_undo();
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({ "ok": true, "layer": layer_id, "strokes": count }))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
         }
 
         "draw_line" => {
@@ -912,6 +942,7 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 radius,
                 min_sample_dist: 2.0,
                 smooth,
+                ..Default::default()
             });
             for p in &points {
                 brush.feed(p.x, p.y, p.pressure, None);

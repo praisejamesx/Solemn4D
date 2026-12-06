@@ -188,6 +188,7 @@ pub fn build_agent_demo(doc: &mut Document) -> usize {
         figure(250.0, 28.0, 185.0, "swing", false, true, INK),
     ]);
     comp(doc, &mut ok, &guide, vec![figure(250.0, 28.0, 185.0, "swing", true, false, INK)]);
+    push(doc, &mut ok, "add_screentone", json!({"x":220.0,"y":135.0,"w":60.0,"h":65.0,"lines_per_inch":65.0,"density":0.4,"angle":45.0,"color":INK}));
     comp(doc, &mut ok, &tone, vec![
         hatch(vec![[24.0, 196.0], [210.0, 196.0], [186.0, 230.0], [24.0, 230.0]], -32.0, 6.0, GREY, 0.9, false),
         hatch(vec![[500.0, 180.0], [640.0, 172.0], [640.0, 230.0], [470.0, 230.0]], -18.0, 7.0, GREY, 0.8, false),
@@ -248,6 +249,10 @@ pub fn build_agent_demo(doc: &mut Document) -> usize {
     comp(doc, &mut ok, &guide, vec![
         figure(174.0, 268.0, 388.0, "hero", true, false, INK),
     ]);
+    // Screentone shadows under the figure for volume (light from upper right).
+    push(doc, &mut ok, "add_screentone", json!({"x":115.0,"y":315.0,"w":55.0,"h":130.0,"lines_per_inch":65.0,"density":0.55,"angle":45.0,"color":INK}));
+    push(doc, &mut ok, "add_screentone", json!({"x":205.0,"y":315.0,"w":55.0,"h":130.0,"lines_per_inch":65.0,"density":0.55,"angle":45.0,"color":INK}));
+    push(doc, &mut ok, "add_screentone", json!({"x":145.0,"y":375.0,"w":95.0,"h":55.0,"lines_per_inch":65.0,"density":0.4,"angle":45.0,"color":INK}));
     // Rooftop lip.
     rect(doc, &mut ok, &flats, 27.0, 654.0, 294.0, 39.0, INK, 0.0);
     comp(doc, &mut ok, &tone, vec![hatch(vec![[27.0,654.0],[321.0,654.0],[321.0,693.0],[27.0,693.0]], -22.0, 5.0, [0.30,0.32,0.36,1.0], 1.2, false)]);
@@ -286,6 +291,7 @@ pub fn build_agent_demo(doc: &mut Document) -> usize {
     comp(doc, &mut ok, &suit, vec![flats_figure(430.0, 462.0, 210.0, "swing", RED, BLUE, PAPER)]);
     comp(doc, &mut ok, &ink, speed);
     comp(doc, &mut ok, &guide, vec![figure(430.0, 462.0, 210.0, "swing", true, false, INK)]);
+    push(doc, &mut ok, "add_screentone", json!({"x":398.0,"y":525.0,"w":65.0,"h":60.0,"lines_per_inch":65.0,"density":0.4,"angle":45.0,"color":INK}));
     push(doc, &mut ok, "add_sfx", json!({"x":470.0,"y":642.0,"text":"WHOOOM","scale":1.25,"rotation":-6.0,"color":RIM}));
 
     // ── Panel 6: rooftop title ──────────────────────────────────────
@@ -312,6 +318,10 @@ pub fn build_agent_demo(doc: &mut Document) -> usize {
         figure(780.0, 300.0, 350.0, "hero", false, true, INK),
     ]);
     comp(doc, &mut ok, &guide, vec![figure(780.0, 300.0, 350.0, "hero", true, false, INK)]);
+    // Screentone shadows under the figure for volume (light from upper right).
+    push(doc, &mut ok, "add_screentone", json!({"x":735.0,"y":335.0,"w":55.0,"h":100.0,"lines_per_inch":65.0,"density":0.55,"angle":45.0,"color":INK}));
+    push(doc, &mut ok, "add_screentone", json!({"x":815.0,"y":335.0,"w":55.0,"h":100.0,"lines_per_inch":65.0,"density":0.55,"angle":45.0,"color":INK}));
+    push(doc, &mut ok, "add_screentone", json!({"x":755.0,"y":395.0,"w":80.0,"h":50.0,"lines_per_inch":65.0,"density":0.4,"angle":45.0,"color":INK}));
     // Rooftop platform under the figure.
     rect(doc, &mut ok, &flats, 667.0, 650.0, 386.0, 20.0, INK, 0.0);
     push(doc, &mut ok, "add_text", json!({"x":678.0,"y":280.0,"text":"THE CITY NEVER SLEEPS.","size":12.0,"color":INK}));

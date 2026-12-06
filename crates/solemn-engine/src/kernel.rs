@@ -703,9 +703,9 @@ pub fn skeleton_strokes(
 
     let line = Style::ink()
         .with_color(color)
-        .with_width((hr * 0.16).clamp(1.5, 4.2))
+        .with_width((hr * 0.05).clamp(1.0, 2.0))
         .with_jitter(0.25);
-    let detail = line.with_width((hr * 0.09).clamp(1.0, 2.4));
+    let detail = line.with_width((hr * 0.04).clamp(0.8, 1.5));
 
     // Head: jaw wedge + brow, ear, hair mass.
     let face = catmull_rom(
@@ -828,6 +828,114 @@ pub fn skeleton_strokes(
         ],
         line,
     ));
+
+    // ── Internal detail: pectoral separation + abs + suit seams ──
+    let shoulder_w = (j.r_shoulder.x - j.l_shoulder.x).abs();
+    // Center chest line (sternum).
+    out.push(make_stroke(
+        &[
+            j.neck.lerp(j.chest, 0.5),
+            j.chest.lerp(j.pelvis, 0.30),
+        ],
+        detail.with_width((hr * 0.06).max(0.8)),
+    ));
+    // Abdominal rhythm: three separated ab blocks.
+    for k in 1..4 {
+        let ay = j.chest.y + (j.pelvis.y - j.chest.y) * (0.32 + k as f32 * 0.10);
+        let aw = shoulder_w * (0.18 - k as f32 * 0.02);
+        out.push(make_stroke(
+            &[
+                V2::new(j.pelvis.x - aw, ay),
+                V2::new(j.pelvis.x - aw * 0.5, ay + hr * 0.04),
+                V2::new(j.pelvis.x + aw * 0.5, ay + hr * 0.04),
+                V2::new(j.pelvis.x + aw, ay),
+            ],
+            detail.with_width((hr * 0.06).max(0.8)),
+        ));
+    }
+    // Suit seam on each upper arm (deltoid to bicep).
+    for (s, e) in [
+        (j.l_shoulder, j.l_elbow),
+        (j.r_shoulder, j.r_elbow),
+    ] {
+        let d = e.sub(s).norm();
+        let n = d.perp().mul(hr * 0.15);
+        out.push(make_stroke(
+            &[s.add(n.mul(-0.5)), e.add(n.mul(-0.5))],
+            detail.with_width((hr * 0.05).max(0.7)),
+        ));
+    }
+    // Suit seam on each thigh.
+    if !upper_only {
+        for (h, k) in [(j.l_hip, j.l_knee), (j.r_hip, j.r_knee)] {
+            let d = k.sub(h).norm();
+            let n = d.perp().mul(hr * 0.18);
+            out.push(make_stroke(
+                &[h.add(n.mul(-0.5)), k.add(n.mul(-0.5))],
+                detail.with_width((hr * 0.05).max(0.7)),
+            ));
+        }
+    }
+
+    // ── Grayscale shadow flats ON the body for 3D form ──
+    // These sit under the ink contours but above the base suit color,
+    // giving the figure volume instead of a flat silhouette.
+    let body_shadow = [
+        (color[0] * 0.70).clamp(0.0, 1.0),
+        (color[1] * 0.70).clamp(0.0, 1.0),
+        (color[2] * 0.70).clamp(0.0, 1.0),
+        color[3],
+    ];
+    // Torso side shadow (away from light at upper right).
+    flat_stroke(
+        &mut out,
+        &[
+            j.l_shoulder,
+            V2::new(j.l_shoulder.x - hr * 0.08, j.l_shoulder.y + hr * 0.30),
+            V2::new(j.l_hip.x - hr * 0.08, j.l_hip.y - hr * 0.05),
+            j.l_hip,
+        ],
+        hr * 0.70,
+        body_shadow,
+    );
+    flat_stroke(
+        &mut out,
+        &[
+            j.r_shoulder,
+            V2::new(j.r_shoulder.x + hr * 0.08, j.r_shoulder.y + hr * 0.30),
+            V2::new(j.r_hip.x + hr * 0.08, j.r_hip.y - hr * 0.05),
+            j.r_hip,
+        ],
+        hr * 0.70,
+        body_shadow,
+    );
+    // Arm shadows (far side).
+    for (s, e) in [
+        (j.l_shoulder, j.l_elbow),
+        (j.r_shoulder, j.r_elbow),
+    ] {
+        let d = e.sub(s).norm();
+        let n = d.perp().mul(hr * 0.12);
+        flat_stroke(
+            &mut out,
+            &[s.add(n.mul(0.5)), e.add(n.mul(0.5)), e.add(n.mul(-0.2)), s.add(n.mul(-0.2))],
+            hr * 0.55,
+            body_shadow,
+        );
+    }
+    // Leg shadows.
+    if !upper_only {
+        for (h, k) in [(j.l_hip, j.l_knee), (j.r_hip, j.r_knee)] {
+            let d = k.sub(h).norm();
+            let n = d.perp().mul(hr * 0.14);
+            flat_stroke(
+                &mut out,
+                &[h.add(n.mul(0.5)), k.add(n.mul(0.5)), k.add(n.mul(-0.2)), h.add(n.mul(-0.2))],
+                hr * 0.70,
+                body_shadow,
+            );
+        }
+    }
 
     // Clavicles + chest plane + abdominal rhythm.
     out.push(make_stroke(
@@ -962,6 +1070,38 @@ pub fn figure_flats(
     )
 }
 
+/// Solid flat capsule: pressure 1.0 (full width), taper 0 (flat ends),
+/// width scaled 1.6x so adjacent segments overlap into solid fill.
+fn flat_stroke(out: &mut Vec<Stroke>, pts: &[V2], w: f32, c: [f32; 4]) {
+    let points: Vec<Point> = pts.iter().map(|p| Point::with_pressure(p.x, p.y, 1.0)).collect();
+    let mut stroke = Stroke::from_points(points, c, (w * 1.6).max(0.5), BrushType::Ink);
+    stroke.taper = 0.0;
+    out.push(stroke);
+}
+
+/// Shadow flat: darker color, offset to one side of a limb for volume.
+fn shadow_stroke(out: &mut Vec<Stroke>, pts: &[V2], w: f32, base: [f32; 4], side: f32) {
+    let shadow_color = [
+        (base[0] * 0.55).clamp(0.0, 1.0),
+        (base[1] * 0.55).clamp(0.0, 1.0),
+        (base[2] * 0.55).clamp(0.0, 1.0),
+        base[3],
+    ];
+    let pts: Vec<V2> = pts
+        .iter()
+        .map(|p| {
+            if pts.len() >= 2 {
+                let d = pts[1].sub(pts[0]).norm();
+                let n = d.perp().mul(side * w * 0.18);
+                p.add(n)
+            } else {
+                *p
+            }
+        })
+        .collect();
+    flat_stroke(out, &pts, w * 0.85, shadow_color);
+}
+
 fn figure_flats_from(
     joints: &Joints,
     hr: f32,
@@ -972,43 +1112,50 @@ fn figure_flats_from(
 ) -> Vec<Stroke> {
     let j = joints.resolve();
     let mut out = Vec::new();
-    let flat = |out: &mut Vec<Stroke>, pts: &[V2], w: f32, c: [f32; 4]| {
-        let points: Vec<Point> = pts
-            .iter()
-            .map(|p| Point::with_pressure(p.x, p.y, 0.6))
-            .collect();
-        let mut stroke = Stroke::from_points(points, c, w.max(0.5), BrushType::Ink);
-        stroke.taper = 0.0;
-        out.push(stroke);
-    };
     let sw = (j.r_shoulder.x - j.l_shoulder.x).abs().max(hr * 2.0);
 
     // Torso: chest mass, abdomen taper, deltoids, pelvis.
-    flat(
+    flat_stroke(
         &mut out,
         &[j.chest, j.chest.lerp(j.pelvis, 0.35)],
         sw * 0.84,
         color,
     );
-    flat(
+    shadow_stroke(
+        &mut out,
+        &[j.chest, j.chest.lerp(j.pelvis, 0.35)],
+        sw * 0.84,
+        color,
+        -1.0,
+    );
+    flat_stroke(
         &mut out,
         &[j.chest.lerp(j.pelvis, 0.24), j.pelvis],
         sw * 0.56,
         color,
     );
-    flat(&mut out, &[j.l_shoulder, j.r_shoulder], hr * 1.22, color);
-    flat(&mut out, &[j.l_hip, j.r_hip], hr * 1.30, color);
-    flat(&mut out, &[j.neck, j.chest], hr * 0.78, color);
+    shadow_stroke(
+        &mut out,
+        &[j.chest.lerp(j.pelvis, 0.24), j.pelvis],
+        sw * 0.56,
+        color,
+        -1.0,
+    );
+    flat_stroke(&mut out, &[j.l_shoulder, j.r_shoulder], hr * 1.22, color);
+    flat_stroke(&mut out, &[j.l_hip, j.r_hip], hr * 1.30, color);
+    flat_stroke(&mut out, &[j.neck, j.chest], hr * 0.78, color);
 
     // Arms, hands.
     for (s, e, w) in [
         (j.l_shoulder, j.l_elbow, j.l_wrist),
         (j.r_shoulder, j.r_elbow, j.r_wrist),
     ] {
-        flat(&mut out, &[s, e], hr * 0.80, color);
-        flat(&mut out, &[e, w], hr * 0.64, color);
+        flat_stroke(&mut out, &[s, e], hr * 0.80, color);
+        shadow_stroke(&mut out, &[s, e], hr * 0.80, color, 1.0);
+        flat_stroke(&mut out, &[e, w], hr * 0.64, color);
+        shadow_stroke(&mut out, &[e, w], hr * 0.64, color, 1.0);
         let hd = w.sub(e).norm();
-        flat(
+        flat_stroke(
             &mut out,
             &[w, w.add(hd.mul(hr * 0.46))],
             hr * 0.66,
@@ -1016,7 +1163,7 @@ fn figure_flats_from(
         );
         // Elbow cap.
         let n = e.sub(s).norm().perp().mul(hr * 0.18);
-        flat(&mut out, &[e.sub(n), e.add(n)], hr * 0.74, color);
+        flat_stroke(&mut out, &[e.sub(n), e.add(n)], hr * 0.74, color);
     }
 
     if !upper_only {
@@ -1027,15 +1174,17 @@ fn figure_flats_from(
         .into_iter()
         .enumerate()
         {
-            flat(&mut out, &[h, k], hr * 1.14, legs);
-            flat(&mut out, &[k, a], hr * 0.86, legs);
+            flat_stroke(&mut out, &[h, k], hr * 1.14, legs);
+            shadow_stroke(&mut out, &[h, k], hr * 1.14, legs, if i == 1 { 1.0 } else { -1.0 });
+            flat_stroke(&mut out, &[k, a], hr * 0.86, legs);
+            shadow_stroke(&mut out, &[k, a], hr * 0.86, legs, if i == 1 { 1.0 } else { -1.0 });
             let d = a.sub(k).norm();
             let n = d.perp().mul(if i == 1 { -1.0 } else { 1.0 });
             let toe = a.add(n.mul(hr * 0.72)).add(d.mul(hr * 0.10));
-            flat(&mut out, &[a, toe], hr * 0.76, color);
+            flat_stroke(&mut out, &[a, toe], hr * 0.76, color);
             // Knee cap.
             let n = k.sub(h).norm().perp().mul(hr * 0.16);
-            flat(&mut out, &[k.sub(n), k.add(n)], hr * 1.02, legs);
+            flat_stroke(&mut out, &[k.sub(n), k.add(n)], hr * 1.02, legs);
         }
     }
 

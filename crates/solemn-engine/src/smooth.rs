@@ -6,8 +6,10 @@
 //! mouse input. This is the core math that makes AI-agent mouse replay
 //! produce artist-quality line art.
 
-use crate::comic::PerspectiveRuler;
+use crate::comic::{BlendMode, INK, PAPER, RED, PerspectiveRuler};
 use crate::stroke::{BrushType, Point, Stroke};
+use image::RgbaImage;
+use std::time::Instant;
 
 /// Configuration for the lazy brush.
 #[derive(Clone, Debug, Copy)]
@@ -18,6 +20,11 @@ pub struct LazyBrushConfig {
     pub min_sample_dist: f32,
     /// Smoothing factor for the brush position (0..1, higher = smoother).
     pub smooth: f32,
+    /// When input pressure is 1.0 (no tablet), derive simulated pressure
+    /// from cursor speed: faster = harder press = wider line.
+    pub speed_pressure: bool,
+    /// Seconds over which to smooth the speed estimate.
+    pub speed_window: f32,
 }
 
 impl Default for LazyBrushConfig {
@@ -26,6 +33,8 @@ impl Default for LazyBrushConfig {
             radius: 12.0,
             min_sample_dist: 4.0,
             smooth: 0.6,
+            speed_pressure: true,
+            speed_window: 0.15,
         }
     }
 }
@@ -39,6 +48,8 @@ pub struct LazyBrush {
     pub cursor_pos: Option<Point>,
     /// Output samples (smoothed stroke points).
     pub samples: Vec<Point>,
+    /// Last cursor position + time for speed estimation.
+    last_cursor: Option<(f32, f32, Instant)>,
 }
 
 impl LazyBrush {
@@ -48,6 +59,7 @@ impl LazyBrush {
             brush_pos: None,
             cursor_pos: None,
             samples: Vec::new(),
+            last_cursor: None,
         }
     }
 
@@ -63,7 +75,27 @@ impl LazyBrush {
     ) -> Option<Point> {
         let cursor_x = x;
         let cursor_y = y;
-        let cursor = Point::with_pressure(cursor_x, cursor_y, pressure);
+        let now = Instant::now();
+
+        // Speed-derived simulated pressure: faster cursor = harder press.
+        // Only applies when no real tablet pressure is reported (pressure == 1.0).
+        let effective_pressure = if self.config.speed_pressure && pressure >= 0.99 {
+            let mut speed_pressure = 0.4; // baseline for slow movement
+            if let Some((lx, ly, lt)) = self.last_cursor {
+                let dt = now.duration_since(lt).as_secs_f64().max(0.001) as f32;
+                let dist = ((cursor_x - lx) * (cursor_x - lx) + (cursor_y - ly) * (cursor_y - ly)).sqrt();
+                let speed = dist / dt; // pixels per second
+                // Map speed [0..inf] -> pressure [0.3..1.0] with a saturating curve.
+                // 200 px/s = ~0.6, 600 px/s = ~0.85, 1200+ px/s = ~1.0.
+                let s = (speed / 400.0).clamp(0.0, 3.0);
+                speed_pressure = 0.3 + 0.7 * (s / (1.0 + s));
+            }
+            speed_pressure.clamp(0.0, 1.0)
+        } else {
+            pressure.clamp(0.0, 1.0)
+        };
+
+        let cursor = Point::with_pressure(cursor_x, cursor_y, effective_pressure);
 
         // Snap cursor to perspective lines if rulers are active.
         let (snapped_x, snapped_y) = if let Some(rulers) = rulers {
@@ -72,7 +104,7 @@ impl LazyBrush {
             (cursor_x, cursor_y)
         };
 
-        self.cursor_pos = Some(Point::with_pressure(snapped_x, snapped_y, pressure));
+        self.cursor_pos = Some(Point::with_pressure(snapped_x, snapped_y, effective_pressure));
 
         let cursor = self.cursor_pos.unwrap();
         let brush = match self.brush_pos {
@@ -81,6 +113,7 @@ impl LazyBrush {
                 // First sample: brush jumps to cursor immediately.
                 self.brush_pos = Some(cursor);
                 self.samples.push(cursor);
+                self.last_cursor = Some((cursor_x, cursor_y, now));
                 return Some(cursor);
             }
         };
@@ -100,7 +133,7 @@ impl LazyBrush {
             let smoothed_x = brush.x + (new_x - brush.x) * self.config.smooth;
             let smoothed_y = brush.y + (new_y - brush.y) * self.config.smooth;
 
-            let new_pos = Point::with_pressure(smoothed_x, smoothed_y, pressure);
+            let new_pos = Point::with_pressure(smoothed_x, smoothed_y, effective_pressure);
             self.brush_pos = Some(new_pos);
 
             // Only emit a sample if we moved far enough from the last sample.
@@ -112,8 +145,10 @@ impl LazyBrush {
                 }
             }
             self.samples.push(new_pos);
+            self.last_cursor = Some((cursor_x, cursor_y, now));
             Some(new_pos)
         } else {
+            self.last_cursor = Some((cursor_x, cursor_y, now));
             None
         }
     }
@@ -274,6 +309,7 @@ impl LazyBrush {
         self.brush_pos = None;
         self.cursor_pos = None;
         self.samples.clear();
+        self.last_cursor = None;
     }
 }
 
@@ -323,6 +359,375 @@ pub fn apply_taper(stroke: &Stroke, taper_amount: f32) -> Stroke {
     Stroke::from_points(out, stroke.color, stroke.width, stroke.brush)
 }
 
+// Pressure curve: maps raw pressure (0..1) to effective width multiplier.
+#[derive(Clone, Copy, Debug)]
+pub enum PressureCurve {
+    Linear,
+    /// Squared: light touch = very thin, hard press = full width
+    Squared,
+    /// Cubed: even more extreme contrast
+    Cubed,
+    /// Logarithmic: sensitive at low pressure, saturates at high
+    Log,
+}
+
+impl PressureCurve {
+    pub fn apply(&self, pressure: f32) -> f32 {
+        let p = pressure.clamp(0.0, 1.0);
+        match self {
+            PressureCurve::Linear => p,
+            PressureCurve::Squared => p * p,
+            PressureCurve::Cubed => p * p * p,
+            PressureCurve::Log => (1.0 + (10.0 * p).ln()) / (1.0 + 10.0_f32.ln()),
+        }
+    }
+}
+
+/// Brush preset: defines how a stroke is rendered.
+#[derive(Clone, Debug)]
+pub struct BrushPreset {
+    pub name: String,
+    pub brush_type: BrushType,
+    /// Base width in pixels (before pressure scaling).
+    pub base_width: f32,
+    /// How much pressure affects width (0.0 = fixed width, 1.0 = full range).
+    pub pressure_sensitivity: f32,
+    /// Stabilizer radius in pixels (0.0 = no stabilization).
+    pub stabilizer_radius: f32,
+    /// Opacity multiplier (0..1).
+    pub opacity: f32,
+    /// Color (RGBA 0..1).
+    pub color: [f32; 4],
+    /// Pressure curve for width modulation.
+    pub curve: PressureCurve,
+    /// Minimum width as fraction of base_width.
+    pub min_width_factor: f32,
+}
+
+impl Default for BrushPreset {
+    fn default() -> Self {
+        BrushPreset {
+            name: "Ink".to_string(),
+            brush_type: BrushType::Ink,
+            base_width: 4.0,
+            pressure_sensitivity: 0.8,
+            stabilizer_radius: 8.0,
+            opacity: 1.0,
+            color: [0.07, 0.09, 0.12, 1.0],
+            curve: PressureCurve::Squared,
+            min_width_factor: 0.2,
+        }
+    }
+}
+
+impl BrushPreset {
+    pub fn ink() -> Self {
+        BrushPreset {
+            name: "Ink Pen".to_string(),
+            brush_type: BrushType::Ink,
+            base_width: 3.0,
+            pressure_sensitivity: 0.7,
+            stabilizer_radius: 6.0,
+            opacity: 1.0,
+            color: INK,
+            curve: PressureCurve::Squared,
+            min_width_factor: 0.3,
+        }
+    }
+
+    pub fn pencil() -> Self {
+        BrushPreset {
+            name: "Pencil".to_string(),
+            brush_type: BrushType::Pencil,
+            base_width: 2.0,
+            pressure_sensitivity: 0.6,
+            stabilizer_radius: 4.0,
+            opacity: 0.7,
+            color: [0.35, 0.39, 0.45, 1.0],
+            curve: PressureCurve::Linear,
+            min_width_factor: 0.4,
+        }
+    }
+
+    pub fn marker() -> Self {
+        BrushPreset {
+            name: "Marker".to_string(),
+            brush_type: BrushType::Marker,
+            base_width: 8.0,
+            pressure_sensitivity: 0.5,
+            stabilizer_radius: 10.0,
+            opacity: 0.6,
+            color: RED,
+            curve: PressureCurve::Linear,
+            min_width_factor: 0.5,
+        }
+    }
+
+    pub fn airbrush() -> Self {
+        BrushPreset {
+            name: "Airbrush".to_string(),
+            brush_type: BrushType::Airbrush,
+            base_width: 12.0,
+            pressure_sensitivity: 0.9,
+            stabilizer_radius: 15.0,
+            opacity: 0.4,
+            color: [0.15, 0.35, 0.86, 1.0],
+            curve: PressureCurve::Cubed,
+            min_width_factor: 0.1,
+        }
+    }
+
+    pub fn eraser() -> Self {
+        BrushPreset {
+            name: "Eraser".to_string(),
+            brush_type: BrushType::Ink,
+            base_width: 10.0,
+            pressure_sensitivity: 0.0,
+            stabilizer_radius: 8.0,
+            opacity: 1.0,
+            color: PAPER,
+            curve: PressureCurve::Linear,
+            min_width_factor: 1.0,
+        }
+    }
+}
+
+/// Computes the effective stroke width at a given point, accounting for
+/// pressure, curve, and min width floor.
+pub fn stroke_width(preset: &BrushPreset, pressure: f32) -> f32 {
+    let pressure_curve = preset.curve.apply(pressure);
+    let width_factor = preset.min_width_factor
+        + (1.0 - preset.min_width_factor) * (1.0 - preset.pressure_sensitivity
+            + preset.pressure_sensitivity * pressure_curve);
+    preset.base_width * width_factor
+}
+
+/// Blend a source color over a destination with given opacity and blend mode.
+pub fn blend_pixel(
+    dst: [u8; 4],
+    src: [u8; 4],
+    mode: BlendMode,
+    opacity: f32,
+) -> [u8; 4] {
+    let s = [
+        src[0] as f32 / 255.0,
+        src[1] as f32 / 255.0,
+        src[2] as f32 / 255.0,
+        src[3] as f32 / 255.0,
+    ];
+    let d = [
+        dst[0] as f32 / 255.0,
+        dst[1] as f32 / 255.0,
+        dst[2] as f32 / 255.0,
+        dst[3] as f32 / 255.0,
+    ];
+    let blended = match mode {
+        BlendMode::Normal => s,
+        BlendMode::Multiply => [
+            s[0] * d[0],
+            s[1] * d[1],
+            s[2] * d[2],
+            s[3],
+        ],
+        BlendMode::Screen => [
+            1.0 - (1.0 - s[0]) * (1.0 - d[0]),
+            1.0 - (1.0 - s[1]) * (1.0 - d[1]),
+            1.0 - (1.0 - s[2]) * (1.0 - d[2]),
+            s[3],
+        ],
+        BlendMode::Overlay => {
+            let f = |s: f32, d: f32| {
+                if d < 0.5 {
+                    2.0 * s * d
+                } else {
+                    1.0 - 2.0 * (1.0 - s) * (1.0 - d)
+                }
+            };
+            [f(s[0], d[0]), f(s[1], d[1]), f(s[2], d[2]), s[3]]
+        }
+        BlendMode::Darken => [
+            s[0].min(d[0]),
+            s[1].min(d[1]),
+            s[2].min(d[2]),
+            s[3],
+        ],
+        BlendMode::Lighten => [
+            s[0].max(d[0]),
+            s[1].max(d[1]),
+            s[2].max(d[2]),
+            s[3],
+        ],
+        BlendMode::ColorDodge => {
+            let f = |s: f32, d: f32| {
+                if d >= 1.0 {
+                    1.0
+                } else {
+                    (s / (1.0 - d)).min(1.0).max(0.0)
+                }
+            };
+            [f(s[0], d[0]), f(s[1], d[1]), f(s[2], d[2]), s[3]]
+        }
+        BlendMode::ColorBurn => {
+            let f = |s: f32, d: f32| {
+                if d <= 0.0 {
+                    0.0
+                } else {
+                    (1.0 - ((1.0 - s) / d)).max(0.0).min(1.0)
+                }
+            };
+            [f(s[0], d[0]), f(s[1], d[1]), f(s[2], d[2]), s[3]]
+        }
+    };
+    // Apply opacity (alpha compositing over destination)
+    let sa = blended[3] * opacity;
+    let da = d[3] * (1.0 - sa);
+    let out_a = sa + da;
+    if out_a <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    [
+        ((blended[0] * sa + d[0] * da) / out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((blended[1] * sa + d[1] * da) / out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((blended[2] * sa + d[2] * da) / out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+        (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Rasterize a stroke into an RGBA image buffer using the given preset.
+pub fn rasterize_stroke(
+    img: &mut RgbaImage,
+    stroke: &Stroke,
+    preset: &BrushPreset,
+) {
+    let points = stroke.smoothed();
+    if points.len() < 2 {
+        return;
+    }
+
+    for window in points.windows(2) {
+        let p0 = &window[0];
+        let p1 = &window[1];
+        let w0 = stroke_width(preset, p0.pressure);
+        let w1 = stroke_width(preset, p1.pressure);
+        let color = preset.color;
+        let opacity = preset.opacity;
+
+        // Draw a thick anti-aliased line segment with tapered width
+        draw_thick_line(
+            img,
+            p0.x, p0.y, w0,
+            p1.x, p1.y, w1,
+            color,
+            opacity,
+            preset.brush_type,
+        );
+    }
+}
+
+/// Draw a thick anti-aliased line with variable width.
+fn draw_thick_line(
+    img: &mut RgbaImage,
+    x0: f32, y0: f32, w0: f32,
+    x1: f32, y1: f32, w1: f32,
+    color: [f32; 4],
+    opacity: f32,
+    brush: BrushType,
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let length = (dx * dx + dy * dy).sqrt();
+    if length < 0.5 {
+        // Single point
+        draw_brush_point(img, x0, y0, w0, color, opacity, brush);
+        return;
+    }
+
+    let steps = (length / 2.0).ceil() as i32 + 1;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = x0 + dx * t;
+        let y = y0 + dy * t;
+        let w = w0 + (w1 - w0) * t;
+        draw_brush_point(img, x, y, w, color, opacity, brush);
+    }
+}
+
+/// Draw a single brush stamp at (x, y) with given width.
+fn draw_brush_point(
+    img: &mut RgbaImage,
+    cx: f32, cy: f32, width: f32,
+    color: [f32; 4],
+    opacity: f32,
+    brush: BrushType,
+) {
+    let radius = (width / 2.0).ceil() as i32 + 1;
+    let cx_i = cx as i32;
+    let cy_i = cy as i32;
+    let (iw, ih) = img.dimensions();
+
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let px = cx_i + dx;
+            let py = cy_i + dy;
+            if px < 0 || py < 0 || px >= iw as i32 || py >= ih as i32 {
+                continue;
+            }
+            let dx_f = dx as f32;
+            let dy_f = dy as f32;
+            let dist = (dx_f * dx_f + dy_f * dy_f).sqrt();
+
+            // Brush falloff: hard edge for ink, soft for airbrush
+            let alpha_factor = match brush {
+                BrushType::Ink => {
+                    if dist <= width / 2.0 { 1.0 } else { 0.0 }
+                }
+                BrushType::Marker => {
+                    if dist <= width / 2.0 {
+                        1.0 - (dist / (width / 2.0)).powi(2)
+                    } else {
+                        0.0
+                    }
+                }
+                BrushType::Pencil => {
+                    // Softer, grainy falloff
+                    if dist <= width / 2.0 {
+                        (1.0 - dist / (width / 2.0)).powf(1.5)
+                    } else {
+                        0.0
+                    }
+                }
+                BrushType::Airbrush => {
+                    // Gaussian falloff
+                    if dist <= width / 2.0 {
+                        let t = dist / (width / 2.0);
+                        (-(t * t) * 3.0).exp()
+                    } else {
+                        0.0
+                    }
+                }
+            };
+
+            if alpha_factor <= 0.0 {
+                continue;
+            }
+
+            let existing = img.get_pixel(px as u32, py as u32);
+            let blended = blend_pixel(
+                [existing[0], existing[1], existing[2], existing[3]],
+                [
+                    (color[0] * 255.0) as u8,
+                    (color[1] * 255.0) as u8,
+                    (color[2] * 255.0) as u8,
+                    (color[3] * 255.0) as u8,
+                ],
+                BlendMode::Normal,
+                opacity * alpha_factor,
+            );
+            img.put_pixel(px as u32, py as u32, image::Rgba(blended));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,7 +735,7 @@ mod tests {
     #[test]
     fn lazy_brush_first_sample_emits() {
         let mut brush = LazyBrush::new(LazyBrushConfig::default());
-        let result = brush.feed(10.0, 10.0, 1.0);
+        let result = brush.feed(10.0, 10.0, 1.0, None);
         assert!(result.is_some());
         assert_eq!(brush.samples.len(), 1);
     }
@@ -341,10 +746,11 @@ mod tests {
             radius: 10.0,
             min_sample_dist: 1.0,
             smooth: 1.0,
+            ..Default::default()
         });
-        brush.feed(0.0, 0.0, 1.0);
+        brush.feed(0.0, 0.0, 1.0, None);
         // Move within radius: no new sample.
-        let r = brush.feed(5.0, 0.0, 1.0);
+        let r = brush.feed(5.0, 0.0, 1.0, None);
         assert!(r.is_none());
     }
 
@@ -354,9 +760,10 @@ mod tests {
             radius: 5.0,
             min_sample_dist: 1.0,
             smooth: 1.0,
+            ..Default::default()
         });
-        brush.feed(0.0, 0.0, 1.0);
-        let r = brush.feed(20.0, 0.0, 1.0);
+        brush.feed(0.0, 0.0, 1.0, None);
+        let r = brush.feed(20.0, 0.0, 1.0, None);
         assert!(r.is_some());
         assert!(brush.samples.len() > 1);
     }

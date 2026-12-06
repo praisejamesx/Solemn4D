@@ -5,10 +5,9 @@ use super::*;
 use eframe::egui::{
     Align2, Color32, CursorIcon, FontFamily, FontId, Pos2, Rect, Rounding, Stroke,
 };
-use solemn_engine::comic::{BubbleShape, PAPER, ShapeKind};
+use solemn_engine::comic::{BubbleShape, EffectLines, PAPER, ShapeKind, Screentone};
 use solemn_engine::stroke::{Point, Stroke as InkStroke};
 use crate::ui;
-
 impl SolemnApp {
     pub fn canvas(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
@@ -155,6 +154,20 @@ impl SolemnApp {
                     }
                 }
 
+                // Screentones (halftone tones) — page-level, drawn above layers.
+                for tone in &self.doc.page.screentones {
+                    if tone.visible {
+                        render_screentone(&painter, tone, origin, zoom);
+                    }
+                }
+
+                // Effect lines (speed lines, impact bursts) — page-level.
+                for effect in &self.doc.page.effect_lines {
+                    if effect.visible {
+                        render_effect_lines(&painter, effect, origin, zoom);
+                    }
+                }
+
                 // Lettering and SFX sit above the art.
                 for bubble in &self.doc.page.bubbles {
                     if bubble.visible {
@@ -198,12 +211,13 @@ impl SolemnApp {
                         draw.push((to_screen(origin, zoom, p.x, p.y), w));
                     }
 
-                    // Outer bloom, inner bloom, core.
+                    // Outer bloom, inner bloom, core — rendered as solid
+                    // tapered geometry, not constant-width ribbons.
                     let bloom: Vec<(Pos2, f32)> = draw.iter().map(|(p, w)| (*p, w * 3.4)).collect();
-                    tessellate(&painter, &bloom, theme::red_alpha(48));
+                    render_tapered_polyline(&painter, &bloom, origin, zoom, theme::red_alpha(48));
                     let inner: Vec<(Pos2, f32)> = draw.iter().map(|(p, w)| (*p, w * 1.8)).collect();
-                    tessellate(&painter, &inner, theme::red_alpha(74));
-                    tessellate(&painter, &draw, color);
+                    render_tapered_polyline(&painter, &inner, origin, zoom, theme::red_alpha(74));
+                    render_tapered_polyline(&painter, &draw, origin, zoom, color);
 
                     // Drawing cursor at the tip.
                     if let Some((tip, _)) = draw.last() {
@@ -836,13 +850,17 @@ fn render_stroke(
     layer_opacity: f32,
 ) {
     use solemn_engine::stroke::BrushType;
-    let (width_mult, alpha_mult, taper_strength) = match stroke.brush {
-        BrushType::Ink => (1.0, 1.0, 0.55),
-        BrushType::Pencil => (0.72, 0.88, 0.35),
-        BrushType::Marker => (1.85, 0.46, 0.18),
-        BrushType::Airbrush => (1.5, 0.22, 0.30),
+    let mesh = solemn_engine::tess::tessellate_stroke(stroke);
+    if mesh.vtx.is_empty() {
+        return;
+    }
+
+    let (alpha_mult, _) = match stroke.brush {
+        BrushType::Ink => (1.0, 0.55),
+        BrushType::Pencil => (0.88, 0.35),
+        BrushType::Marker => (0.46, 0.18),
+        BrushType::Airbrush => (0.22, 0.30),
     };
-    let taper_strength = taper_strength * stroke.taper.clamp(0.0, 2.0);
     let opacity = if stroke.erase {
         1.0
     } else {
@@ -850,53 +868,152 @@ fn render_stroke(
     };
     let color = scaled_color(stroke.color, opacity);
 
-    if stroke.points.len() == 1 {
-        if let Some(point) = stroke.points.first() {
-            let w = (stroke.width * zoom * width_mult).max(1.0);
-            painter.circle_filled(to_screen(origin, zoom, point.x, point.y), (w * 0.5).max(1.0), color);
-        }
-        return;
-    }
-
-    let pts = stroke.points.as_slice();
-    let n = pts.len();
-    let base = (stroke.width * zoom * width_mult).max(0.8);
-    let stride = (n / 520).max(1);
-
-    let mut draw = Vec::with_capacity(n / stride + 2);
-    for (i, p) in pts.iter().enumerate() {
-        if i % stride != 0 && i != n - 1 {
-            continue;
-        }
-        let t = i as f32 / (n - 1) as f32;
-        let edge = (t * 7.0).clamp(0.0, 1.0).min(((1.0 - t) * 7.0).clamp(0.0, 1.0));
-        let taper = 1.0 - (1.0 - edge) * taper_strength;
-        let pressure = 0.55 + 0.75 * p.pressure.clamp(0.05, 1.4);
-        let w = (base * pressure * taper).max(0.7);
-        draw.push((to_screen(origin, zoom, p.x, p.y), w));
-    }
-    tessellate(painter, &draw, color);
+    render_mesh(painter, &mesh, origin, zoom, color);
 }
 
-/// Paint a variable-width polyline as round-capped segments. This is what makes
-/// simulated pressure read as real ink instead of a constant-width ribbon.
-fn tessellate(painter: &egui::Painter, points: &[(Pos2, f32)], color: Color32) {
-    if points.is_empty() {
+/// Render an indexed triangle mesh as solid filled triangles. Each triangle
+/// is a convex polygon; egui anti-aliases the edges.
+fn render_mesh(
+    painter: &egui::Painter,
+    mesh: &solemn_engine::tess::Mesh,
+    origin: Pos2,
+    zoom: f32,
+    color: Color32,
+) {
+    for tri in &mesh.tri {
+        let a = to_screen(
+            origin,
+            zoom,
+            mesh.vtx[tri.a as usize].pos[0],
+            mesh.vtx[tri.a as usize].pos[1],
+        );
+        let b = to_screen(
+            origin,
+            zoom,
+            mesh.vtx[tri.b as usize].pos[0],
+            mesh.vtx[tri.b as usize].pos[1],
+        );
+        let c = to_screen(
+            origin,
+            zoom,
+            mesh.vtx[tri.c as usize].pos[0],
+            mesh.vtx[tri.c as usize].pos[1],
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![a, b, c],
+            color,
+            egui::Stroke::new(0.0, Color32::TRANSPARENT),
+        ));
+    }
+}
+
+/// Render a pre-tapered polyline (per-point widths already computed) as solid
+/// geometry. Used for the agent bloom / glow passes.
+fn render_tapered_polyline(
+    painter: &egui::Painter,
+    pts: &[(Pos2, f32)],
+    origin: Pos2,
+    zoom: f32,
+    color: Color32,
+) {
+    if pts.len() < 2 {
         return;
     }
-    if points.len() == 1 {
-        painter.circle_filled(points[0].0, (points[0].1 * 0.5).max(0.6), color);
+    let pts_f: Vec<[f32; 2]> = pts.iter().map(|(p, _)| [p.x, p.y]).collect();
+    let widths: Vec<f32> = pts.iter().map(|(_, w)| *w).collect();
+    let mesh = solemn_engine::tess::tessellate_polyline(&pts_f, &widths);
+    if mesh.vtx.is_empty() {
         return;
     }
-    for i in 0..points.len() - 1 {
-        let (a, wa) = points[i];
-        let (b, wb) = points[i + 1];
-        let w = ((wa + wb) * 0.5).max(0.6);
-        painter.line_segment([a, b], Stroke::new(w, color));
-        // Round joints / caps keep the silhouette smooth.
-        painter.circle_filled(a, w * 0.5, color);
+    render_mesh(painter, &mesh, origin, zoom, color);
+}
+
+/// Render a halftone screentone as a rotated dot grid. Each dot is a small
+/// filled square; dot size varies with density. Matches the PNG rasterizer's
+/// halftone math so canvas and export agree.
+fn render_screentone(
+    painter: &egui::Painter,
+    tone: &Screentone,
+    origin: Pos2,
+    zoom: f32,
+) {
+    let angle_rad = tone.angle.to_radians();
+    let cos_a = angle_rad.cos();
+    let sin_a = angle_rad.sin();
+
+    // Dot spacing in screen pixels.
+    let spacing_px = (96.0 / tone.lines_per_inch.max(1.0)) * zoom;
+    let max_dot = spacing_px * 0.9;
+    let dot_radius = max_dot * tone.density.clamp(0.0, 1.0);
+    if dot_radius <= 0.5 {
+        return;
     }
-    painter.circle_filled(points[points.len() - 1].0, (points[points.len() - 1].1 * 0.5).max(0.6), color);
+
+    let color = scaled_color(tone.color, 1.0);
+
+    let min = to_screen(origin, zoom, tone.x, tone.y);
+    let max = to_screen(origin, zoom, tone.x + tone.width, tone.y + tone.height);
+
+    // Cover a 1-cell margin so dots at the edge aren't clipped.
+    let start_x = (min.x - spacing_px) as i32;
+    let end_x = (max.x + spacing_px) as i32;
+    let start_y = (min.y - spacing_px) as i32;
+    let end_y = (max.y + spacing_px) as i32;
+
+    let ox = tone.x;
+    let oy = tone.y;
+
+    for yy in start_y..=end_y {
+        for xx in start_x..=end_x {
+            let px = xx as f32;
+            let py = yy as f32;
+            // Relative position in screentone space.
+            let rel_x = px - ox * zoom - origin.x;
+            let rel_y = py - oy * zoom - origin.y;
+            // Rotate by angle.
+            let rx = rel_x * cos_a - rel_y * sin_a;
+            let ry = rel_x * sin_a + rel_y * cos_a;
+            let gx = rx / spacing_px;
+            let gy = ry / spacing_px;
+            let cx = gx.round();
+            let cy = gy.round();
+            let dist = ((gx - cx) * (gx - cx) + (gy - cy) * (gy - cy)).sqrt() * spacing_px;
+            if dist <= dot_radius {
+                let dot_w = dot_radius * 2.0;
+                painter.rect_filled(
+                    Rect::from_center_size(egui::pos2(px, py), egui::vec2(dot_w, dot_w)),
+                    Rounding::ZERO,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+/// Render manga effect lines: radial strokes from a center point outward.
+/// Used for speed lines, impact bursts, and concentration lines.
+fn render_effect_lines(
+    painter: &egui::Painter,
+    effect: &EffectLines,
+    origin: Pos2,
+    zoom: f32,
+) {
+    let center = to_screen(origin, zoom, effect.cx, effect.cy);
+    let radius = effect.radius * zoom;
+    let color = scaled_color(effect.color, 1.0);
+    let stroke_w = (effect.width * zoom).max(0.8);
+
+    for i in 0..effect.count {
+        let angle = i as f32 * std::f32::consts::TAU / effect.count as f32;
+        let dx = angle.cos();
+        let dy = angle.sin();
+        let len_vary = 0.85 + (i as f32 * 0.37).sin() * 0.15;
+        let end = egui::pos2(
+            center.x + dx * radius * len_vary,
+            center.y + dy * radius * len_vary,
+        );
+        painter.line_segment([center, end], egui::Stroke::new(stroke_w, color));
+    }
 }
 
 fn render_shape(
