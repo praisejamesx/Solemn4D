@@ -937,6 +937,22 @@ pub fn skeleton_strokes(
         }
     }
 
+    // ── Cross-hatch deep shadows on body shadow flats ──
+    let hatch_style = detail.with_width((hr * 0.05).clamp(0.8, 1.2));
+    // Torso side cross-hatch (deep shadow).
+    let torso_shadow_poly = [
+        j.l_shoulder,
+        V2::new(j.l_shoulder.x - hr * 0.08, j.l_shoulder.y + hr * 0.30),
+        V2::new(j.l_hip.x - hr * 0.08, j.l_hip.y - hr * 0.05),
+        j.l_hip,
+    ];
+    for line in hatch_polygon(&torso_shadow_poly, 45.0, hr * 0.10, 0.5) {
+        out.push(make_stroke(&line, hatch_style));
+    }
+    for line in hatch_polygon(&torso_shadow_poly, 135.0, hr * 0.10, 0.5) {
+        out.push(make_stroke(&line, hatch_style));
+    }
+
     // Clavicles + chest plane + abdominal rhythm.
     out.push(make_stroke(
         &[
