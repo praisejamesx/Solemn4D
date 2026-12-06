@@ -5,7 +5,7 @@ use super::*;
 use eframe::egui::{
     Align2, Color32, CursorIcon, FontFamily, FontId, Pos2, Rect, Rounding, Stroke,
 };
-use solemn_engine::comic::{BubbleShape, EffectLines, PAPER, ShapeKind, Screentone};
+use solemn_engine::comic::{BubbleShape, EffectLines, PAPER, ShapeKind, Screentone, PerspectiveRuler};
 use solemn_engine::stroke::{Point, Stroke as InkStroke};
 use crate::ui;
 impl SolemnApp {
@@ -166,6 +166,11 @@ impl SolemnApp {
                     if effect.visible {
                         render_effect_lines(&painter, effect, origin, zoom);
                     }
+                }
+
+                // Perspective rulers — page-level construction guides.
+                for ruler in &self.doc.page.perspective_rulers {
+                    render_perspective_ruler(&painter, ruler, origin, zoom);
                 }
 
                 // Lettering and SFX sit above the art.
@@ -1013,6 +1018,46 @@ fn render_effect_lines(
             center.y + dy * radius * len_vary,
         );
         painter.line_segment([center, end], egui::Stroke::new(stroke_w, color));
+    }
+}
+
+/// Render perspective rulers: horizon line + vanishing point markers +
+/// construction lines from each vanishing point to page corners.
+fn render_perspective_ruler(
+    painter: &egui::Painter,
+    ruler: &PerspectiveRuler,
+    origin: Pos2,
+    zoom: f32,
+) {
+    if !ruler.visible {
+        return;
+    }
+    let color = scaled_color(ruler.color, 1.0);
+    let stroke_w = 0.8 * zoom;
+    let page_w = 1080.0; // default page width; use actual if available
+    let page_h = 720.0;
+
+    // Horizon line across the page.
+    let hx0 = to_screen(origin, zoom, 0.0, ruler.horizon_y);
+    let hx1 = to_screen(origin, zoom, page_w, ruler.horizon_y);
+    painter.line_segment([hx0, hx1], egui::Stroke::new(stroke_w * 1.5, color));
+
+    // Vanishing point markers + lines to page corners.
+    for (vx, vy) in &ruler.vanishing_points {
+        let vp = to_screen(origin, zoom, *vx, *vy);
+        // Vanishing point dot.
+        painter.circle_filled(vp, stroke_w * 3.0, color);
+        // Lines from vp to page corners (construction guides).
+        let corners = [
+            (0.0, 0.0),
+            (page_w, 0.0),
+            (0.0, page_h),
+            (page_w, page_h),
+        ];
+        for (cx, cy) in corners {
+            let c = to_screen(origin, zoom, cx, cy);
+            painter.line_segment([vp, c], egui::Stroke::new(stroke_w * 0.6, color));
+        }
     }
 }
 
