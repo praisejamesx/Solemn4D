@@ -8,7 +8,9 @@
 use image::{ImageBuffer, Rgba, RgbaImage};
 use crate::comic::{BlendMode, BubbleShape, Page, ShapeKind};
 use crate::font::FontContext;
+use crate::raster::rasterize_mesh;
 use crate::stroke::Stroke;
+use crate::tess;
 
 pub fn render_page(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
     let w = (page.width * scale) as u32;
@@ -370,17 +372,18 @@ fn draw_ellipse(img: &mut RgbaImage, _page: &Page, x: f32, y: f32, w: f32, h: f3
 }
 
 fn draw_stroke_into(img: &mut RgbaImage, page: &Page, stroke: &Stroke, scale: f32, alpha: u8, mode: BlendMode) {
-    let points = stroke.smoothed();
-    if points.len() < 2 { return; }
+    let mesh = crate::tess::tessellate_stroke(stroke);
+    if mesh.vtx.is_empty() { return; }
     let c = Rgba([(stroke.color[0].clamp(0.0,1.0)*255.0) as u8,
                   (stroke.color[1].clamp(0.0,1.0)*255.0) as u8,
                   (stroke.color[2].clamp(0.0,1.0)*255.0) as u8, alpha]);
-    let w = (stroke.width * scale).round() as i32 / 2;
-    for pair in points.windows(2) {
-        let (x0, y0) = px(page, pair[0].x, pair[0].y, scale);
-        let (x1, y1) = px(page, pair[1].x, pair[1].y, scale);
-        draw_line_vector(img, x0 as i32, y0 as i32, x1 as i32, y1 as i32, w.max(1), c, mode);
+    // Scale the tessellated mesh from page units to output pixels.
+    let mut scaled = mesh.clone();
+    for v in &mut scaled.vtx {
+        v.pos[0] *= scale;
+        v.pos[1] *= scale;
     }
+    rasterize_mesh(img, &scaled, c, mode, alpha as f32 / 255.0);
 }
 
 fn draw_line_vector(img: &mut RgbaImage, mut x0: i32, mut y0: i32, x1: i32, y1: i32, w: i32, c: Rgba<u8>, mode: BlendMode) {
