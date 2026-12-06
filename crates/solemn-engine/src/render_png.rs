@@ -8,7 +8,7 @@
 use image::{ImageBuffer, Rgba, RgbaImage};
 use crate::comic::{BlendMode, BubbleShape, Page, ShapeKind};
 use crate::font::FontContext;
-use crate::raster::rasterize_mesh;
+use crate::raster::{rasterize_mesh, rasterize_polygon};
 use crate::stroke::Stroke;
 use crate::tess;
 
@@ -49,6 +49,21 @@ pub fn render_page(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
                     shape.fill_color, shape.color, shape.width, layer.blend_mode, alpha),
                 ShapeKind::Line => draw_line(&mut img, page, shape.x1, shape.y1, shape.x2, shape.y2,
                     scale, shape.color, shape.width, a, layer.blend_mode),
+                ShapeKind::Polygon => {
+                    if shape.vertices.len() >= 3 {
+                        let color = Rgba([
+                            (shape.fill_color[0].clamp(0.0,1.0)*255.0) as u8,
+                            (shape.fill_color[1].clamp(0.0,1.0)*255.0) as u8,
+                            (shape.fill_color[2].clamp(0.0,1.0)*255.0) as u8,
+                            (shape.fill_color[3].clamp(0.0,1.0)*255.0) as u8,
+                        ]);
+                        rasterize_polygon(
+                            &mut img, &shape.vertices,
+                            0.0, 0.0, scale,
+                            color, layer.blend_mode, alpha,
+                        );
+                    }
+                }
             }
         }
         for text in &layer.texts {

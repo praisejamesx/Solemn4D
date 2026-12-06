@@ -94,6 +94,7 @@ pub enum ShapeKind {
     Line,
     Rect,
     Ellipse,
+    Polygon,
 }
 
 impl ShapeKind {
@@ -102,6 +103,7 @@ impl ShapeKind {
             ShapeKind::Line => "LINE",
             ShapeKind::Rect => "RECT",
             ShapeKind::Ellipse => "ELLIPSE",
+            ShapeKind::Polygon => "POLYGON",
         }
     }
 }
@@ -120,6 +122,9 @@ pub struct ShapeItem {
     pub fill_color: [f32; 4],
     pub visible: bool,
     pub locked: bool,
+    /// Polygon vertices in page units (used when kind == Polygon).
+    #[serde(default)]
+    pub vertices: Vec<[f32; 2]>,
 }
 
 impl ShapeItem {
@@ -146,6 +151,7 @@ impl ShapeItem {
             fill_color: [1.0, 1.0, 1.0, 1.0],
             visible: true,
             locked: false,
+            vertices: Vec::new(),
         }
     }
 
@@ -954,6 +960,18 @@ impl Page {
                             ry = h * 0.5,
                             sw = shape.width.max(0.25),
                         ));
+                    }
+                    ShapeKind::Polygon => {
+                        if shape.vertices.len() >= 2 {
+                            let points: String = shape.vertices.iter()
+                                .map(|v| format!("{:.2},{:.2}", v[0], v[1]))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            svg.push_str(&format!(
+                                "<polygon points=\"{points}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{:.2}\"/>",
+                                shape.width.max(0.25),
+                            ));
+                        }
                     }
                 }
             }

@@ -49,6 +49,13 @@ pub fn tool_definitions() -> Value {
             "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"},
             "color": {"type": "array"}, "width": {"type": "number"}, "filled": {"type": "boolean"}, "fill": {"type": "array"}, "layer": {"type": "string"}
         })),
+        tool("fill_polygon", "Fill a polygon region (hair, costume details, filled shapes).", json!({
+            "points": {"type": "array", "description": "Array of [x, y] vertex pairs", "items": {"type": "array", "items": {"type": "number"}}},
+            "color": {"type": "array", "description": "Stroke RGBA 0..1", "items": {"type": "number"}},
+            "width": {"type": "number", "default": 2},
+            "fill": {"type": "array", "description": "Fill RGBA 0..1", "items": {"type": "number"}},
+            "layer": {"type": "string"}
+        })),
         tool("paint_stroke", "Paint pixels directly into a layer's backing bitmap (raster layer).", json!({
             "points": {"type": "array", "description": "Array of [x, y] pairs", "items": {"type": "array", "items": {"type": "number"}}},
             "color": {"type": "array", "description": "RGBA 0..1 or 0..255", "items": {"type": "number"}},
@@ -353,6 +360,37 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             shape.fill_color = arg_color(args, "fill", PAPER);
             push_shape(doc, shape, args);
             Ok(json!({ "ok": true }))
+        }
+
+        "fill_polygon" => {
+            let points = parse_points(args.get("points"))?;
+            if points.len() < 3 {
+                return Err(anyhow!("fill_polygon needs at least 3 points"));
+            }
+            let mut shape = ShapeItem::new(
+                "",
+                ShapeKind::Polygon,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                arg_color(args, "color", INK),
+                arg_f(args, "width", 2.0),
+            );
+            shape.filled = true;
+            shape.fill_color = arg_color(args, "fill", PAPER);
+            shape.vertices = points.iter().map(|p| [p.x, p.y]).collect();
+            // Compute bounding rect from vertices.
+            let min_x = shape.vertices.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
+            let min_y = shape.vertices.iter().map(|v| v[1]).fold(f32::INFINITY, f32::min);
+            let max_x = shape.vertices.iter().map(|v| v[0]).fold(f32::NEG_INFINITY, f32::max);
+            let max_y = shape.vertices.iter().map(|v| v[1]).fold(f32::NEG_INFINITY, f32::max);
+            shape.x1 = min_x;
+            shape.y1 = min_y;
+            shape.x2 = max_x;
+            shape.y2 = max_y;
+            push_shape(doc, shape, args);
+            Ok(json!({ "ok": true, "points": points.len() }))
         }
 
         "paint_stroke" => {

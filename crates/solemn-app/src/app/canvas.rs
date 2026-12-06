@@ -1050,6 +1050,33 @@ fn render_shape(
             let rect = Rect::from_two_pos(p1, p2);
             ui::draw_ellipse(painter, rect, fill, stroke);
         }
+        ShapeKind::Polygon => {
+            if shape.vertices.len() >= 3 {
+                let color = fill.unwrap_or_else(|| scaled_color(shape.color, layer_opacity));
+                // Triangulate fan from first vertex for fill.
+                let mut tris: Vec<[egui::Pos2; 3]> = Vec::new();
+                for i in 1..shape.vertices.len()-1 {
+                    let a = to_screen(origin, zoom, shape.vertices[0][0], shape.vertices[0][1]);
+                    let b = to_screen(origin, zoom, shape.vertices[i][0], shape.vertices[i][1]);
+                    let c = to_screen(origin, zoom, shape.vertices[i+1][0], shape.vertices[i+1][1]);
+                    tris.push([a, b, c]);
+                }
+                for tri in &tris {
+                    painter.add(egui::Shape::convex_polygon(
+                        tri.to_vec(),
+                        color,
+                        egui::Stroke::new(0.0, Color32::TRANSPARENT),
+                    ));
+                }
+                // Stroke outline.
+                let n = shape.vertices.len();
+                for i in 0..n {
+                    let a = to_screen(origin, zoom, shape.vertices[i][0], shape.vertices[i][1]);
+                    let b = to_screen(origin, zoom, shape.vertices[(i+1)%n][0], shape.vertices[(i+1)%n][1]);
+                    painter.line_segment([a, b], stroke);
+                }
+            }
+        }
     }
 }
 
