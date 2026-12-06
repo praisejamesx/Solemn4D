@@ -780,6 +780,61 @@ pub fn skeleton_strokes(
         ));
     }
 
+    // ── Hair highlight cuts ──
+    // Thin ink strokes cutting through the black hair clumps create the
+    // manga-style highlight effect. Drawn only on the ink pass.
+    let hair_highlight = detail.with_width((hr * 0.045).max(0.8));
+    // Left side clump highlights.
+    for offset in [0.0, 0.18, 0.32] {
+        let cx = j.head.x - hr * 0.35 + offset * hr * 0.25;
+        let cy = j.head.y + hr * (0.10 - offset * 0.15);
+        out.push(make_stroke(
+            &[
+                V2::new(cx - hr * 0.18, cy - hr * 0.05),
+                V2::new(cx - hr * 0.10, cy - hr * 0.25),
+            ],
+            hair_highlight,
+        ));
+        out.push(make_stroke(
+            &[
+                V2::new(cx - hr * 0.22, cy - hr * 0.15),
+                V2::new(cx - hr * 0.15, cy - hr * 0.35),
+            ],
+            hair_highlight,
+        ));
+    }
+    // Right side clump highlights.
+    for offset in [0.0, 0.18, 0.32] {
+        let cx = j.head.x + hr * 0.35 - offset * hr * 0.25;
+        let cy = j.head.y + hr * (0.10 - offset * 0.15);
+        out.push(make_stroke(
+            &[
+                V2::new(cx + hr * 0.18, cy - hr * 0.05),
+                V2::new(cx + hr * 0.10, cy - hr * 0.25),
+            ],
+            hair_highlight,
+        ));
+        out.push(make_stroke(
+            &[
+                V2::new(cx + hr * 0.22, cy - hr * 0.15),
+                V2::new(cx + hr * 0.15, cy - hr * 0.35),
+            ],
+            hair_highlight,
+        ));
+    }
+    // Top center clump highlights.
+    for offset in [-0.22, 0.0, 0.22] {
+        let cx = j.head.x + offset * hr * 0.30;
+        let cy = j.head.y - hr * 0.05;
+        out.push(make_stroke(
+            &[
+                V2::new(cx - hr * 0.08, cy - hr * 0.15),
+                V2::new(cx, cy - hr * 0.32),
+            ],
+            hair_highlight,
+        ));
+    }
+
     // Neck.
     let neck_w = hr * 0.38;
     out.push(make_stroke(
@@ -1160,6 +1215,77 @@ fn figure_flats_from(
     flat_stroke(&mut out, &[j.l_shoulder, j.r_shoulder], hr * 1.22, color);
     flat_stroke(&mut out, &[j.l_hip, j.r_hip], hr * 1.30, color);
     flat_stroke(&mut out, &[j.neck, j.chest], hr * 0.78, color);
+
+    // ── Hair: solid black clumps on the flats layer ──
+    // Manga hair reads as solid black shapes with highlight cuts.
+    // Base hair mass covering the top of the head.
+    flat_stroke(
+        &mut out,
+        &[
+            V2::new(j.head.x - hr * 0.75, j.head.y + hr * 0.05),
+            V2::new(j.head.x, j.head.y - hr * 0.05),
+            V2::new(j.head.x + hr * 0.75, j.head.y + hr * 0.05),
+        ],
+        hr * 0.55,
+        color,
+    );
+    // Hair clumps radiating from the crown — left side.
+    for offset in [0.0, 0.18, 0.32] {
+        let cx = j.head.x - hr * 0.35 + offset * hr * 0.25;
+        let cy = j.head.y + hr * (0.10 - offset * 0.15);
+        flat_stroke(
+            &mut out,
+            &[
+                V2::new(cx - hr * 0.12, cy + hr * 0.08),
+                V2::new(cx - hr * 0.35, cy - hr * 0.25),
+                V2::new(cx - hr * 0.25, cy - hr * 0.45),
+            ],
+            hr * 0.42,
+            color,
+        );
+    }
+    // Hair clumps — right side.
+    for offset in [0.0, 0.18, 0.32] {
+        let cx = j.head.x + hr * 0.35 - offset * hr * 0.25;
+        let cy = j.head.y + hr * (0.10 - offset * 0.15);
+        flat_stroke(
+            &mut out,
+            &[
+                V2::new(cx + hr * 0.12, cy + hr * 0.08),
+                V2::new(cx + hr * 0.35, cy - hr * 0.25),
+                V2::new(cx + hr * 0.25, cy - hr * 0.45),
+            ],
+            hr * 0.42,
+            color,
+        );
+    }
+    // Top center clump — spikes up.
+    for offset in [-0.22, 0.0, 0.22] {
+        let cx = j.head.x + offset * hr * 0.30;
+        let cy = j.head.y - hr * 0.05;
+        flat_stroke(
+            &mut out,
+            &[
+                V2::new(cx - hr * 0.10, cy + hr * 0.10),
+                V2::new(cx, cy - hr * 0.35),
+                V2::new(cx + hr * 0.12, cy + hr * 0.05),
+            ],
+            hr * 0.48,
+            color,
+        );
+    }
+    // Back hair mass — covers the back of the head/neck.
+    flat_stroke(
+        &mut out,
+        &[
+            V2::new(j.head.x - hr * 0.70, j.head.y + hr * 0.15),
+            V2::new(j.head.x - hr * 0.55, j.head.y + hr * 0.55),
+            V2::new(j.head.x + hr * 0.55, j.head.y + hr * 0.55),
+            V2::new(j.head.x + hr * 0.70, j.head.y + hr * 0.15),
+        ],
+        hr * 0.60,
+        color,
+    );
 
     // Arms, hands.
     for (s, e, w) in [
