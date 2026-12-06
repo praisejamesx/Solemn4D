@@ -402,7 +402,7 @@ pub struct Joints {
 }
 
 impl Joints {
-    fn resolve(&self) -> ResolvedJoints {
+    pub fn resolve(&self) -> ResolvedJoints {
         let head = self.head.map(V2::from).unwrap_or(V2::new(0.0, 0.0));
         let neck = self.neck.map(V2::from).unwrap_or(V2::new(head.x, head.y + 18.0));
         let chest = self.chest.map(V2::from).unwrap_or(V2::new(neck.x, neck.y + 34.0));
@@ -569,6 +569,27 @@ pub fn pose_joints(pose: &str, x: f32, y: f32, height: f32) -> (Joints, f32) {
                 (0.125, 0.930),
             ],
             0.060,
+        ),
+        "stance" | "hero" => (
+            [
+                (0.00, 0.080),
+                (0.00, 0.160),
+                (0.005, 0.250),
+                (0.00, 0.500),
+                (-0.135, 0.215),
+                (0.135, 0.215),
+                (-0.235, 0.345),
+                (0.235, 0.340),
+                (-0.095, 0.470),
+                (0.095, 0.465),
+                (-0.070, 0.500),
+                (0.070, 0.500),
+                (-0.095, 0.720),
+                (0.100, 0.720),
+                (-0.105, 0.950),
+                (0.110, 0.950),
+            ],
+            0.075,
         ),
         "portrait" => (
             [

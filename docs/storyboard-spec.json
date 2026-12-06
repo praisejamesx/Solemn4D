@@ -1,0 +1,156 @@
+{
+  "pages": [
+    {
+      "title": "THE CARTOGRAPHER",
+      "page_no": 3,
+      "layout": {
+        "Rows": [
+          { "weight": 0.44, "cols": [1.0] },
+          { "weight": 0.30, "cols": [1.05, 0.95] },
+          { "weight": 0.26, "cols": [1.0] }
+        ]
+      },
+      "panels": [
+        {
+          "bg": {
+            "sun": {
+              "cx": 0.66,
+              "cy": 0.46,
+              "r": 0.30,
+              "rim": [0.80, 0.14, 0.14, 1.0],
+              "core": [0.57, 0.055, 0.06, 1.0],
+              "hatch": true
+            },
+            "horizon": {
+              "y": 0.80,
+              "ground": [0.055, 0.06, 0.075, 1.0],
+              "line": [0.80, 0.14, 0.14, 1.0]
+            },
+            "city": {
+              "color": [0.055, 0.06, 0.075, 1.0],
+              "window": [0.80, 0.14, 0.14, 1.0],
+              "count": 13,
+              "min_h": 0.10,
+              "max_h": 0.34,
+              "windows": 2
+            },
+            "ground_hatch": true
+          },
+          "actors": [
+            { "pose": "stance", "anchor": [0.50, 0.97], "height": 0.50 }
+          ],
+          "bubbles": [
+            {
+              "kind": "Caption",
+              "text": "THE CITY ENDS HERE. THE MAP DOESN'T.",
+              "anchor": [0.05, 0.05],
+              "width": 0.44
+            }
+          ],
+          "sfx": []
+        },
+        {
+          "bg": {
+            "grid": {
+              "spacing": 0.10,
+              "color": [0.56, 0.55, 0.52, 0.30],
+              "width": 1.0
+            }
+          },
+          "actors": [
+            {
+              "pose": "portrait",
+              "bust": true,
+              "anchor": [0.38, 0.34],
+              "height": 0.58,
+              "look": {
+                "coat": "Long",
+                "hair": "Long",
+                "visor": false,
+                "scarf": true,
+                "accent": [0.80, 0.14, 0.14, 1.0]
+              }
+            }
+          ],
+          "bubbles": [
+            {
+              "kind": "Round",
+              "text": "Then we draw a new one.",
+              "anchor": [0.76, 0.20],
+              "width": 0.42,
+              "tail": [0.46, 0.42]
+            }
+          ],
+          "sfx": []
+        },
+        {
+          "bg": {
+            "speed": {
+              "cx": 0.46,
+              "cy": 0.58,
+              "inner": 0.18,
+              "count": 70,
+              "color": [0.80, 0.14, 0.14, 1.0],
+              "width": 2.2
+            }
+          },
+          "actors": [
+            {
+              "pose": "run",
+              "anchor": [0.46, 0.98],
+              "height": 0.72,
+              "look": {
+                "coat": "Long",
+                "hair": "Spiky",
+                "visor": true,
+                "scarf": true
+              }
+            }
+          ],
+          "bubbles": [],
+          "sfx": []
+        },
+        {
+          "bg": {
+            "grid": {
+              "spacing": 0.12,
+              "color": [0.56, 0.55, 0.52, 0.25],
+              "width": 1.0
+            }
+          },
+          "actors": [
+            {
+              "pose": "stance",
+              "anchor": [0.48, 0.98],
+              "height": 0.80,
+              "look": {
+                "coat": "Cape",
+                "hair": "Long",
+                "visor": false,
+                "scarf": false,
+                "eye": [0.80, 0.14, 0.14, 1.0]
+              }
+            }
+          ],
+          "bubbles": [
+            {
+              "kind": "Shout",
+              "text": "YOU'RE LATE.",
+              "anchor": [0.34, 0.20],
+              "width": 0.50,
+              "tail": [0.48, 0.42]
+            }
+          ],
+          "sfx": [
+            {
+              "text": "KRAK",
+              "anchor": [0.80, 0.34],
+              "size": 130,
+              "color": [0.80, 0.14, 0.14, 1.0]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

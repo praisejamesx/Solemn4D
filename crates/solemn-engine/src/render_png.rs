@@ -72,8 +72,8 @@ pub fn render_page(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
             if let Some((_tx, _ty, _tw, _th)) = font.draw_text(
                 &mut img,
                 &text.text,
-                text.x,
-                text.y,
+                text.x * scale,
+                text.y * scale,
                 size,
                 text.color,
                 layer.blend_mode,
@@ -91,16 +91,7 @@ pub fn render_page(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
     // bubbles & lettering
     for bubble in &page.bubbles {
         if !bubble.visible { continue; }
-        match bubble.shape {
-            BubbleShape::Rect => {
-                draw_rect(&mut img, page, bubble.x, bubble.y, bubble.width, bubble.height, scale,
-                    bubble.fill_color, bubble.border_color, 1.5, BlendMode::Normal, 1.0);
-            }
-            _ => {
-                draw_ellipse(&mut img, page, bubble.x, bubble.y, bubble.width, bubble.height, scale,
-                    bubble.fill_color, bubble.border_color, 1.5, BlendMode::Normal, 1.0);
-            }
-        }
+        draw_bubble(&mut img, page, bubble, font, scale);
     }
 
     // screentones (halftone patterns)
@@ -109,16 +100,164 @@ pub fn render_page(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
         draw_screentone(&mut img, page, tone, scale);
     }
 
-    // sound effects (colored box placeholder)
+    // sound effects (display lettering)
     for sfx in &page.sound_effects {
         if !sfx.visible { continue; }
-        let size = (28.0 * sfx.scale * scale).max(8.0);
-        draw_rect(&mut img, page, sfx.x, sfx.y - size * 0.5, size, size, scale,
-            sfx.color, sfx.color, 0.0, BlendMode::Normal, 1.0);
+        draw_sfx(&mut img, page, sfx, font, scale);
     }
 
     img
 }
+
+fn draw_bubble(
+    img: &mut RgbaImage,
+    page: &Page,
+    bubble: &crate::comic::Bubble,
+    font: &FontContext,
+    scale: f32,
+) {
+    let border = if bubble.shape == BubbleShape::Shout { 2.6 } else { 2.0 };
+    // Tail first, so the body hides its base and it reads as attached.
+    if bubble.shape != BubbleShape::Rect {
+        let bx = bubble.x + bubble.width * 0.5;
+        let by = bubble.y + bubble.height * 0.5;
+        let dx = bubble.tail_x - bx;
+        let dy = bubble.tail_y - by;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let ux = dx / len;
+        let uy = dy / len;
+        // Point on the ellipse edge in the tail direction.
+        let rx = bubble.width * 0.5;
+        let ry = bubble.height * 0.5;
+        let t = 1.0 / ((ux / rx).powi(2) + (uy / ry).powi(2)).sqrt();
+        let ex = bx + ux * t;
+        let ey = by + uy * t;
+        let spread = (bubble.width.min(bubble.height) * 0.30).max(7.0);
+        let px = -uy * spread;
+        let py = ux * spread;
+        let tri = vec![
+            [ex + px, ey + py],
+            [bubble.tail_x, bubble.tail_y],
+            [ex - px, ey - py],
+        ];
+        let fill = Rgba([
+            (bubble.fill_color[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (bubble.fill_color[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (bubble.fill_color[2].clamp(0.0, 1.0) * 255.0) as u8,
+            (bubble.fill_color[3].clamp(0.0, 1.0) * 255.0) as u8,
+        ]);
+        rasterize_polygon(img, &tri, 0.0, 0.0, scale, fill, BlendMode::Normal, 1.0);
+        draw_line(
+            img, page, tri[0][0], tri[0][1], tri[1][0], tri[1][1], scale,
+            bubble.border_color, border, 255, BlendMode::Normal,
+        );
+        draw_line(
+            img, page, tri[1][0], tri[1][1], tri[2][0], tri[2][1], scale,
+            bubble.border_color, border, 255, BlendMode::Normal,
+        );
+    }
+
+    match bubble.shape {
+        BubbleShape::Rect => {
+            draw_rect(img, page, bubble.x, bubble.y, bubble.width, bubble.height, scale,
+                bubble.fill_color, bubble.border_color, 1.5, BlendMode::Normal, 1.0);
+        }
+        BubbleShape::Shout => {
+            let cx = bubble.x + bubble.width * 0.5;
+            let cy = bubble.y + bubble.height * 0.5;
+            let rx = bubble.width * 0.5;
+            let ry = bubble.height * 0.5;
+            let n = 20usize;
+            let mut pts = Vec::with_capacity(n);
+            for i in 0..n {
+                let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                let outer = if i % 2 == 0 { 1.04 } else { 0.80 };
+                let j = 0.03 * (i as f32 * 1.7).sin();
+                let r = outer + j;
+                pts.push([cx + a.cos() * rx * r, cy + a.sin() * ry * r]);
+            }
+            let fill = Rgba([
+                (bubble.fill_color[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (bubble.fill_color[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (bubble.fill_color[2].clamp(0.0, 1.0) * 255.0) as u8,
+                (bubble.fill_color[3].clamp(0.0, 1.0) * 255.0) as u8,
+            ]);
+            rasterize_polygon(img, &pts, 0.0, 0.0, scale, fill, BlendMode::Normal, 1.0);
+            for i in 0..n {
+                let a = pts[i];
+                let b = pts[(i + 1) % n];
+                draw_line(img, page, a[0], a[1], b[0], b[1], scale,
+                    bubble.border_color, 2.4, 255, BlendMode::Normal);
+            }
+        }
+        _ => {
+            draw_ellipse(img, page, bubble.x, bubble.y, bubble.width, bubble.height, scale,
+                bubble.fill_color, bubble.border_color, border, BlendMode::Normal, 1.0);
+        }
+    }
+
+    // Lettering.
+    if bubble.text.trim().is_empty() {
+        return;
+    }
+    let pad = (bubble.text_size * 0.60).max(4.0);
+    let px = bubble.text_size.max(6.0) * scale;
+    let cx = (bubble.x + bubble.width * 0.5) * scale;
+    let top = bubble.y * scale + pad * scale;
+    let max_w = (bubble.width - pad * 2.0) * scale;
+    if bubble.shape == BubbleShape::Rect {
+        font.draw_wrapped_left(
+            img, &bubble.text, (bubble.x + pad) * scale, top, px, max_w,
+            bubble.text_color, BlendMode::Normal, 1.0,
+        );
+    } else {
+        font.draw_wrapped_centered(
+            img, &bubble.text, cx, top, px, max_w,
+            bubble.text_color, BlendMode::Normal, 1.0,
+        );
+    }
+}
+
+fn draw_sfx(
+    img: &mut RgbaImage,
+    page: &Page,
+    sfx: &crate::comic::SoundEffect,
+    font: &FontContext,
+    scale: f32,
+) {
+    let px = (26.0 * sfx.scale * scale).max(10.0);
+    let w = font.measure_display(&sfx.text, px);
+    let cx = sfx.x * scale;
+    let cy = sfx.y * scale;
+    let left = cx - w * 0.5;
+    let baseline = cy + px * 0.35;
+    // Ink outline for punch, then the fill colour on top.
+    let o = (px * 0.055).max(1.0);
+    let ink = [0.055, 0.06, 0.075, 1.0];
+    for (dx, dy) in [
+        (-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0),
+        (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7),
+    ] {
+        font.draw_display_text(
+            img, &sfx.text, left + dx * o, baseline + dy * o, px, ink,
+            BlendMode::Normal, 1.0,
+        );
+    }
+    font.draw_display_text(
+        img, &sfx.text, left, baseline, px, sfx.color, BlendMode::Normal, 1.0,
+    );
+}
+
+/// Render at `scale` with 2x supersampling, then downsample for clean
+/// anti-aliased edges on raster shapes and lettering.
+pub fn render_page_aa(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
+    let ss = (scale * 2.0).max(1.0);
+    let big = render_page(page, font, ss);
+    let w = (page.width * scale).round().max(1.0) as u32;
+    let h = (page.height * scale).round().max(1.0) as u32;
+    image::imageops::resize(&big, w, h, image::imageops::FilterType::Triangle)
+}
+
 
 /// Render a halftone screentone pattern over a rectangular area.
 /// Uses rotated dot grid: dots at angle, size varies with density.
@@ -357,10 +496,14 @@ fn draw_ellipse(img: &mut RgbaImage, _page: &Page, x: f32, y: f32, w: f32, h: f3
     let b = (border * scale).round() as i32;
     let rx_i = rx as i32; let ry_i = ry as i32;
     let cx_i = cx as i32; let cy_i = cy as i32;
+    let rxf = rx_i as f64;
+    let ryf = ry_i as f64;
+    let rr = rxf * rxf * ryf * ryf;
     for dy in -ry_i..=ry_i {
         for dx in -rx_i..=rx_i {
-            let dd = (dx * dx * ry_i * ry_i + dy * dy * rx_i * rx_i) as f64;
-            let rr = (rx_i * rx_i * ry_i * ry_i) as f64;
+            let dxf = dx as f64;
+            let dyf = dy as f64;
+            let dd = dxf * dxf * ryf * ryf + dyf * dyf * rxf * rxf;
             let on_edge = b > 0 && dd > rr && dd <= (rr + (rx_i.max(ry_i) as f64) * 2.0);
             if dd <= rr || on_edge {
                 let xx = cx_i + dx; let yy = cy_i + dy;
@@ -440,6 +583,13 @@ impl Page {
     pub fn export_png(&self, path: &str, scale: f32) -> anyhow::Result<()> {
         let font = crate::font::FontContext::new();
         let img = render_page(self, &font, scale);
+        img.save(path).map_err(|e| anyhow::anyhow!("png save {path}: {e}"))
+    }
+
+    /// Export an anti-aliased PNG (2x supersampled then downscaled).
+    pub fn export_png_aa(&self, path: &str, scale: f32) -> anyhow::Result<()> {
+        let font = crate::font::FontContext::new();
+        let img = render_page_aa(self, &font, scale);
         img.save(path).map_err(|e| anyhow::anyhow!("png save {path}: {e}"))
     }
 }

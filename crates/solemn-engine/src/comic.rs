@@ -285,6 +285,9 @@ pub struct Bubble {
     pub border_color: [f32; 4],
     pub fill_color: [f32; 4],
     pub text_color: [f32; 4],
+    /// Lettering size in page units.
+    #[serde(default = "default_bubble_text")]
+    pub text_size: f32,
     pub gradient: Gradient,
     pub transform: Transform,
     pub visible: bool,
@@ -306,6 +309,7 @@ impl Bubble {
             border_color: INK,
             fill_color: PAPER,
             text_color: INK,
+            text_size: default_bubble_text(),
             gradient: Gradient::None,
             transform: Transform::new(0.0, 0.0),
             visible: true,
@@ -316,6 +320,10 @@ impl Bubble {
     pub fn rect(&self) -> (f32, f32, f32, f32) {
         (self.x, self.y, self.width.max(1.0), self.height.max(1.0))
     }
+}
+
+fn default_bubble_text() -> f32 {
+    24.0
 }
 
 // ────────────────────────────────────────────────────────────────────

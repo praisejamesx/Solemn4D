@@ -13,6 +13,7 @@ use crate::comic::{
     ShapeKind, Screentone, TextItem, Transform, INK, PAPER, RED,
 };
 use crate::document::{AgentStroke, Document};
+use crate::font::FontContext;
 use crate::stroke::{BrushType, Point, Stroke};
 use crate::{smooth, vectorize};
 
@@ -36,6 +37,15 @@ pub fn tool_definitions() -> Value {
             "layer": {"type": "string", "description": "Existing layer id or a new layer name"},
             "clear": {"type": "boolean", "description": "Clear the target layer before compiling"}
         })),
+        tool("compile_storyboard", "Page-level drawing compiler. Author comic pages as semantic data (layout, panels, actors, poses, backgrounds, balloons, SFX); the engine generates the editable artwork and returns rendered PNGs plus a structural critique. This is the primary tool for writing comics, not for placing hand-made art.", json!({
+            "spec": {"type": "object", "description": "Storyboard spec. Call storyboard_schema first for the exact shape and vocabulary."},
+            "file": {"type": "string", "description": "Path to a JSON spec file; used when `spec` is omitted"},
+            "page": {"type": "number", "default": 1, "description": "1-based page to load into the live editor"},
+            "render": {"type": "boolean", "default": true, "description": "Render every page to PNG"},
+            "path": {"type": "string", "default": "export/storyboard", "description": "PNG prefix; pages are written as <path>-p1.png, <path>-p2.png, ..."},
+            "scale": {"type": "number", "default": 1}
+        })),
+        tool("storyboard_schema", "Return the storyboard spec schema, vocabulary and a minimal example. Call this before authoring a spec so the JSON deserializes on the first try.", json!({})),
         tool("draw_line", "Draw a straight line.", json!({
             "x1": {"type": "number"}, "y1": {"type": "number"},
             "x2": {"type": "number"}, "y2": {"type": "number"},
@@ -308,9 +318,74 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             }
         }
 
+        "compile_storyboard" => {
+            let font = FontContext::new();
+            let spec = match args.get("spec") {
+                Some(v) if !v.is_null() => v.clone(),
+                _ => {
+                    let file = arg_str(args, "file", "");
+                    if file.is_empty() {
+                        return Err(anyhow!("compile_storyboard needs `spec` or `file`"));
+                    }
+                    let text = std::fs::read_to_string(&file)?;
+                    serde_json::from_str(&text)
+                        .map_err(|e| anyhow!("invalid storyboard JSON in {file}: {e}"))?
+                }
+            };
+            let board: crate::storyboard::Storyboard = serde_json::from_value(spec)
+                .map_err(|e| anyhow!("invalid storyboard spec: {e}"))?;
+            let pages = board.compile(&font);
+            if pages.is_empty() {
+                return Err(anyhow!("storyboard produced no pages"));
+            }
+            let requested = args
+                .get("page")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1) as usize;
+            let active = (requested - 1).min(pages.len() - 1);
+            doc.begin_undo();
+            doc.page = pages[active].clone();
+            doc.name = board
+                .pages
+                .get(active)
+                .map(|p| p.title.clone())
+                .unwrap_or_else(|| "STORYBOARD".to_string());
+
+            let mut images = Vec::new();
+            if args.get("render").and_then(|v| v.as_bool()).unwrap_or(true) {
+                let base = arg_str(args, "path", "export/storyboard");
+                if let Some(parent) = std::path::Path::new(&base).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                let scale = arg_f(args, "scale", 1.0).max(0.5);
+                for (i, page) in pages.iter().enumerate() {
+                    let path = format!("{base}-p{}.png", i + 1);
+                    page.export_png_aa(&path, scale)?;
+                    images.push(json!({ "page": i + 1, "path": path }));
+                }
+            }
+
+            let report = board.report(&pages, &font);
+            Ok(json!({
+                "pages": pages.len(),
+                "active_page": active + 1,
+                "panels": doc.page.panels.len(),
+                "bubbles": doc.page.bubbles.len(),
+                "sfx": doc.page.sound_effects.len(),
+                "images": images,
+                "report": report
+            }))
+        }
+
+        "storyboard_schema" => Ok(storyboard_schema()),
+
         "draw_line" => {
             let x1 = arg_f(args, "x1", 0.0);
             let y1 = arg_f(args, "y1", 0.0);
+
             let x2 = arg_f(args, "x2", 100.0);
             let y2 = arg_f(args, "y2", 100.0);
             let color = arg_color(args, "color", INK);
@@ -1258,6 +1333,101 @@ pub fn scene_json(doc: &Document) -> Value {
 // ────────────────────────────────────────────────────────────────────
 // Helpers
 // ────────────────────────────────────────────────────────────────────
+
+/// The model-facing ontology for the page compiler. Kept as data so an agent
+/// can author a valid spec without reading the Rust source.
+fn storyboard_schema() -> Value {
+    json!({
+        "about": "Semantic comic page spec. The engine compiles this data into editable vector pages; nothing is hand-placed. All coordinates inside a panel are 0..1 relative to that panel. Colors are [r,g,b,a] in 0..1. Every field except `pages` has a default.",
+        "poses": {
+            "stand": "relaxed three-quarter standing figure",
+            "stance": "heroic hands-on-hips silhouette",
+            "run": "running, arms and legs opposed",
+            "swing": "attack / swing with torso twist",
+            "landing": "crouched landing",
+            "portrait": "front-facing upper body for close-ups"
+        },
+        "storyboard": {
+            "width": "page width, default 1080",
+            "height": "page height, default 1560",
+            "margin": "paper margin, default 34",
+            "gutter": "space between panels, default 20",
+            "header_h": "header strip height, default 52",
+            "bubble_size": "dialogue font size, default 26",
+            "caption_size": "caption font size, default 18",
+            "pages": "array of page specs (required)"
+        },
+        "page": {
+            "title": "header title",
+            "page_no": "printed page number",
+            "layout": "{\"Rows\":[{\"weight\":1.0,\"cols\":[1.0]}]} for grids, or {\"Custom\":[{\"x\":0,\"y\":0,\"w\":500,\"h\":400}]} for absolute panel rects",
+            "panels": "array of panel specs, in reading order; each row fills left-to-right, top-to-bottom"
+        },
+        "panel": {
+            "bg": "background spec (see bg)",
+            "actors": "array of actor specs",
+            "bubbles": "array of balloon specs",
+            "sfx": "array of sound-effect specs",
+            "border": "panel border width, default 4"
+        },
+        "bg": {
+            "paper": "fill color, default paper white",
+            "sun": "{\"cx\":0.66,\"cy\":0.44,\"r\":0.30,\"rim\":[0.80,0.14,0.14,1],\"core\":[0.57,0.055,0.06,1],\"hatch\":true}",
+            "horizon": "{\"y\":0.80,\"ground\":[0.055,0.06,0.075,1],\"line\":[0.80,0.14,0.14,1]}",
+            "city": "{\"color\":[0.055,0.06,0.075,1],\"window\":[0.80,0.14,0.14,1],\"count\":13,\"min_h\":0.10,\"max_h\":0.34,\"windows\":2} (heights are fractions of panel height)",
+            "speed": "{\"cx\":0.5,\"cy\":0.5,\"inner\":0.16,\"count\":64,\"color\":[0.80,0.14,0.14,1],\"width\":2.2} radial speed lines",
+            "grid": "{\"spacing\":0.08,\"color\":[0.56,0.55,0.52,0.35],\"width\":1.0} editorial grid",
+            "rain": "[r,g,b,a] diagonal rain hatching",
+            "ground_hatch": "boolean; hatch the ground plane below the horizon"
+        },
+        "actor": {
+            "pose": "one of poses above, default \"stand\"",
+            "look": "appearance spec (see look); omit for the default hero",
+            "anchor": "full figure: [centre x, ground y]; bust: [head centre x, head centre y]. Default [0.5,0.95]",
+            "height": "full figure: fraction of panel height; bust: head diameter as a fraction of panel height. Default 0.7",
+            "flip": "mirror horizontally, default false",
+            "bust": "true for a head-and-shoulders close-up, default false"
+        },
+        "look": {
+            "body": "silhouette / clothing ink color, default near-black",
+            "accent": "cape / scarf / trim color, default red",
+            "eye": "visor or eye color, default paper",
+            "coat": "\"None\" | \"Jacket\" | \"Long\" | \"Cape\"",
+            "hair": "\"None\" | \"Spiky\" | \"Long\"",
+            "visor": "boolean; draw a colored visor band",
+            "scarf": "boolean",
+            "rim": "boolean; draw a paper rim light",
+            "shadow": "boolean; draw the contact shadow",
+            "limb_scale": "limb thickness as a fraction of figure height, default 0.048"
+        },
+        "bubble": {
+            "kind": "\"Round\" | \"Shout\" | \"Thought\" | \"Caption\"",
+            "text": "lettering content",
+            "anchor": "bubble centre, or caption top-left, in panel-relative coords",
+            "width": "max width as a fraction of panel width; 0 = auto",
+            "tail": "[x,y] panel-relative speaker target for Round/Shout/Thought; null for Caption"
+        },
+        "sfx": {
+            "text": "sound effect, e.g. KRAK",
+            "anchor": "[x,y] centre in panel-relative coords",
+            "size": "letter height in page units, default 120",
+            "color": "RGBA, default red"
+        },
+        "minimal_example": {
+            "pages": [{
+                "title": "THE SIGNAL",
+                "page_no": 1,
+                "layout": {"Rows": [{"weight": 1.0, "cols": [1.0]}]},
+                "panels": [{
+                    "bg": {"sun": {"cx": 0.64, "cy": 0.42, "r": 0.30, "rim": [0.80,0.14,0.14,1], "core": [0.57,0.055,0.06,1], "hatch": true}},
+                    "actors": [{"pose": "stance", "anchor": [0.50, 0.96], "height": 0.62}],
+                    "bubbles": [{"kind": "Caption", "text": "THE CITY WAS QUIET.", "anchor": [0.06, 0.06], "width": 0.36}],
+                    "sfx": []
+                }]
+            }]
+        }
+    })
+}
 
 fn arg_f(args: &Value, key: &str, default: f32) -> f32 {
     args.get(key)
