@@ -1,4 +1,5 @@
 mod app;
+#[allow(dead_code)]
 mod demo;
 mod icons;
 mod theme;

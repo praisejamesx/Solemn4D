@@ -19,7 +19,7 @@
               "r": 0.30,
               "rim": [0.80, 0.14, 0.14, 1.0],
               "core": [0.57, 0.055, 0.06, 1.0],
-              "hatch": true
+              "hatch": false
             },
             "horizon": {
               "y": 0.80,
@@ -34,7 +34,7 @@
               "max_h": 0.34,
               "windows": 2
             },
-            "ground_hatch": true
+            "ground_hatch": false
           },
           "actors": [
             { "pose": "stance", "anchor": [0.50, 0.97], "height": 0.50 }
@@ -84,16 +84,7 @@
           "sfx": []
         },
         {
-          "bg": {
-            "speed": {
-              "cx": 0.46,
-              "cy": 0.58,
-              "inner": 0.18,
-              "count": 70,
-              "color": [0.80, 0.14, 0.14, 1.0],
-              "width": 2.2
-            }
-          },
+          "bg": {},
           "actors": [
             {
               "pose": "run",

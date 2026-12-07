@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "solemn4d": {
+      "type": "local",
+      "command": ["node", "scripts/solemn4d-mcp.mjs"],
+      "cwd": ".",
+      "environment": {
+        "SOLEMN4D_MCP_URL": "http://127.0.0.1:7331/mcp"
+      },
+      "timeout": 20000,
+      "enabled": true
+    }
+  }
+}

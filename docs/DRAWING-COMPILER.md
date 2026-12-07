@@ -61,17 +61,36 @@ writes the drawing.
 
 ### Watching it draw
 
-- **RUN SHOWCASE** builds the six-panel kernel demo, then replays it: committed art is
-  hidden and the canvas re-draws every shape and stroke in document order.
-- **WATCH DRAW** replays the current page the same way — shapes fade in, strokes reveal
-  along their paths with the agent cursor and red bloom.
+- Startup art is `docs/storyboard-spec.json` compiled through the same
+  `compile_storyboard` path an agent uses. The old hand-coded kernel demo is a fixture
+  only; it is no longer the product showcase.
+- **RUN SHOWCASE** reloads that spec-driven page and replays it: committed art is hidden
+  and the canvas re-draws every shape and stroke in document order.
+- **WATCH DRAW** replays the current page the same way — shapes fade in and strokes
+  reveal along their paths with one agent cursor.
 - An external MCP agent can draw live without the showcase: `agent_begin_session`, then
   `agent_draw_stroke` with `commit:false` for each stroke, then `agent_end_session`.
   The canvas animates the batch and commits it at the end.
 - A successful `compile_storyboard` call starts the same replay automatically, so an
   agent-authored page assembles on the board instead of snapping in fully formed.
-- The in-app natural-language prompt box is not built yet; today the prompt lives in the
-  MCP client (Claude, etc.) and the app is the watchable board.
+
+### The embedded terminal
+
+The **TERM** tab is a real PTY (ConPTY on Windows), not a fake log. It starts a shell in
+the workspace and can relaunch directly into `opencode`.
+
+1. Click **WIRE MCP** once. This writes `opencode.json` for the current workspace with
+   the live server port.
+2. Click **OPENCODE** (or run `opencode` in the shell). The terminal forwards keyboard
+   input, paste, resize and ANSI colour; the app keeps repainting while the TUI runs.
+3. Prompt the agent to use `storyboard_schema` then `compile_storyboard`. The compiled
+   page loads into the editor and auto-replays on the canvas beside the terminal.
+
+opencode's remote MCP transport expects an SSE handshake that the tiny in-process Rust
+server does not implement, so `scripts/solemn4d-mcp.mjs` is a stdio ↔ HTTP bridge. The
+project `opencode.json` launches it with Node and points it at the app's `/mcp` endpoint;
+`WIRE MCP` writes an absolute path when the bridge is present. Use **INK/PAPER** to flip
+the terminal surface for dark or light TUIs.
 
 ---
 
@@ -281,8 +300,12 @@ Pose library, expression library, background plates, style presets, prop bundles
 by tag; procedural fallback when nothing matches. (Finite means, infinite output.)
 
 ### 3.6 In-app agent console
-- Dockable **terminal tab** (chat + streaming tool log + timings), same engine via MCP.
-- See every op, pause/edit, branch; the human and the agent share one canvas and one log.
+- Built: dockable **TERM** tab backed by a real ConPTY. Run `opencode` or a shell beside
+  the canvas; input, paste, resize, ANSI colour and TUI redraws all work.
+- `WIRE MCP` + `scripts/solemn4d-mcp.mjs` connect opencode's local stdio transport to the
+  app's `/mcp` endpoint, so the agent's `compile_storyboard` call lands on the same board.
+- The AGENT tab keeps the MCP endpoint, live log and replay controls; the human and the
+  agent share one canvas and one history.
 
 ---
 

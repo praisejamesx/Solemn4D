@@ -677,9 +677,23 @@ pub fn right_panel(app: &mut SolemnApp, ctx: &egui::Context) {
     if !app.show_inspector {
         return;
     }
-    egui::SidePanel::right("inspector")
-        .exact_width(theme::INSPECTOR_WIDTH)
-        .resizable(false)
+    let terminal = app.right_tab == RightTab::Terminal;
+    // Separate persisted width for the terminal: the narrow inspector width
+    // would make an 80-column TUI unusable.
+    let panel_id = if terminal { "inspector_terminal" } else { "inspector" };
+    let mut panel = egui::SidePanel::right(panel_id);
+    panel = if terminal {
+        panel
+            .resizable(true)
+            .default_width(500.0)
+            .min_width(360.0)
+            .max_width((ctx.screen_rect().width() * 0.68).max(360.0))
+    } else {
+        panel
+            .exact_width(theme::INSPECTOR_WIDTH)
+            .resizable(false)
+    };
+    panel
         .frame(
             egui::Frame::none()
                 .fill(theme::SURFACE)
@@ -701,18 +715,21 @@ pub fn right_panel(app: &mut SolemnApp, ctx: &egui::Context) {
             );
 
             // Tab strip: icon + micro label, active gets a red datum bar.
+            let tabs = [
+                (RightTab::Layers, Icon::Layers, "LAYERS", "Layers"),
+                (RightTab::Panels, Icon::Panel, "PANELS", "Panel layout"),
+                (RightTab::Bubbles, Icon::Bubble, "BALLOON", "Speech balloons"),
+                (RightTab::Sfx, Icon::Burst, "SFX", "Sound effects"),
+                (RightTab::Text, Icon::Text, "TYPE", "Lettering"),
+                (RightTab::Ai, Icon::Spark, "AGENT", "AI / MCP"),
+                (RightTab::Terminal, Icon::Terminal, "TERM", "Terminal / agent CLI"),
+            ];
+            let tab_w = (rect.width() - 4.0) / tabs.len() as f32;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                for (tab, icon, label, tip) in [
-                    (RightTab::Layers, Icon::Layers, "LAYERS", "Layers"),
-                    (RightTab::Panels, Icon::Panel, "PANELS", "Panel layout"),
-                    (RightTab::Bubbles, Icon::Bubble, "BALLOON", "Speech balloons"),
-                    (RightTab::Sfx, Icon::Burst, "SFX", "Sound effects"),
-                    (RightTab::Text, Icon::Text, "TYPE", "Lettering"),
-                    (RightTab::Ai, Icon::Spark, "AGENT", "AI / MCP"),
-                ] {
+                for (tab, icon, label, tip) in tabs {
                     let active = app.right_tab == tab;
-                    let w = (rect.width() - 4.0) / 6.0;
+                    let w = tab_w;
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
                     let hot = resp.hovered();
                     if active {
@@ -757,15 +774,20 @@ pub fn right_panel(app: &mut SolemnApp, ctx: &egui::Context) {
             theme::hline(ui.painter(), ui.available_rect_before_wrap(), ui.cursor().top(), theme::HAIR);
             ui.add_space(4.0);
 
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| match app.right_tab {
-                    RightTab::Layers => app.layer_inspector(ui),
-                    RightTab::Panels => app.panel_inspector(ui),
-                    RightTab::Bubbles => app.bubble_inspector(ui),
-                    RightTab::Sfx => app.sfx_inspector(ui),
-                    RightTab::Text => app.text_inspector(ui),
-                    RightTab::Ai => app.ai_inspector(ui),
-                });
+            if terminal {
+                app.terminal_panel(ui);
+            } else {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match app.right_tab {
+                        RightTab::Layers => app.layer_inspector(ui),
+                        RightTab::Panels => app.panel_inspector(ui),
+                        RightTab::Bubbles => app.bubble_inspector(ui),
+                        RightTab::Sfx => app.sfx_inspector(ui),
+                        RightTab::Text => app.text_inspector(ui),
+                        RightTab::Ai => app.ai_inspector(ui),
+                        RightTab::Terminal => {}
+                    });
+            }
         });
 }

@@ -65,7 +65,14 @@ pub fn spawn(addr: &str, sender: Sender<Job>, wake: Wake) -> std::io::Result<Ser
         while thread_flag.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let _ = handle_connection(stream, &sender, &wake);
+                    // One slow or probing connection (an SSE GET, a client that
+                    // opened a socket and stalled) must not block every other
+                    // request. MCP clients often open more than one connection.
+                    let sender = sender.clone();
+                    let wake = wake.clone();
+                    thread::spawn(move || {
+                        let _ = handle_connection(stream, &sender, &wake);
+                    });
                 }
                 Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(40));

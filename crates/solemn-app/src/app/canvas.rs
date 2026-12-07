@@ -17,10 +17,20 @@ impl SolemnApp {
                 let (response, painter) =
                     ui.allocate_painter(available, egui::Sense::click_and_drag());
                 let rect = response.rect;
+                let old_canvas_size = self.canvas_rect.size();
                 self.canvas_rect = rect;
 
                 if !self.centered {
                     self.fit_page();
+                } else if old_canvas_size != rect.size() {
+                    // If the user has not manually zoomed, keep the whole page
+                    // fitted as the inspector/terminal/window changes size.
+                    // Otherwise just re-anchor the existing zoom in the middle.
+                    if (self.zoom - self.fit_zoom).abs() < 0.001 {
+                        self.fit_page();
+                    } else {
+                        self.pan += (rect.size() - old_canvas_size) * 0.5;
+                    }
                 }
 
                 // Wheel zooms around the pointer; Shift+wheel pans horizontally.

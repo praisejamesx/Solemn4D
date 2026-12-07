@@ -2,6 +2,7 @@
 
 mod canvas;
 mod panels;
+mod terminal;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -134,6 +135,7 @@ pub enum RightTab {
     Sfx,
     Text,
     Ai,
+    Terminal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,6 +169,7 @@ pub struct SolemnApp {
     pub zoom: f32,
     pub pan: Vec2,
     pub centered: bool,
+    pub fit_zoom: f32,
     pub show_grid: bool,
     pub show_inspector: bool,
     pub show_command: bool,
@@ -205,6 +208,9 @@ pub struct SolemnApp {
     pub agent_phase: f32,
     /// Shapes held back while a page replay assembles them in order.
     pub replay_shapes: Vec<(ShapeItem, f32)>,
+    // ── side terminal ──────────────────────────────────────────────
+    pub terminal: Option<terminal::TerminalState>,
+    pub terminal_error: Option<String>,
 }
 
 /// A stroke being drawn live by an MCP agent.
@@ -220,8 +226,17 @@ pub struct AgentStroke {
 impl SolemnApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let library = AssetLibrary::load("assets/library.json").unwrap_or_default();
-        let mut doc = Document::new("NIGHT SHIFT // S4D");
-        crate::demo::build_agent_demo(&mut doc);
+        let mut doc = Document::new("THE CARTOGRAPHER");
+        let demo_result = if let Some(path) = storyboard_spec_path() {
+            let args = serde_json::json!({
+                "file": path.to_string_lossy(),
+                "page": 1,
+                "render": false
+            });
+            command::apply(&mut doc, "compile_storyboard", &args).map(|_| ())
+        } else {
+            Err(anyhow::anyhow!("docs/storyboard-spec.json not found"))
+        };
         doc.library = library.clone();
         let (job_tx, job_rx) = channel();
 
@@ -243,6 +258,7 @@ impl SolemnApp {
             zoom: 1.0,
             pan: Vec2::ZERO,
             centered: false,
+            fit_zoom: 0.0,
             show_grid: false,
             show_inspector: true,
             show_command: false,
@@ -277,9 +293,16 @@ impl SolemnApp {
             agent_strokes: Vec::new(),
             agent_phase: 0.0,
             replay_shapes: Vec::new(),
+            terminal: None,
+            terminal_error: None,
         };
-        if std::env::var_os("SOLEMN4D_REPLAY").is_some() {
+        if let Err(err) = demo_result {
+            app.status = format!("DEMO FAILED // {err}");
+        } else {
             app.start_replay();
+        }
+        if std::env::var_os("SOLEMN4D_TERM").is_some() {
+            app.right_tab = RightTab::Terminal;
         }
         app.start_server();
         app
@@ -411,13 +434,40 @@ impl SolemnApp {
     }
 
     pub fn load_demo(&mut self) {
-        self.doc = Document::new("NIGHT SHIFT // S4D");
-        crate::demo::build_agent_demo(&mut self.doc);
-        self.library = self.doc.library.clone();
-        self.selection = Selection::None;
-        self.centered = false;
-        self.fit_page();
-        self.status = "DEMO PAGE LOADED // KERNEL".to_string();
+        self.load_storyboard_demo();
+    }
+
+    /// Load the data-authored page from `docs/storyboard-spec.json` through
+    /// the same `compile_storyboard` tool an external agent uses. The old
+    /// hand-coded demo is gone: startup art is a spec, not a Rust scene.
+    pub fn load_storyboard_demo(&mut self) {
+        self.doc = Document::new("THE CARTOGRAPHER");
+        let Some(path) = storyboard_spec_path() else {
+            self.status = "DEMO FAILED // docs/storyboard-spec.json not found".to_string();
+            return;
+        };
+        let args = serde_json::json!({
+            "file": path.to_string_lossy(),
+            "page": 1,
+            "render": false
+        });
+        match command::apply(&mut self.doc, "compile_storyboard", &args) {
+            Ok(_) => {
+                self.library = self.doc.library.clone();
+                self.selection = Selection::None;
+                self.centered = false;
+                self.status = "STORYBOARD // THE CARTOGRAPHER".to_string();
+                self.push_log(format!(
+                    "storyboard demo: {} panels // spec-driven",
+                    self.doc.page.panels.len()
+                ));
+                self.start_replay();
+            }
+            Err(err) => {
+                self.status = format!("DEMO FAILED // {err}");
+                self.push_log(format!("storyboard demo failed: {err}"));
+            }
+        }
     }
 
     // ── geometry ────────────────────────────────────────────────────
@@ -461,6 +511,7 @@ impl SolemnApp {
         let fit_x = (self.canvas_rect.width() - 80.0) / w;
         let fit_y = (self.canvas_rect.height() - 80.0) / h;
         self.zoom = fit_x.min(fit_y).clamp(0.05, 4.0);
+        self.fit_zoom = self.zoom;
         let size = egui::vec2(w * self.zoom, h * self.zoom);
         self.pan = (self.canvas_rect.size() - size) * 0.5;
         self.centered = true;
@@ -684,6 +735,17 @@ impl SolemnApp {
     // ── shortcuts ───────────────────────────────────────────────────
 
     pub fn shortcuts(&mut self, ctx: &egui::Context) {
+        // A focused side terminal owns the keyboard: every keystroke belongs
+        // to the shell/opencode, not to canvas tools or app shortcuts.
+        if self.right_tab == RightTab::Terminal
+            && self
+                .terminal
+                .as_ref()
+                .map(|t| t.focused)
+                .unwrap_or(false)
+        {
+            return;
+        }
         let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let shift = ctx.input(|i| i.modifiers.shift);
 
@@ -752,17 +814,10 @@ impl SolemnApp {
     // ── agent showcase ──────────────────────────────────────────────
 
     pub fn run_agent_demo(&mut self) {
-        self.doc = Document::new("NIGHT SHIFT // S4D");
-        let ok = crate::demo::build_agent_demo(&mut self.doc);
-        self.library = self.doc.library.clone();
-        self.selection = Selection::None;
-        self.centered = false;
+        self.load_storyboard_demo();
         self.right_tab = RightTab::Ai;
-        self.fit_page();
-        self.status = format!("AGENT DEMO // {ok} COMMANDS // KERNEL");
-        self.push_log(format!("kernel demo: {ok} commands"));
-        self.push_log("generative core: skeleton + hatch + burst + taper".to_string());
-        self.start_replay();
+        self.status = "AGENT DEMO // SPEC-DRIVEN STORYBOARD".to_string();
+        self.push_log("storyboard demo: semantic spec -> compiled page".to_string());
     }
 
     /// Replay the page's committed art as a live agent drawing. Committed
@@ -1653,6 +1708,9 @@ impl SolemnApp {
 impl eframe::App for SolemnApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_jobs();
+        if let Some(term) = self.terminal.as_mut() {
+            term.pump();
+        }
         self.shortcuts(ctx);
 
         top_bar(self, ctx);
@@ -1662,6 +1720,20 @@ impl eframe::App for SolemnApp {
         self.canvas(ctx);
         self.command_palette(ctx);
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        let frame_ms = if self.terminal.is_some() { 16 } else { 60 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(frame_ms));
     }
+}
+
+/// Resolve the shipped storyboard fixture both when running from the repo
+/// (`cargo run`) and when the executable lives under `target/debug`.
+fn storyboard_spec_path() -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("docs/storyboard-spec.json"));
+    }
+    candidates.push(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/storyboard-spec.json"),
+    );
+    candidates.into_iter().find(|p| p.exists())
 }
