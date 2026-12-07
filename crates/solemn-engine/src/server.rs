@@ -224,7 +224,7 @@ fn handle_connection(
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "solemn4d", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Solemn4D is a vector comic studio. Use tools to draw strokes, shapes, panels, bubbles, SFX and text on a 1080x720 page. Coordinates are page pixels. Export with export_svg."
+                    "instructions": "Solemn4D is a vector comic studio with a watchable agent canvas. To draw live, call agent_begin_session, then agent_draw_stroke (commit=false) for each stroke, then agent_end_session; the canvas reveals strokes progressively with a drawing cursor. For whole comic pages, call storyboard_schema, then compile_storyboard with a storyboard spec. Coordinates are page pixels. Export with export_png."
                 })),
                 "tools/list" => Some(json!({ "tools": command::tool_definitions() })),
                 "tools/call" => {

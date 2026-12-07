@@ -133,24 +133,46 @@ impl SolemnApp {
                     ui::draw_grid(&painter, page_rect, 32.0 * zoom, theme::grid());
                 }
 
-                // Drawn layers, bottom to top.
+                // Drawn layers, bottom to top. During a replay the committed
+                // strokes are hidden; the live replay strokes below draw them in.
+                let replaying = self.doc.agent_session.as_deref() == Some("replay");
+                if self.doc.agent_session != self.agent_session {
+                    self.agent_session = self.doc.agent_session.clone();
+                    self.agent_phase = 0.0;
+                }
                 for layer in &self.doc.page.layers {
                     if !layer.visible {
                         continue;
                     }
                     let opacity = layer.opacity.clamp(0.0, 1.0);
-                    for stroke in &layer.strokes {
-                        render_stroke(&painter, stroke, origin, zoom, opacity);
-                    }
-                    for shape in &layer.shapes {
-                        if shape.visible {
-                            render_shape(&painter, shape, origin, zoom, opacity);
+                    if !replaying {
+                        for stroke in &layer.strokes {
+                            render_stroke(&painter, stroke, origin, zoom, opacity);
+                        }
+                        for shape in &layer.shapes {
+                            if shape.visible {
+                                render_shape(&painter, shape, origin, zoom, opacity);
+                            }
                         }
                     }
                     for text in &layer.texts {
                         if text.visible {
                             render_text_item(&painter, text, origin, zoom, opacity);
                         }
+                    }
+                }
+
+                // Replay assembles committed shapes in document order with a
+                // short fade, so the page visibly constructs itself.
+                if replaying && !self.replay_shapes.is_empty() {
+                    let n = self.replay_shapes.len() as f32;
+                    let shape_step = (6.0 / n).clamp(0.02, 0.14);
+                    for (i, (shape, op)) in self.replay_shapes.iter().enumerate() {
+                        let t = ((self.agent_phase - i as f32 * shape_step) / 0.20).clamp(0.0, 1.0);
+                        if t <= 0.0 {
+                            continue;
+                        }
+                        render_shape(&painter, shape, origin, zoom, *op * t);
                     }
                 }
 
@@ -188,15 +210,19 @@ impl SolemnApp {
                 // Live agent drawing strokes — revealed progressively along the
                 // path with a hot red glow so you can watch the machine draw.
                 self.agent_phase += ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
-                if self.agent_strokes.is_empty() && self.agent_session.is_some() {
-                    self.agent_session = None;
-                }
+                let live_count = self.doc.agent_strokes.len();
+                let step = if live_count > 0 {
+                    (7.0 / live_count as f32).clamp(0.04, 0.22)
+                } else {
+                    0.18
+                };
+                let mut last_tip: Option<Pos2> = None;
                 for (si, stroke) in self.doc.agent_strokes.iter().enumerate() {
                     let n = stroke.points.len();
                     if n < 2 {
                         continue;
                     }
-                    let delay = si as f32 * 0.18;
+                    let delay = si as f32 * step;
                     let duration = (0.35 + n as f32 * 0.0035).clamp(0.35, 1.6);
                     let phase = ((self.agent_phase - delay) / duration).clamp(0.0, 1.0);
                     if phase <= 0.0 {
@@ -216,28 +242,64 @@ impl SolemnApp {
                         draw.push((to_screen(origin, zoom, p.x, p.y), w));
                     }
 
-                    // Outer bloom, inner bloom, core — rendered as solid
-                    // tapered geometry, not constant-width ribbons.
-                    let bloom: Vec<(Pos2, f32)> = draw.iter().map(|(p, w)| (*p, w * 3.4)).collect();
-                    render_tapered_polyline(&painter, &bloom, origin, zoom, theme::red_alpha(48));
-                    let inner: Vec<(Pos2, f32)> = draw.iter().map(|(p, w)| (*p, w * 1.8)).collect();
-                    render_tapered_polyline(&painter, &inner, origin, zoom, theme::red_alpha(74));
+                    // Live sessions get the hot pen bloom; a page replay shows
+                    // the real ink/color so the drawing reads as it lands.
+                    if !replaying {
+                        let bloom: Vec<(Pos2, f32)> = draw.iter().map(|(p, w)| (*p, w * 3.4)).collect();
+                        render_tapered_polyline(&painter, &bloom, origin, zoom, theme::red_alpha(48));
+                        let inner: Vec<(Pos2, f32)> = draw.iter().map(|(p, w)| (*p, w * 1.8)).collect();
+                        render_tapered_polyline(&painter, &inner, origin, zoom, theme::red_alpha(74));
+                    }
                     render_tapered_polyline(&painter, &draw, origin, zoom, color);
 
-                    // Drawing cursor at the tip.
-                    if let Some((tip, _)) = draw.last() {
-                        let pulse = (self.agent_phase * 6.0).sin() * 1.5 + 6.5;
-                        painter.circle_filled(*tip, pulse, theme::PRIMARY_RED);
-                        painter.circle_stroke(
-                            *tip,
-                            pulse + 2.0,
-                            egui::Stroke::new(1.2, Color32::WHITE),
-                        );
-                        painter.circle_stroke(
-                            *tip,
-                            pulse + 6.0,
-                            egui::Stroke::new(1.0, theme::red_alpha(110)),
-                        );
+                    if phase < 1.0 {
+                        if let Some((tip, _)) = draw.last() {
+                            last_tip = Some(*tip);
+                        }
+                    }
+                }
+
+                // One drawing cursor on whichever stroke is currently moving.
+                if let Some(tip) = last_tip {
+                    let pulse = (self.agent_phase * 6.0).sin() * 1.5 + 6.5;
+                    painter.circle_filled(tip, pulse, theme::PRIMARY_RED);
+                    painter.circle_stroke(
+                        tip,
+                        pulse + 2.0,
+                        egui::Stroke::new(1.2, Color32::WHITE),
+                    );
+                    painter.circle_stroke(
+                        tip,
+                        pulse + 6.0,
+                        egui::Stroke::new(1.0, theme::red_alpha(110)),
+                    );
+                }
+
+                let shape_total = if self.replay_shapes.is_empty() {
+                    0.0
+                } else {
+                    let n = self.replay_shapes.len() as f32;
+                    (n - 1.0) * (6.0 / n).clamp(0.02, 0.14) + 0.20
+                };
+                if replaying && (live_count > 0 || shape_total > 0.0) {
+                    let last_n = self
+                        .doc
+                        .agent_strokes
+                        .last()
+                        .map(|s| s.points.len())
+                        .unwrap_or(2) as f32;
+                    let last_dur = (0.35 + last_n * 0.0035).clamp(0.35, 1.6);
+                    let stroke_total = if live_count > 0 {
+                        (live_count as f32 - 1.0) * step + last_dur
+                    } else {
+                        0.0
+                    };
+                    if self.agent_phase > stroke_total.max(shape_total) + 0.5 {
+                        self.doc.agent_session = None;
+                        self.doc.agent_strokes.clear();
+                        self.replay_shapes.clear();
+                        self.agent_phase = 0.0;
+                        self.status = "REPLAY // COMPLETE".to_string();
                     }
                 }
 

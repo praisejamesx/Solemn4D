@@ -208,16 +208,16 @@ pub fn tool_definitions() -> Value {
             "scale": {"type": "number", "default": 1.0},
             "layer": {"type": "string", "description": "Target layer id"}
         })),
-        tool("agent_begin_session", "Begin a live agent drawing session. Strokes drawn during the session appear in real time on the canvas.", json!({
+        tool("agent_begin_session", "Begin a live, watchable agent drawing session. Strokes sent next appear progressively on the canvas with a drawing cursor; finish with agent_end_session.", json!({
             "session": {"type": "string", "description": "Agent session ID"},
             "color": {"type": "array", "default": [0.86, 0.15, 0.15, 1], "description": "Agent stroke color RGBA 0..1"}
         })),
-        tool("agent_draw_stroke", "Draw a stroke as part of a live agent session. Points are page pixels.", json!({
+        tool("agent_draw_stroke", "Draw one stroke in a live agent session. Send commit=false so the canvas reveals it progressively; agent_end_session commits the batch to the page.", json!({
             "session": {"type": "string", "description": "Agent session ID"},
             "points": {"type": "array", "description": "Array of [x, y] pairs", "items": {"type": "array", "items": {"type": "number"}}},
             "color": {"type": "array", "default": [0.86, 0.15, 0.15, 1], "description": "Agent stroke color RGBA 0..1"},
             "width": {"type": "number", "default": 6},
-            "commit": {"type": "boolean", "default": true, "description": "When true, stroke is committed to the document and removed from live view"}
+            "commit": {"type": "boolean", "default": true, "description": "true = commit immediately; false = keep live and animate stroke-by-stroke"}
         })),
         tool("agent_end_session", "End the current live agent drawing session.", json!({
             "session": {"type": "string", "description": "Agent session ID"},

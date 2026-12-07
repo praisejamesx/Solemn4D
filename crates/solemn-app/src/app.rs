@@ -203,6 +203,8 @@ pub struct SolemnApp {
     pub agent_session: Option<String>,
     pub agent_strokes: Vec<AgentStroke>,
     pub agent_phase: f32,
+    /// Shapes held back while a page replay assembles them in order.
+    pub replay_shapes: Vec<(ShapeItem, f32)>,
 }
 
 /// A stroke being drawn live by an MCP agent.
@@ -274,7 +276,11 @@ impl SolemnApp {
             agent_session: None,
             agent_strokes: Vec::new(),
             agent_phase: 0.0,
+            replay_shapes: Vec::new(),
         };
+        if std::env::var_os("SOLEMN4D_REPLAY").is_some() {
+            app.start_replay();
+        }
         app.start_server();
         app
     }
@@ -316,17 +322,22 @@ impl SolemnApp {
                 Ok(job) => {
                     let name = job.name.clone();
                     let result = command::dispatch(&mut self.doc, &job.name, &job.args);
+                    let ok = result
+                        .get("ok")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if name != "get_scene" {
-                        let ok = result
-                            .get("ok")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
                         self.status = if ok {
                             format!("MCP // {name} OK")
                         } else {
                             format!("MCP // {name} FAILED")
                         };
                         self.push_log(format!("{name} {}", if ok { "ok" } else { "failed" }));
+                    }
+                    if ok && name == "compile_storyboard" {
+                        // An agent-authored page lands on the board and draws
+                        // itself instead of snapping in fully formed.
+                        self.start_replay();
                     }
                     let _ = job.reply.send(result);
                 }
@@ -751,6 +762,51 @@ impl SolemnApp {
         self.status = format!("AGENT DEMO // {ok} COMMANDS // KERNEL");
         self.push_log(format!("kernel demo: {ok} commands"));
         self.push_log("generative core: skeleton + hatch + burst + taper".to_string());
+        self.start_replay();
+    }
+
+    /// Replay the page's committed art as a live agent drawing. Committed
+    /// strokes and shapes are hidden while the replay assembles them in order,
+    /// then the real page is revealed when the replay ends.
+    pub fn start_replay(&mut self) {
+        let mut live = Vec::new();
+        let mut shapes = Vec::new();
+        for layer in &self.doc.page.layers {
+            if !layer.visible {
+                continue;
+            }
+            let opacity = layer.opacity.clamp(0.0, 1.0);
+            for shape in &layer.shapes {
+                if shape.visible {
+                    shapes.push((shape.clone(), opacity));
+                }
+            }
+            for s in &layer.strokes {
+                if s.points.len() >= 2 {
+                    live.push(solemn_engine::document::AgentStroke {
+                        points: s.points.clone(),
+                        color: s.color,
+                        width: s.width,
+                        session: "replay".to_string(),
+                        t: 1.0,
+                    });
+                }
+            }
+        }
+        if live.is_empty() && shapes.is_empty() {
+            self.status = "REPLAY // NOTHING TO DRAW".to_string();
+            return;
+        }
+        let strokes = live.len();
+        let shape_count = shapes.len();
+        self.doc.agent_strokes = live;
+        self.replay_shapes = shapes;
+        self.doc.agent_session = Some("replay".to_string());
+        self.doc.agent_phase = 0.0;
+        self.agent_phase = 0.0;
+        self.agent_session = None; // force the canvas to reset its clock
+        self.status = format!("REPLAY // {shape_count} SHAPES // {strokes} STROKES");
+        self.push_log(format!("replay: {shape_count} shapes, {strokes} strokes"));
     }
     pub fn layer_inspector(&mut self, ui: &mut egui::Ui) {
         use panels::{icon_button, list_row, mini_button, section_header};
@@ -1253,9 +1309,14 @@ impl SolemnApp {
         ui.add_space(6.0);
         section_header(ui, icons::Icon::Spark, "AGENT");
         ui.add_space(2.0);
-        if mini_button(ui, "RUN SHOWCASE", true).clicked() {
-            self.run_agent_demo();
-        }
+        ui.horizontal_wrapped(|ui| {
+            if mini_button(ui, "RUN SHOWCASE", true).clicked() {
+                self.run_agent_demo();
+            }
+            if mini_button(ui, "WATCH DRAW", self.doc.agent_session.is_some()).clicked() {
+                self.start_replay();
+            }
+        });
         ui.label(
             egui::RichText::new("Agents draw through native MCP tools; every call lands in the live document and renders stroke by stroke.")
                 .size(8.5)

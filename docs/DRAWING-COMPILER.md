@@ -59,6 +59,20 @@ data; `cargo run -p solemn-engine --example storyboard_json` compiles and render
 without any Rust scene code. This is the point: the model writes meaning, the engine
 writes the drawing.
 
+### Watching it draw
+
+- **RUN SHOWCASE** builds the six-panel kernel demo, then replays it: committed art is
+  hidden and the canvas re-draws every shape and stroke in document order.
+- **WATCH DRAW** replays the current page the same way — shapes fade in, strokes reveal
+  along their paths with the agent cursor and red bloom.
+- An external MCP agent can draw live without the showcase: `agent_begin_session`, then
+  `agent_draw_stroke` with `commit:false` for each stroke, then `agent_end_session`.
+  The canvas animates the batch and commits it at the end.
+- A successful `compile_storyboard` call starts the same replay automatically, so an
+  agent-authored page assembles on the board instead of snapping in fully formed.
+- The in-app natural-language prompt box is not built yet; today the prompt lives in the
+  MCP client (Claude, etc.) and the app is the watchable board.
+
 ---
 
 ## 2. Complete capability catalog
