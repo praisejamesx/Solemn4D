@@ -21,6 +21,7 @@ use solemn_engine::stroke::Stroke as EngineStroke;
 use crate::icons::{self, Icon};
 use crate::theme;
 use panels::{top_bar, bottom_bar, left_panel, right_panel};
+use serde_json;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -177,6 +178,13 @@ pub struct SolemnApp {
     pub cursor_page: Pos2,
     pub page_number: u32,
     pub right_tab: RightTab,
+    // ── built-in AI draw frontend (no opencode/PTY/tokens required to start) ──
+    pub ai_prompt: String,
+    pub ai_spec: String,
+    pub ai_endpoint: String,
+    pub ai_api_key: String,
+    pub ai_model: String,
+    pub ai_log: Vec<String>,
     pub selection: Selection,
     pub drag: DragState,
     pub current_stroke: Option<EngineStroke>,
@@ -266,6 +274,12 @@ impl SolemnApp {
             cursor_page: Pos2::ZERO,
             page_number: 1,
             right_tab: RightTab::Layers,
+            ai_prompt: String::new(),
+            ai_spec: String::new(),
+            ai_endpoint: String::new(),
+            ai_api_key: String::new(),
+            ai_model: String::new(),
+            ai_log: vec!["AI DRAW // ready".to_string()],
             selection: Selection::None,
             drag: DragState::None,
             current_stroke: None,
@@ -1379,6 +1393,61 @@ impl SolemnApp {
                 .font(egui::FontId::new(8.5, egui::FontFamily::Monospace)),
         );
 
+        ui.add_space(6.0);
+        section_header(ui, icons::Icon::Terminal, "AI DRAW — TYPE → DRAW");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(micro_text("endpoint"));
+            ui.text_edit_singleline(&mut self.ai_endpoint);
+            ui.add_space(4.0);
+            ui.label(micro_text("key"));
+            ui.add(egui::TextEdit::singleline(&mut self.ai_api_key).password(true));
+            ui.add_space(4.0);
+            ui.label(micro_text("model"));
+            ui.text_edit_singleline(&mut self.ai_model);
+        });
+        ui.label(
+            micro_text("leave endpoint empty to use built-in templates — no tokens, no opencode, works offline")
+        );
+        ui.add_space(2.0);
+        ui.label(micro_text("prompt"));
+        ui.add(egui::TextEdit::multiline(&mut self.ai_prompt).desired_rows(3));
+        ui.add_space(2.0);
+        if mini_button(ui, "GENERATE SPEC", false).clicked() {
+            let prompt = self.ai_prompt.clone();
+            match self.ai_generate_spec(&prompt) {
+                Ok(spec) => {
+                    self.ai_spec = spec;
+                    self.ai_log_push("GENERATE SPEC // ok".into());
+                }
+                Err(err) => {
+                    self.ai_log_push(format!("GENERATE SPEC // {err}"));
+                    self.status = format!("AI // {err}");
+                }
+            }
+        }
+        ui.add_space(2.0);
+        ui.label(micro_text("storyboard spec (edit or paste)"));
+        egui::ScrollArea::vertical()
+            .max_height(150.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.ai_spec)
+                        .desired_rows(10)
+                        .font(egui::FontId::new(9.0, egui::FontFamily::Monospace)),
+                );
+            });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if mini_button(ui, "DRAW PAGE", false).clicked() {
+                self.ai_draw_spec();
+            }
+            if mini_button(ui, "CLEAR LOG", false).clicked() {
+                self.ai_log.clear();
+                self.ai_log_push("AI DRAW // log cleared".into());
+            }
+        });
+
         let tool_count = command::tool_definitions()
             .get("tools")
             .and_then(|t| t.as_array())
@@ -1419,6 +1488,150 @@ impl SolemnApp {
             }
         }
     }
+
+    // ── ai draw helpers ──────────────────────────────────────────────
+    /// Append a line to the AI draw log and the shared MCP log.
+    pub fn ai_log_push(&mut self, line: String) {
+        self.ai_log.push(line.clone());
+        if self.ai_log.len() > 24 {
+            self.ai_log.remove(0);
+        }
+        self.push_log(line);
+    }
+
+    /// Turn a natural-language prompt into a storyboard spec JSON string.
+    /// With no endpoint configured, uses built-in templates (offline, no tokens).
+    /// With an endpoint, shells out to `curl` to call the configured model.
+    pub fn ai_generate_spec(&mut self, prompt: &str) -> Result<String, String> {
+        if self.ai_endpoint.is_empty() {
+            return Ok(serde_json::to_string(&default_spec_for_prompt(prompt)).unwrap_or_default());
+        }
+        let system = "You are a storyboard author for Solemn4D. Output ONLY a raw JSON storyboard spec object — no markdown fences, no prose. The spec needs a \"pages\" array; each page needs title, page_no, layout({Rows:[{weight,cols}]}), and panels[]. Panels may have bg({sun,horizon,city,grid}), actors([{pose,anchor,height,look}]), bubbles([{kind,text,anchor,width,tail}]), sfx([]). Coordinates are 0..1. Do not add explanations.";
+        let body = serde_json::json!({
+            "model": self.ai_model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.2,
+        });
+        let payload = serde_json::to_string(&body).unwrap_or_default();
+        let output = std::process::Command::new("curl")
+            .args([
+                "-sS", "-X", "POST", &self.ai_endpoint,
+                "-H", &format!("Authorization: Bearer {}", self.ai_api_key),
+                "-H", "Content-Type: application/json",
+                "-d", &payload,
+            ])
+            .output()
+            .map_err(|e| format!("curl spawn failed: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!("LLM call failed ({}): {stderr}", output.status));
+        }
+        let cleaned = strip_llm_fences(&stdout);
+        let _value: serde_json::Value =
+            serde_json::from_str(&cleaned).map_err(|e| format!("LLM returned invalid JSON: {e}\n{cleaned}"))?;
+        Ok(cleaned)
+    }
+
+    /// Compile the current spec into the live document and start the watchable replay.
+    pub fn ai_draw_spec(&mut self) {
+        let spec: serde_json::Value = match serde_json::from_str(&self.ai_spec) {
+            Ok(v) => v,
+            Err(e) => {
+                self.ai_log_push(format!("SPEC PARSE ERROR: {e}"));
+                self.status = format!("AI DRAW // SPEC PARSE ERROR: {e}");
+                return;
+            }
+        };
+        let args = serde_json::json!({ "spec": spec, "page": 1, "render": false });
+        match command::apply(&mut self.doc, "compile_storyboard", &args) {
+            Ok(r) if r.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                self.library = self.doc.library.clone();
+                self.selection = Selection::None;
+                self.centered = false;
+                self.start_replay();
+                self.ai_log_push("DRAW PAGE // compiled and replaying".into());
+                self.status = "AI DRAW // PAGE COMPILED".to_string();
+            }
+            Ok(r) => {
+                let err = r
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                self.ai_log_push(format!("DRAW PAGE // FAILED: {err}"));
+                self.status = format!("AI DRAW // FAILED: {err}");
+            }
+            Err(e) => {
+                self.ai_log_push(format!("DRAW PAGE // ERROR: {e}"));
+                self.status = format!("AI DRAW // ERROR: {e}");
+            }
+        }
+    }
+
+}
+
+// ── ai draw helpers (free functions, no self needed) ──────────────
+fn strip_llm_fences(s: &str) -> String {
+    let s = s.trim();
+    if s.starts_with("```") {
+        let rest = &s[3..];
+        let start = rest.find('\n').map(|i| i + 1).unwrap_or(0);
+        let after = &rest[start..];
+        if let Some(end) = after.rfind("```") {
+            return after[..end].trim().to_string();
+        }
+        return after.trim().to_string();
+    }
+    s.to_string()
+}
+
+/// Built-in template specs used when no model endpoint is configured.
+fn default_spec_for_prompt(prompt: &str) -> serde_json::Value {
+    let p = prompt.to_lowercase();
+    let (title, bubble) = if p.contains("convers") || p.contains("talk") {
+        ("CONVERSATION", "THEN WE DRAW A NEW ONE.")
+    } else if p.contains("city") {
+        ("CITY", "THE CITY ENDS HERE. THE MAP DOESN'T.")
+    } else {
+        ("HERO", "NIGHT SHIFT")
+    };
+    let panels: serde_json::Value = if p.contains("convers") || p.contains("talk") {
+        serde_json::json!([
+            {
+                "bg": { "horizon": { "y": 0.8 }, "city": { "count": 8 } },
+                "actors": [{ "pose": "portrait", "bust": true, "anchor": [0.35, 0.34], "height": 0.58 }],
+                "bubbles": [{ "kind": "Round", "text": bubble, "anchor": [0.72, 0.22], "width": 0.4, "tail": [0.46, 0.42] }],
+            },
+            {
+                "bg": { "horizon": { "y": 0.82 } },
+                "actors": [{ "pose": "stance", "anchor": [0.55, 0.96], "height": 0.68 }],
+                "bubbles": [{ "kind": "Caption", "text": "THE CITY ENDS HERE.", "anchor": [0.06, 0.06], "width": 0.4 }],
+            },
+        ])
+    } else {
+        serde_json::json!([
+            {
+                "bg": {
+                    "horizon": { "y": 0.82 },
+                    "city": { "count": 11, "min_h": 0.1, "max_h": 0.34, "windows": 2 }
+                },
+                "actors": [{ "pose": "stance", "anchor": [0.5, 0.97], "height": 0.55 }],
+                "bubbles": [{ "kind": "Caption", "text": bubble, "anchor": [0.05, 0.05], "width": 0.44 }],
+            },
+        ])
+    };
+    serde_json::json!({
+        "pages": [{
+            "title": title,
+            "page_no": 1,
+            "layout": { "Rows": [{ "weight": 1.0, "cols": [1.0] }] },
+            "panels": panels,
+        }]
+    })
 }
 
 // ── colour helpers ──────────────────────────────────────────────────
