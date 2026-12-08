@@ -228,6 +228,7 @@ pub struct SolemnApp {
     pub kernel_doc: solemn_engine::kernel::Document,
     pub kernel_prompt: String,
     pub kernel_log: Vec<String>,
+    pub kernel_file: String,
     // ── kernel drawing language ────────────────────────────────────
     // ── kernel drawing language ────────────────────────────────────
     // ── kernel drawing language ────────────────────────────────────
@@ -334,6 +335,7 @@ impl SolemnApp {
               kernel_doc: solemn_engine::kernel::Document::new(),
               kernel_prompt: DEMO_KERNEL_SCRIPT.to_string(),
               kernel_log: vec!["KERNEL // ready".to_string()],
+              kernel_file: "drawing.solemn".to_string(),
         };
         app.kernel_load_demo();
         if let Err(err) = demo_result {
@@ -1506,6 +1508,30 @@ impl SolemnApp {
                 self.kernel_log_push("KERNEL // reset".into());
             }
         });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(micro_text("file"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.kernel_file)
+                    .desired_width(120.0)
+                    .font(egui::FontId::new(9.0, egui::FontFamily::Monospace)),
+            );
+            if mini_button(ui, "SAVE", false).clicked() {
+                match self.kernel_doc.save(&self.kernel_file) {
+                    Ok(()) => self.kernel_log_push(format!("KERNEL // saved {}", self.kernel_file)),
+                    Err(e) => self.kernel_log_push(format!("KERNEL // SAVE ERROR: {e}")),
+                }
+            }
+            if mini_button(ui, "LOAD", false).clicked() {
+                match solemn_engine::kernel::Document::load(&self.kernel_file) {
+                    Ok(doc) => {
+                        self.kernel_doc = doc;
+                        self.kernel_log_push(format!("KERNEL // loaded {}", self.kernel_file));
+                    }
+                    Err(e) => self.kernel_log_push(format!("KERNEL // LOAD ERROR: {e}")),
+                }
+            }
+        });
 
         if !self.kernel_log.is_empty() {
             ui.add_space(2.0);
@@ -1615,7 +1641,35 @@ impl SolemnApp {
                 let count = result.mark_count();
                 match kernel::compiler::apply(&mut self.kernel_doc, &result) {
                     Ok(_) => {
-                        self.kernel_log_push(format!("KERNEL // drew {count} marks"));
+                        let report = self.kernel_doc.senses_report();
+                        self.kernel_log_push(format!(
+                            "KERNEL // drew {count} marks | strokes≈{} | layers={}",
+                            report.total_strokes_estimate,
+                            report.layers.len()
+                        ));
+                        for lr in &report.layers {
+                            self.kernel_log_push(format!(
+                                "  layer '{}': {} marks, bbox [{:.0},{:.0},{:.0},{:.0}], ink≈{:.0}px",
+                                lr.name,
+                                lr.mark_count,
+                                lr.bbox.map_or(0.0, |b| b[0][0]),
+                                lr.bbox.map_or(0.0, |b| b[0][1]),
+                                lr.bbox.map_or(0.0, |b| b[1][0]),
+                                lr.bbox.map_or(0.0, |b| b[1][1]),
+                                lr.ink_coverage_estimate
+                            ));
+                        }
+                        if !report.overlaps.is_empty() {
+                            self.kernel_log_push(format!(
+                                "  overlaps: {} mark pairs intersect",
+                                report.overlaps.len()
+                            ));
+                        }
+                        if !report.constraint_violations.is_empty() {
+                            for v in &report.constraint_violations {
+                                self.kernel_log_push(format!("  constraint: {v}"));
+                            }
+                        }
                         self.status = format!("KERNEL // DREW {count} MARKS");
                     }
                     Err(err) => {

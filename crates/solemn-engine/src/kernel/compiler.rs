@@ -902,6 +902,7 @@ fn is_word_char(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::Document;
 
     #[test]
     fn parses_a_scene() {
@@ -921,6 +922,41 @@ mod tests {
         let doc = crate::kernel::Document::new();
         let out = compile(DEMO_SCRIPT, &doc).expect("demo script must compile");
         assert!(out.mark_count() >= 15, "demo should be a full study");
+    }
+
+    #[test]
+    fn senses_report_works() {
+        let mut doc = Document::new();
+        let script = r#"
+            circle head at 100,100 radius 40
+            line brow from 70,80 to 130,76 stroke red width 2
+            ellipse body at 100,150 radius 30,50 stroke ink width 2
+        "#;
+        let out = compile(script, &doc).unwrap();
+        apply(&mut doc, &out).unwrap();
+        let report = doc.senses_report();
+        assert_eq!(report.total_marks, 3);
+        assert!(report.total_strokes_estimate > 0);
+        assert!(report.page_bbox.is_some());
+        assert_eq!(report.layers.len(), 1);
+        assert_eq!(report.layers[0].name, "default");
+        assert_eq!(report.layers[0].mark_count, 3);
+    }
+
+    #[test]
+    fn save_and_load_roundtrip() {
+        use std::fs;
+        let mut doc = Document::new();
+        let script = r#"
+            ellipse sun at 200,200 radius 50 stroke red width 3
+        "#;
+        let out = compile(script, &doc).unwrap();
+        apply(&mut doc, &out).unwrap();
+        let path = "C:\\Users\\PRAISE\\AppData\\Local\\Temp\\opencode\\test_senses.solemn";
+        doc.save(path).unwrap();
+        let loaded = Document::load(path).unwrap();
+        assert_eq!(loaded.marks.len(), doc.marks.len());
+        let _ = fs::remove_file(path);
     }
 
     #[test]
