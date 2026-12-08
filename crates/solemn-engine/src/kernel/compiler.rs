@@ -903,6 +903,7 @@ fn is_word_char(b: u8) -> bool {
 mod tests {
     use super::*;
     use crate::kernel::Document;
+    use crate::kernel::document::ComponentType;
 
     #[test]
     fn parses_a_scene() {
@@ -1017,5 +1018,136 @@ mod tests {
         assert_eq!(out.word_count(), 2);
         // pair → 2 dot calls → 1 ellipse mark each = 2 marks
         assert_eq!(out.mark_count(), 2);
+    }
+
+    #[test]
+    fn component_create_and_manage() {
+        let mut doc = Document::new();
+        doc.add_component("c1".to_string(), "head".to_string(), ComponentType::Head);
+        doc.add_component("c2".to_string(), "body".to_string(), ComponentType::Body);
+
+        assert_eq!(doc.components.len(), 2);
+        assert!(doc.get_component("c1").is_some());
+        assert!(doc.get_component_by_name("body").is_some());
+        assert!(doc.get_component("nonexistent").is_none());
+    }
+
+    #[test]
+    fn component_add_and_remove_mark() {
+        let mut doc = Document::new();
+        let script = r#"
+            circle head at 100,100 radius 40
+            ellipse body at 100,150 radius 30,50
+        "#;
+        let out = compile(script, &doc).unwrap();
+        apply(&mut doc, &out).unwrap();
+
+        let mark_ids: Vec<MarkId> = doc.marks.keys().copied().collect();
+        assert_eq!(mark_ids.len(), 2);
+
+        doc.add_component("c1".to_string(), "head".to_string(), ComponentType::Head);
+        doc.add_mark_to_component("c1", mark_ids[0]);
+
+        let comp = doc.get_component("c1").unwrap();
+        assert_eq!(comp.mark_ids.len(), 1);
+        assert_eq!(comp.mark_ids[0], mark_ids[0]);
+
+        doc.remove_mark_from_component("c1", mark_ids[0]);
+        let comp = doc.get_component("c1").unwrap();
+        assert_eq!(comp.mark_ids.len(), 0);
+    }
+
+    #[test]
+    fn component_scale_and_translate() {
+        let mut doc = Document::new();
+        let script = r#"
+            ellipse head at 100,100 radius 40,40 stroke ink width 2
+        "#;
+        let out = compile(script, &doc).unwrap();
+        apply(&mut doc, &out).unwrap();
+
+        let mark_ids: Vec<MarkId> = doc.marks.keys().copied().collect();
+        doc.add_component("c1".to_string(), "head".to_string(), ComponentType::Head);
+        doc.add_mark_to_component("c1", mark_ids[0]);
+
+        // Scale by 2x
+        doc.scale_component("c1", 2.0);
+        let comp = doc.get_component("c1").unwrap();
+        assert_eq!(comp.scale, [2.0, 2.0]);
+
+        // Translate by (10, 20)
+        doc.translate_component("c1", 10.0, 20.0);
+        let comp = doc.get_component("c1").unwrap();
+        assert_eq!(comp.translate, [10.0, 20.0]);
+    }
+
+    #[test]
+    fn component_group_by_proximity() {
+        let mut doc = Document::new();
+        // Two clusters of marks far apart
+        let script = r#"
+            ellipse a1 at 10,10 radius 5,5
+            ellipse a2 at 15,10 radius 5,5
+            ellipse b1 at 100,100 radius 5,5
+            ellipse b2 at 105,100 radius 5,5
+        "#;
+        let out = compile(script, &doc).unwrap();
+        apply(&mut doc, &out).unwrap();
+
+        let count = doc.group_by_proximity(20.0, "cluster");
+        assert_eq!(count, 2); // Two clusters: {a1,a2} and {b1,b2}
+        assert_eq!(doc.components.len(), 2);
+
+        // Verify each component has 2 marks
+        for comp in &doc.components {
+            assert_eq!(comp.mark_ids.len(), 2);
+        }
+    }
+
+    #[test]
+    fn component_group_by_containment() {
+        let mut doc = Document::new();
+        // Large ellipse with a small ellipse inside it
+        let script = r#"
+            ellipse outer at 100,100 radius 50,50
+            ellipse inner at 100,100 radius 10,10
+        "#;
+        let out = compile(script, &doc).unwrap();
+        apply(&mut doc, &out).unwrap();
+
+        let count = doc.group_by_containment("group");
+        assert_eq!(count, 1); // One component containing both
+        let comp = doc.get_component("group_comp_0").unwrap();
+        assert_eq!(comp.mark_ids.len(), 2);
+    }
+
+    #[test]
+    fn component_save_load_roundtrip() {
+        use std::fs;
+        let mut doc = Document::new();
+        doc.add_component("c1".to_string(), "head".to_string(), ComponentType::Head);
+        doc.get_component_mut("c1").unwrap().mark_ids.push(MarkId(1));
+        doc.get_component_mut("c1").unwrap().scale = [2.0, 2.0];
+
+        let path = "C:\\Users\\PRAISE\\AppData\\Local\\Temp\\opencode\\test_component.solemn";
+        doc.save(path).unwrap();
+        let loaded = Document::load(path).unwrap();
+        assert_eq!(loaded.components.len(), 1);
+        assert_eq!(loaded.components[0].name, "head");
+        assert_eq!(loaded.components[0].r#type, ComponentType::Head);
+        assert_eq!(loaded.components[0].scale, [2.0, 2.0]);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn component_summary_works() {
+        let mut doc = Document::new();
+        doc.add_component("c1".to_string(), "head".to_string(), ComponentType::Head);
+        doc.add_component("c2".to_string(), "body".to_string(), ComponentType::Body);
+
+        let summary = doc.component_summary();
+        assert_eq!(summary.len(), 2);
+        assert_eq!(summary[0].0, "head");
+        assert_eq!(summary[0].1, ComponentType::Head);
     }
 }

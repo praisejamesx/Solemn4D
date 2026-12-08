@@ -167,6 +167,7 @@ pub struct Document {
     pub marks: HashMap<MarkId, StyledMark>,
     pub next_id: MarkId,
     pub constraints: Vec<Constraint>,
+    pub components: Vec<Component>,
     pub bg_color: Color,
 }
 
@@ -179,6 +180,7 @@ impl Document {
             marks: HashMap::new(),
             next_id: MarkId(1),
             constraints: Vec::new(),
+            components: Vec::new(),
             bg_color: Color::new(1.0, 0.99, 0.965, 1.0),
         }
     }
@@ -230,6 +232,211 @@ impl Document {
 
     pub fn add_constraint(&mut self, c: Constraint) {
         self.constraints.push(c);
+    }
+
+    // ── Component management ──────────────────────────────────────────
+
+    /// Create a new named component with a semantic type.
+    pub fn add_component(&mut self, id: String, name: String, r#type: ComponentType) {
+        self.components.push(Component::new(id.clone(), name, r#type));
+    }
+
+    /// Find a component by its id string.
+    pub fn get_component(&self, id: &str) -> Option<&Component> {
+        self.components.iter().find(|c| c.id == id)
+    }
+
+    /// Find a component by its name string.
+    pub fn get_component_by_name(&self, name: &str) -> Option<&Component> {
+        self.components.iter().find(|c| c.name == name)
+    }
+
+    /// Get a mutable reference to a component by id.
+    pub fn get_component_mut(&mut self, id: &str) -> Option<&mut Component> {
+        self.components.iter_mut().find(|c| c.id == id)
+    }
+
+    /// Add an existing mark to a component.
+    pub fn add_mark_to_component(&mut self, component_id: &str, mark_id: MarkId) {
+        if let Some(comp) = self.components.iter_mut().find(|c| c.id == component_id) {
+            if !comp.mark_ids.contains(&mark_id) {
+                comp.mark_ids.push(mark_id);
+            }
+        }
+    }
+
+    /// Remove a mark from a component.
+    pub fn remove_mark_from_component(&mut self, component_id: &str, mark_id: MarkId) {
+        if let Some(comp) = self.components.iter_mut().find(|c| c.id == component_id) {
+            comp.mark_ids.retain(|id| *id != mark_id);
+        }
+    }
+
+    /// Scale all marks in a component around its center by factor `s`.
+    /// This is how "make the tail longer" or "make the nucleus larger" works.
+    pub fn scale_component(&mut self, component_id: &str, s: f32) {
+        let center = match self.get_component(component_id).and_then(|c| c.center(self)) {
+            Some(c) => c,
+            None => return,
+        };
+        let comp = match self.components.iter_mut().find(|c| c.id == component_id) {
+            Some(c) => c,
+            None => return,
+        };
+        comp.scale[0] *= s;
+        comp.scale[1] *= s;
+
+        // Apply scale to all member marks by transforming their Op coordinates.
+        for mark_id in &comp.mark_ids {
+            if let Some(mark) = self.marks.get_mut(mark_id) {
+                mark.op = scale_op(&mark.op, center, s);
+            }
+        }
+    }
+
+    /// Translate all marks in a component by delta (dx, dy).
+    pub fn translate_component(&mut self, component_id: &str, dx: f32, dy: f32) {
+        let comp = match self.components.iter_mut().find(|c| c.id == component_id) {
+            Some(c) => c,
+            None => return,
+        };
+        comp.translate[0] += dx;
+        comp.translate[1] += dy;
+
+        for mark_id in &comp.mark_ids {
+            if let Some(mark) = self.marks.get_mut(mark_id) {
+                mark.op = translate_op(&mark.op, dx, dy);
+            }
+        }
+    }
+
+    /// Group marks into components by proximity: marks whose bboxes are within
+    /// `threshold` distance of each other are merged into one component.
+    /// Returns the number of components created.
+    pub fn group_by_proximity(&mut self, threshold: f32, prefix: &str) -> usize {
+        let mark_ids: Vec<MarkId> = self.marks.keys().copied().collect();
+        let mut visited: HashMap<MarkId, bool> = HashMap::new();
+        for id in &mark_ids {
+            visited.insert(*id, false);
+        }
+
+        let mut comp_count = 0;
+        for id in &mark_ids {
+            if *visited.get(id).unwrap_or(&false) {
+                continue;
+            }
+            // BFS: find all marks connected by proximity.
+            let mut stack = vec![*id];
+            visited.insert(*id, true);
+            let mut group: Vec<MarkId> = Vec::new();
+            while let Some(cur) = stack.pop() {
+                group.push(cur);
+                let cur_bbox = self
+                    .marks
+                    .get(&cur)
+                    .and_then(|m| op_bbox(&m.op));
+                for other in &mark_ids {
+                    if *visited.get(other).unwrap_or(&false) {
+                        continue;
+                    }
+                    let other_bbox = self
+                        .marks
+                        .get(other)
+                        .and_then(|m| op_bbox(&m.op));
+                    if let (Some([cmin, cmax]), Some([omin, omax])) = (cur_bbox, other_bbox) {
+                        let dx = (cmin[0] - omax[0]).max(omin[0] - cmax[0]).max(0.0);
+                        let dy = (cmin[1] - omax[1]).max(omin[1] - cmax[1]).max(0.0);
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        if dist <= threshold {
+                            visited.insert(*other, true);
+                            stack.push(*other);
+                        }
+                    }
+                }
+            }
+
+            if !group.is_empty() {
+                let comp_id = format!("{}_comp_{}", prefix, comp_count);
+                let comp_name = format!("{} Component {}", prefix, comp_count + 1);
+                self.add_component(comp_id.clone(), comp_name, ComponentType::Generic);
+                for mid in group {
+                    self.add_mark_to_component(&comp_id, mid);
+                }
+                comp_count += 1;
+            }
+        }
+        comp_count
+    }
+
+    /// Group marks by containment: smaller marks whose bbox is inside a larger
+    /// mark's bbox are assigned to the same component as the larger mark.
+    pub fn group_by_containment(&mut self, prefix: &str) -> usize {
+        let marks: Vec<(MarkId, Option<[[f32; 2]; 2]>)> = self
+            .marks
+            .iter()
+            .map(|(id, m)| (*id, op_bbox(&m.op)))
+            .collect();
+
+        // Sort by bbox area descending (largest first).
+        let mut sorted: Vec<(MarkId, Option<[[f32; 2]; 2]>)> = marks;
+        sorted.sort_by(|a, b| {
+            let area_a = a.1.map(|[min, max]| (max[0] - min[0]) * (max[1] - min[1])).unwrap_or(0.0);
+            let area_b = b.1.map(|[min, max]| (max[0] - min[0]) * (max[1] - min[1])).unwrap_or(0.0);
+            area_b.partial_cmp(&area_a).unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut comp_count = 0;
+        let mut assigned: HashMap<MarkId, bool> = HashMap::new();
+
+        for (outer_id, outer_bbox) in &sorted {
+            if *assigned.get(outer_id).unwrap_or(&false) {
+                continue;
+            }
+            let comp_id = format!("{}_comp_{}", prefix, comp_count);
+            let comp_name = format!("{} Component {}", prefix, comp_count + 1);
+            self.add_component(comp_id.clone(), comp_name, ComponentType::Generic);
+            self.add_mark_to_component(&comp_id, *outer_id);
+            assigned.insert(*outer_id, true);
+
+            // Assign contained marks to this component.
+            if let Some([omin, omax]) = outer_bbox {
+                for (inner_id, inner_bbox) in &sorted {
+                    if *assigned.get(inner_id).unwrap_or(&false) {
+                        continue;
+                    }
+                    if inner_id == outer_id {
+                        continue;
+                    }
+                    if let Some([imin, imax]) = inner_bbox {
+                        if imin[0] >= omin[0]
+                            && imax[0] <= omax[0]
+                            && imin[1] >= omin[1]
+                            && imax[1] <= omax[1]
+                        {
+                            self.add_mark_to_component(&comp_id, *inner_id);
+                            assigned.insert(*inner_id, true);
+                        }
+                    }
+                }
+            }
+            comp_count += 1;
+        }
+        comp_count
+    }
+
+    /// List all component names and their mark counts for the UI log.
+    pub fn component_summary(&self) -> Vec<(String, ComponentType, usize, Option<[[f32; 2]; 2]>)> {
+        let mut out = Vec::new();
+        for comp in &self.components {
+            let bbox = comp.bbox(self);
+            out.push((
+                comp.name.clone(),
+                comp.r#type.clone(),
+                comp.mark_ids.len(),
+                bbox,
+            ));
+        }
+        out
     }
 
     pub fn ordered_marks(&self) -> Vec<&StyledMark> {
@@ -498,6 +705,237 @@ fn op_stroke_estimate(op: &Op) -> usize {
     }
 }
 
+/// Scale an Op's coordinates around center (cx, cy) by factor s.
+fn scale_op(op: &Op, center: [f32; 2], s: f32) -> Op {
+    let cx = center[0];
+    let cy = center[1];
+    match op {
+        Op::Line { from, to, color, width, brush, taper } => Op::Line {
+            from: scale_point(*from, cx, cy, s),
+            to: scale_point(*to, cx, cy, s),
+            color: *color,
+            width: *width * s,
+            brush: brush.clone(),
+            taper: *taper,
+        },
+        Op::Polyline { points, closed, color, width, brush, taper, smooth } => Op::Polyline {
+            points: points.iter().map(|p| scale_point(*p, cx, cy, s)).collect(),
+            closed: *closed,
+            color: *color,
+            width: *width * s,
+            brush: brush.clone(),
+            taper: *taper,
+            smooth: *smooth,
+        },
+        Op::Ellipse { center: c, radius: r, rotation, color, width, brush, filled } => {
+            Op::Ellipse {
+                center: scale_point(*c, cx, cy, s),
+                radius: [r[0] * s, r[1] * s],
+                rotation: *rotation,
+                color: *color,
+                width: *width * s,
+                brush: brush.clone(),
+                filled: *filled,
+            }
+        }
+        Op::Arc { center, radius, start_deg, end_deg, color, width, taper } => Op::Arc {
+            center: scale_point(*center, cx, cy, s),
+            radius: *radius * s,
+            start_deg: *start_deg,
+            end_deg: *end_deg,
+            color: *color,
+            width: *width * s,
+            taper: *taper,
+        },
+        Op::Bezier { p0, p1, p2, p3, color, width, brush, taper } => Op::Bezier {
+            p0: scale_point(*p0, cx, cy, s),
+            p1: scale_point(*p1, cx, cy, s),
+            p2: scale_point(*p2, cx, cy, s),
+            p3: scale_point(*p3, cx, cy, s),
+            color: *color,
+            width: *width * s,
+            brush: brush.clone(),
+            taper: *taper,
+        },
+        Op::Hatch { polygon, angle, spacing, color, width, jitter, cross } => Op::Hatch {
+            polygon: polygon.iter().map(|p| scale_point(*p, cx, cy, s)).collect(),
+            angle: *angle,
+            spacing: *spacing * s,
+            color: *color,
+            width: *width * s,
+            jitter: *jitter,
+            cross: *cross,
+        },
+        Op::Stipple { polygon, spacing, radius, color } => Op::Stipple {
+            polygon: polygon.iter().map(|p| scale_point(*p, cx, cy, s)).collect(),
+            spacing: *spacing * s,
+            radius: *radius * s,
+            color: *color,
+        },
+        Op::Burst { center, inner, outer, rays, width, color, jitter } => Op::Burst {
+            center: scale_point(*center, cx, cy, s),
+            inner: *inner * s,
+            outer: *outer * s,
+            rays: *rays,
+            width: *width * s,
+            color: *color,
+            jitter: *jitter,
+        },
+        Op::Figure { x, y, height, pose, construction, ink, head_only, color, head_radius } => {
+            Op::Figure {
+                x: cx + (x - cx) * s,
+                y: cy + (y - cy) * s,
+                height: *height * s,
+                pose: pose.clone(),
+                construction: *construction,
+                ink: *ink,
+                head_only: *head_only,
+                color: *color,
+                head_radius: head_radius.map(|r| r * s),
+            }
+        }
+        Op::FigureFlats { x, y, height, pose, color, legs_color, lens_color } => {
+            Op::FigureFlats {
+                x: cx + (x - cx) * s,
+                y: cy + (y - cy) * s,
+                height: *height * s,
+                pose: pose.clone(),
+                color: *color,
+                legs_color: legs_color.map(|c| c.clone()),
+                lens_color: lens_color.map(|c| c.clone()),
+            }
+        }
+        Op::Skeleton { joints, construction, ink, head_only, color, head_radius } => {
+            Op::Skeleton {
+                joints: joints.clone(),
+                construction: *construction,
+                ink: *ink,
+                head_only: *head_only,
+                color: *color,
+                head_radius: head_radius.map(|r| r * s),
+            }
+        }
+        Op::Stroke { .. } => op.clone(),
+    }
+}
+
+/// Translate an Op's coordinates by (dx, dy).
+fn translate_op(op: &Op, dx: f32, dy: f32) -> Op {
+    match op {
+        Op::Line { from, to, color, width, brush, taper } => Op::Line {
+            from: [from[0] + dx, from[1] + dy],
+            to: [to[0] + dx, to[1] + dy],
+            color: *color,
+            width: *width,
+            brush: brush.clone(),
+            taper: *taper,
+        },
+        Op::Polyline { points, closed, color, width, brush, taper, smooth } => Op::Polyline {
+            points: points.iter().map(|p| [p[0] + dx, p[1] + dy]).collect(),
+            closed: *closed,
+            color: *color,
+            width: *width,
+            brush: brush.clone(),
+            taper: *taper,
+            smooth: *smooth,
+        },
+        Op::Ellipse { center: c, radius: r, rotation, color, width, brush, filled } => {
+            Op::Ellipse {
+                center: [c[0] + dx, c[1] + dy],
+                radius: *r,
+                rotation: *rotation,
+                color: *color,
+                width: *width,
+                brush: brush.clone(),
+                filled: *filled,
+            }
+        }
+        Op::Arc { center, radius, start_deg, end_deg, color, width, taper } => Op::Arc {
+            center: [center[0] + dx, center[1] + dy],
+            radius: *radius,
+            start_deg: *start_deg,
+            end_deg: *end_deg,
+            color: *color,
+            width: *width,
+            taper: *taper,
+        },
+        Op::Bezier { p0, p1, p2, p3, color, width, brush, taper } => Op::Bezier {
+            p0: [p0[0] + dx, p0[1] + dy],
+            p1: [p1[0] + dx, p1[1] + dy],
+            p2: [p2[0] + dx, p2[1] + dy],
+            p3: [p3[0] + dx, p3[1] + dy],
+            color: *color,
+            width: *width,
+            brush: brush.clone(),
+            taper: *taper,
+        },
+        Op::Hatch { polygon, angle, spacing, color, width, jitter, cross } => Op::Hatch {
+            polygon: polygon.iter().map(|p| [p[0] + dx, p[1] + dy]).collect(),
+            angle: *angle,
+            spacing: *spacing,
+            color: *color,
+            width: *width,
+            jitter: *jitter,
+            cross: *cross,
+        },
+        Op::Stipple { polygon, spacing, radius, color } => Op::Stipple {
+            polygon: polygon.iter().map(|p| [p[0] + dx, p[1] + dy]).collect(),
+            spacing: *spacing,
+            radius: *radius,
+            color: *color,
+        },
+        Op::Burst { center, inner, outer, rays, width, color, jitter } => Op::Burst {
+            center: [center[0] + dx, center[1] + dy],
+            inner: *inner,
+            outer: *outer,
+            rays: *rays,
+            width: *width,
+            color: *color,
+            jitter: *jitter,
+        },
+        Op::Figure { x, y, height, pose, construction, ink, head_only, color, head_radius } => {
+            Op::Figure {
+                x: x + dx,
+                y: y + dy,
+                height: *height,
+                pose: pose.clone(),
+                construction: *construction,
+                ink: *ink,
+                head_only: *head_only,
+                color: *color,
+                head_radius: *head_radius,
+            }
+        }
+        Op::FigureFlats { x, y, height, pose, color, legs_color, lens_color } => {
+            Op::FigureFlats {
+                x: x + dx,
+                y: y + dy,
+                height: *height,
+                pose: pose.clone(),
+                color: *color,
+                legs_color: legs_color.map(|c| c.clone()),
+                lens_color: lens_color.map(|c| c.clone()),
+            }
+        }
+        Op::Skeleton { joints, construction, ink, head_only, color, head_radius } => {
+            Op::Skeleton {
+                joints: joints.clone(),
+                construction: *construction,
+                ink: *ink,
+                head_only: *head_only,
+                color: *color,
+                head_radius: *head_radius,
+            }
+        }
+        Op::Stroke { .. } => op.clone(),
+    }
+}
+
+/// Scale a single [x, y] point around center (cx, cy) by factor s.
+fn scale_point(p: [f32; 2], cx: f32, cy: f32, s: f32) -> [f32; 2] {
+    [cx + (p[0] - cx) * s, cy + (p[1] - cy) * s]
+}
+
 /// Computable feedback report for LLMs and artists.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SensesReport {
@@ -525,3 +963,81 @@ pub struct Overlap {
     pub mark_b: MarkId,
     pub overlap_area_estimate: f32,
 }
+
+/// Semantic type of a component — what part of a drawing this represents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ComponentType {
+    Head,
+    Body,
+    Tail,
+    Limb,
+    Eye,
+    Nucleus,
+    Membrane,
+    Generic,
+    Other(String),
+}
+
+/// A named, addressable group of marks with a shared transform.
+/// Components are the semantic layer: an LLM or artist can say
+/// "make the tail longer" and the kernel scales just the tail component's
+/// marks, leaving the rest of the drawing untouched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Component {
+    pub id: String,
+    pub name: String,
+    pub r#type: ComponentType,
+    pub mark_ids: Vec<MarkId>,
+    pub translate: [f32; 2],
+    pub rotate: f32,
+    pub scale: [f32; 2],
+    pub visible: bool,
+}
+
+impl Component {
+    pub fn new(id: String, name: String, r#type: ComponentType) -> Self {
+        Self {
+            id,
+            name,
+            r#type,
+            mark_ids: Vec::new(),
+            translate: [0.0, 0.0],
+            rotate: 0.0,
+            scale: [1.0, 1.0],
+            visible: true,
+        }
+    }
+
+    /// Bounding box of all marks in this component, in page coordinates.
+    pub fn bbox(&self, doc: &Document) -> Option<[[f32; 2]; 2]> {
+        let mut min = [f32::INFINITY, f32::INFINITY];
+        let mut max = [f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let mut has_geom = false;
+        for id in &self.mark_ids {
+            if let Some(mark) = doc.marks.get(id) {
+                if let Some([amin, amax]) = op_bbox(&mark.op) {
+                    has_geom = true;
+                    min[0] = min[0].min(amin[0]);
+                    min[1] = min[1].min(amin[1]);
+                    max[0] = max[0].max(amax[0]);
+                    max[1] = max[1].max(amax[1]);
+                }
+            }
+        }
+        if has_geom {
+            Some([min, max])
+        } else {
+            None
+        }
+    }
+
+    /// Center point of this component's bounding box.
+    pub fn center(&self, doc: &Document) -> Option<[f32; 2]> {
+        self.bbox(doc).map(|[min, max]| {
+            [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0]
+        })
+    }
+}
+
+// Add component fields to Document.
+// We edit the struct definition via insertion below.

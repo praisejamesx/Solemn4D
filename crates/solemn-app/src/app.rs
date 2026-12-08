@@ -230,6 +230,10 @@ pub struct SolemnApp {
     pub kernel_log: Vec<String>,
     pub kernel_file: String,
     pub kernel_image_path: String,
+    pub kernel_component_name: String,
+    pub kernel_component_scale: f32,
+    pub kernel_component_dx: f32,
+    pub kernel_component_dy: f32,
     // ── kernel drawing language ────────────────────────────────────
     // ── kernel drawing language ────────────────────────────────────
     // ── kernel drawing language ────────────────────────────────────
@@ -338,6 +342,10 @@ impl SolemnApp {
               kernel_log: vec!["KERNEL // ready".to_string()],
               kernel_file: "drawing.solemn".to_string(),
               kernel_image_path: String::new(),
+              kernel_component_name: String::new(),
+              kernel_component_scale: 1.0,
+              kernel_component_dx: 0.0,
+              kernel_component_dy: 0.0,
         };
         app.kernel_load_demo();
         if let Err(err) = demo_result {
@@ -1546,6 +1554,77 @@ impl SolemnApp {
                 self.kernel_extract_image();
             }
         });
+        ui.add_space(2.0);
+
+        // ── Component controls ────────────────────────────────────────
+        if !self.kernel_doc.components.is_empty() {
+            ui.label(micro_text("components"));
+            for (name, r#type, mark_count, bbox) in self.kernel_doc.component_summary() {
+                let type_str: String = match r#type {
+                    solemn_engine::kernel::document::ComponentType::Head => "head".to_string(),
+                    solemn_engine::kernel::document::ComponentType::Body => "body".to_string(),
+                    solemn_engine::kernel::document::ComponentType::Tail => "tail".to_string(),
+                    solemn_engine::kernel::document::ComponentType::Limb => "limb".to_string(),
+                    solemn_engine::kernel::document::ComponentType::Eye => "eye".to_string(),
+                    solemn_engine::kernel::document::ComponentType::Nucleus => "nucleus".to_string(),
+                    solemn_engine::kernel::document::ComponentType::Membrane => "membrane".to_string(),
+                    solemn_engine::kernel::document::ComponentType::Generic => "generic".to_string(),
+                    solemn_engine::kernel::document::ComponentType::Other(s) => s,
+                };
+                let bbox_str = bbox.map_or("[none]".to_string(), |b| format!("[{:.0},{:.0},{:.0},{:.0}]", b[0][0], b[0][1], b[1][0], b[1][1]));
+                ui.label(
+                    egui::RichText::new(format!("  {name} ({type_str}): {mark_count} marks, {bbox_str}"))
+                        .size(8.0)
+                        .color(theme::INK_SOFT)
+                        .font(egui::FontId::new(8.0, egui::FontFamily::Monospace)),
+                );
+            }
+            ui.add_space(2.0);
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(micro_text("comp name"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.kernel_component_name)
+                    .desired_width(100.0)
+                    .font(egui::FontId::new(9.0, egui::FontFamily::Monospace)),
+            );
+            ui.label(micro_text("scale ×"));
+            ui.add(
+                egui::DragValue::new(&mut self.kernel_component_scale)
+                    .speed(0.1)
+                    .clamp_range(0.1..=10.0),
+            );
+            if mini_button(ui, "SCALE COMP", false).clicked() {
+                let name = self.kernel_component_name.clone();
+                let scale = self.kernel_component_scale;
+                self.kernel_scale_component(&name, scale);
+            }
+            if mini_button(ui, "ADD COMP", false).clicked() {
+                let name = self.kernel_component_name.clone();
+                self.kernel_add_component(&name, "generic");
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(micro_text("move dx"));
+            ui.add(
+                egui::DragValue::new(&mut self.kernel_component_dx)
+                    .speed(1.0)
+                    .clamp_range(-500.0..=500.0),
+            );
+            ui.label(micro_text("dy"));
+            ui.add(
+                egui::DragValue::new(&mut self.kernel_component_dy)
+                    .speed(1.0)
+                    .clamp_range(-500.0..=500.0),
+            );
+            if mini_button(ui, "MOVE COMP", false).clicked() {
+                let name = self.kernel_component_name.clone();
+                let dx = self.kernel_component_dx;
+                let dy = self.kernel_component_dy;
+                self.kernel_translate_component(&name, dx, dy);
+            }
+        });
 
         if !self.kernel_log.is_empty() {
             ui.add_space(2.0);
@@ -1717,20 +1796,100 @@ impl SolemnApp {
             Some("extracted"),
         ) {
             Ok(id_map) => {
-                let count = id_map.len();
+                let mark_count = id_map.len();
+                // Auto-group extracted marks into components by proximity.
+                let comp_count = self.kernel_doc.group_by_proximity(25.0, "extracted");
                 let report = self.kernel_doc.senses_report();
                 self.kernel_log_push(format!(
-                    "KERNEL // extracted {count} marks from image | strokes≈{} | layers={}",
+                    "KERNEL // extracted {mark_count} marks from image | {comp_count} components | strokes≈{} | layers={}",
                     report.total_strokes_estimate,
                     report.layers.len()
                 ));
-                self.status = format!("KERNEL // EXTRACTED {count} MARKS");
+                // Log component summary
+                let summary: Vec<_> = self.kernel_doc.component_summary();
+                for (name, r#type, mark_count, bbox) in summary {
+                    let type_str: String = match r#type {
+                        solemn_engine::kernel::document::ComponentType::Head => "head".to_string(),
+                        solemn_engine::kernel::document::ComponentType::Body => "body".to_string(),
+                        solemn_engine::kernel::document::ComponentType::Tail => "tail".to_string(),
+                        solemn_engine::kernel::document::ComponentType::Limb => "limb".to_string(),
+                        solemn_engine::kernel::document::ComponentType::Eye => "eye".to_string(),
+                        solemn_engine::kernel::document::ComponentType::Nucleus => "nucleus".to_string(),
+                        solemn_engine::kernel::document::ComponentType::Membrane => "membrane".to_string(),
+                        solemn_engine::kernel::document::ComponentType::Generic => "generic".to_string(),
+                        solemn_engine::kernel::document::ComponentType::Other(s) => s,
+                    };
+                    let bbox_str = bbox.map_or("[none]".to_string(), |b| format!("[{:.0},{:.0},{:.0},{:.0}]", b[0][0], b[0][1], b[1][0], b[1][1]));
+                    self.kernel_log_push(format!(
+                        "  component '{}' ({}): {} marks, bbox {}",
+                        name, type_str, mark_count, bbox_str
+                    ));
+                }
+                self.status = format!("KERNEL // EXTRACTED {mark_count} MARKS, {comp_count} COMPONENTS");
             }
             Err(err) => {
                 self.kernel_log_push(format!("KERNEL // EXTRACT ERROR: {err}"));
                 self.status = format!("KERNEL // EXTRACT ERROR: {err}");
             }
         }
+    }
+
+    /// Scale a named component by factor s (e.g. "make the tail longer").
+    pub fn kernel_scale_component(&mut self, component_name: &str, s: f32) {
+        let comp_id = self
+            .kernel_doc
+            .get_component_by_name(component_name)
+            .map(|c| c.id.clone());
+        if let Some(id) = comp_id {
+            self.kernel_doc.scale_component(&id, s);
+            self.kernel_log_push(format!(
+                "KERNEL // scaled component '{component_name}' by {s}x"
+            ));
+            self.status = format!("KERNEL // SCALED '{component_name}'");
+        } else {
+            self.kernel_log_push(format!(
+                "KERNEL // component '{component_name}' not found"
+            ));
+        }
+    }
+
+    /// Translate a named component by (dx, dy).
+    pub fn kernel_translate_component(&mut self, component_name: &str, dx: f32, dy: f32) {
+        let comp_id = self
+            .kernel_doc
+            .get_component_by_name(component_name)
+            .map(|c| c.id.clone());
+        if let Some(id) = comp_id {
+            self.kernel_doc.translate_component(&id, dx, dy);
+            self.kernel_log_push(format!(
+                "KERNEL // moved component '{component_name}' by ({dx:.0}, {dy:.0})"
+            ));
+            self.status = format!("KERNEL // MOVED '{component_name}'");
+        } else {
+            self.kernel_log_push(format!(
+                "KERNEL // component '{component_name}' not found"
+            ));
+        }
+    }
+
+    /// Create a new empty component.
+    pub fn kernel_add_component(&mut self, name: &str, r#type: &str) {
+        let ctype = match r#type.to_lowercase().as_str() {
+            "head" => solemn_engine::kernel::document::ComponentType::Head,
+            "body" => solemn_engine::kernel::document::ComponentType::Body,
+            "tail" => solemn_engine::kernel::document::ComponentType::Tail,
+            "limb" => solemn_engine::kernel::document::ComponentType::Limb,
+            "eye" => solemn_engine::kernel::document::ComponentType::Eye,
+            "nucleus" => solemn_engine::kernel::document::ComponentType::Nucleus,
+            "membrane" => solemn_engine::kernel::document::ComponentType::Membrane,
+            _ => solemn_engine::kernel::document::ComponentType::Generic,
+        };
+        let id = format!("comp_{}", self.kernel_doc.components.len());
+        self.kernel_doc.add_component(id, name.to_string(), ctype);
+        let type_label = r#type;
+        self.kernel_log_push(format!(
+            "KERNEL // created component '{name}' ({type_label})"
+        ));
     }
 
     /// Turn a natural-language prompt into a storyboard spec JSON string.
