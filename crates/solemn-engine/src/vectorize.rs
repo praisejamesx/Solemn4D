@@ -6,10 +6,509 @@
 //! Document and rendered through the normal pipeline.
 
 use image::GrayImage;
+use serde::{Deserialize, Serialize};
 use crate::kernel::document::{Document, MarkId, StyledMark};
 use crate::kernel::Op;
 use crate::stroke::{BrushType, Point, Stroke};
 use std::collections::HashMap;
+
+/// Largest image dimension fed into flood-fill contour tracing. Larger
+/// photos are downscaled (aspect preserved) so vectorization and mark
+/// rendering stay responsive on ordinary hardware.
+pub const DEFAULT_MAX_DIM: u32 = 1024;
+
+/// Connected components smaller than this many pixels are treated as noise
+/// and dropped. Keeps JPEG grain from producing thousands of specks.
+pub const MIN_COMPONENT_PIXELS: usize = 12;
+
+/// Hard cap on emitted marks, largest components first, so a busy photo
+/// cannot flood the canvas with tens of thousands of strokes.
+pub const MAX_MARKS: usize = 2000;
+
+/// Drawing style presets for redrawing vectorized images.
+///
+/// Each preset defines brush, width, taper, jitter, fill, and color so the
+/// same vector geometry can be re-rendered as manga ink, pencil sketch,
+/// technical blueprint, or halftone screentone.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum StylePreset {
+    /// High-contrast black ink, tapered, manga/comic line art.
+    MangaInk,
+    /// Soft graphite pencil, variable width, light jitter.
+    PencilSketch,
+    /// Clean technical drawing, constant width, no taper, blue-gray.
+    TechnicalBlueprint,
+    /// Halftone screentone dots, light gray, for manga shading.
+    Screentone,
+    /// Rough marker, bold, slight jitter.
+    MarkerRough,
+}
+
+/// Apply a style preset to an Op, returning a new Op with style parameters
+/// set according to the preset. Geometry is preserved; only stroke style
+/// changes.
+pub fn apply_style_preset(op: &Op, preset: StylePreset) -> Op {
+    let base_color = [0.07, 0.09, 0.12, 1.0]; // ink black
+    match preset {
+        StylePreset::MangaInk => match op {
+            Op::Line { from, to, .. } => Op::Line {
+                from: *from,
+                to: *to,
+                color: base_color,
+                width: 2.2,
+                brush: "ink".to_string(),
+                taper: true,
+            },
+            Op::Polyline { points, closed, .. } => Op::Polyline {
+                points: points.clone(),
+                closed: *closed,
+                color: base_color,
+                width: 2.0,
+                brush: "ink".to_string(),
+                taper: true,
+                smooth: false,
+            },
+            Op::Ellipse { center, radius, rotation, .. } => Op::Ellipse {
+                center: *center,
+                radius: *radius,
+                rotation: *rotation,
+                color: base_color,
+                width: 1.8,
+                brush: "ink".to_string(),
+                filled: false,
+            },
+            Op::Arc { center, radius, start_deg, end_deg, .. } => Op::Arc {
+                center: *center,
+                radius: *radius,
+                start_deg: *start_deg,
+                end_deg: *end_deg,
+                color: base_color,
+                width: 1.6,
+                taper: true,
+            },
+            Op::Bezier { p0, p1, p2, p3, .. } => Op::Bezier {
+                p0: *p0,
+                p1: *p1,
+                p2: *p2,
+                p3: *p3,
+                color: base_color,
+                width: 2.0,
+                brush: "ink".to_string(),
+                taper: true,
+            },
+            Op::Hatch { polygon, angle, spacing, .. } => Op::Hatch {
+                polygon: polygon.clone(),
+                angle: *angle,
+                spacing: *spacing * 0.8,
+                color: base_color,
+                width: 1.0,
+                jitter: 0.1,
+                cross: false,
+            },
+            Op::Stipple { polygon, spacing, radius, .. } => Op::Stipple {
+                polygon: polygon.clone(),
+                spacing: *spacing,
+                radius: *radius,
+                color: base_color,
+            },
+            Op::Burst { center, inner, outer, rays, .. } => Op::Burst {
+                center: *center,
+                inner: *inner,
+                outer: *outer,
+                rays: *rays,
+                width: 1.4,
+                color: base_color,
+                jitter: 0.2,
+            },
+            Op::Figure { x, y, height, pose, construction, ink, head_only, color, head_radius } => {
+                Op::Figure {
+                    x: *x, y: *y, height: *height,
+                    pose: pose.clone(),
+                    construction: *construction,
+                    ink: *ink,
+                    head_only: *head_only,
+                    color: base_color,
+                    head_radius: *head_radius,
+                }
+            }
+            Op::FigureFlats { x, y, height, pose, color, legs_color, lens_color } => {
+                Op::FigureFlats {
+                    x: *x, y: *y, height: *height,
+                    pose: pose.clone(),
+                    color: base_color,
+                    legs_color: legs_color.map(|c| c.clone()),
+                    lens_color: lens_color.map(|c| c.clone()),
+                }
+            }
+            Op::Skeleton { joints, construction, ink, head_only, color, head_radius } => {
+                Op::Skeleton {
+                    joints: joints.clone(),
+                    construction: *construction,
+                    ink: *ink,
+                    head_only: *head_only,
+                    color: base_color,
+                    head_radius: *head_radius,
+                }
+            }
+            Op::Stroke { .. } => op.clone(),
+        },
+        StylePreset::PencilSketch => match op {
+            Op::Line { from, to, .. } => Op::Line {
+                from: *from,
+                to: *to,
+                color: [0.3, 0.3, 0.3, 0.85],
+                width: 1.4,
+                brush: "pencil".to_string(),
+                taper: true,
+            },
+            Op::Polyline { points, closed, .. } => Op::Polyline {
+                points: points.clone(),
+                closed: *closed,
+                color: [0.3, 0.3, 0.3, 0.85],
+                width: 1.2,
+                brush: "pencil".to_string(),
+                taper: true,
+                smooth: false,
+            },
+            Op::Ellipse { center, radius, rotation, .. } => Op::Ellipse {
+                center: *center,
+                radius: *radius,
+                rotation: *rotation,
+                color: [0.3, 0.3, 0.3, 0.85],
+                width: 1.0,
+                brush: "pencil".to_string(),
+                filled: false,
+            },
+            Op::Arc { center, radius, start_deg, end_deg, .. } => Op::Arc {
+                center: *center,
+                radius: *radius,
+                start_deg: *start_deg,
+                end_deg: *end_deg,
+                color: [0.3, 0.3, 0.3, 0.85],
+                width: 1.0,
+                taper: true,
+            },
+            Op::Bezier { p0, p1, p2, p3, .. } => Op::Bezier {
+                p0: *p0,
+                p1: *p1,
+                p2: *p2,
+                p3: *p3,
+                color: [0.3, 0.3, 0.3, 0.85],
+                width: 1.2,
+                brush: "pencil".to_string(),
+                taper: true,
+            },
+            Op::Hatch { polygon, angle, spacing, .. } => Op::Hatch {
+                polygon: polygon.clone(),
+                angle: *angle,
+                spacing: *spacing * 1.4,
+                color: [0.4, 0.4, 0.4, 0.6],
+                width: 0.8,
+                jitter: 0.3,
+                cross: true,
+            },
+            Op::Stipple { polygon, spacing, radius, .. } => Op::Stipple {
+                polygon: polygon.clone(),
+                spacing: *spacing * 0.7,
+                radius: *radius * 0.8,
+                color: [0.3, 0.3, 0.3, 0.7],
+            },
+            Op::Burst { center, inner, outer, rays, .. } => Op::Burst {
+                center: *center,
+                inner: *inner,
+                outer: *outer,
+                rays: *rays,
+                width: 1.0,
+                color: [0.3, 0.3, 0.3, 0.85],
+                jitter: 0.4,
+            },
+            Op::Figure { x, y, height, pose, construction, ink, head_only, color, head_radius } => {
+                Op::Figure {
+                    x: *x, y: *y, height: *height,
+                    pose: pose.clone(),
+                    construction: *construction,
+                    ink: *ink,
+                    head_only: *head_only,
+                    color: [0.3, 0.3, 0.3, 0.85],
+                    head_radius: *head_radius,
+                }
+            }
+            Op::FigureFlats { x, y, height, pose, color, legs_color, lens_color } => {
+                Op::FigureFlats {
+                    x: *x, y: *y, height: *height,
+                    pose: pose.clone(),
+                    color: [0.3, 0.3, 0.3, 0.85],
+                    legs_color: legs_color.map(|c| c.clone()),
+                    lens_color: lens_color.map(|c| c.clone()),
+                }
+            }
+            Op::Skeleton { joints, construction, ink, head_only, color, head_radius } => {
+                Op::Skeleton {
+                    joints: joints.clone(),
+                    construction: *construction,
+                    ink: *ink,
+                    head_only: *head_only,
+                    color: [0.3, 0.3, 0.3, 0.85],
+                    head_radius: *head_radius,
+                }
+            }
+            Op::Stroke { .. } => op.clone(),
+        },
+        StylePreset::TechnicalBlueprint => match op {
+            Op::Line { from, to, .. } => Op::Line {
+                from: *from,
+                to: *to,
+                color: [0.2, 0.4, 0.6, 1.0],
+                width: 1.0,
+                brush: "ink".to_string(),
+                taper: false,
+            },
+            Op::Polyline { points, closed, .. } => Op::Polyline {
+                points: points.clone(),
+                closed: *closed,
+                color: [0.2, 0.4, 0.6, 1.0],
+                width: 1.0,
+                brush: "ink".to_string(),
+                taper: false,
+                smooth: false,
+            },
+            Op::Ellipse { center, radius, rotation, .. } => Op::Ellipse {
+                center: *center,
+                radius: *radius,
+                rotation: *rotation,
+                color: [0.2, 0.4, 0.6, 1.0],
+                width: 1.0,
+                brush: "ink".to_string(),
+                filled: false,
+            },
+            Op::Arc { center, radius, start_deg, end_deg, .. } => Op::Arc {
+                center: *center,
+                radius: *radius,
+                start_deg: *start_deg,
+                end_deg: *end_deg,
+                color: [0.2, 0.4, 0.6, 1.0],
+                width: 1.0,
+                taper: false,
+            },
+            Op::Bezier { p0, p1, p2, p3, .. } => Op::Bezier {
+                p0: *p0,
+                p1: *p1,
+                p2: *p2,
+                p3: *p3,
+                color: [0.2, 0.4, 0.6, 1.0],
+                width: 1.0,
+                brush: "ink".to_string(),
+                taper: false,
+            },
+            Op::Hatch { polygon, angle, spacing, .. } => Op::Hatch {
+                polygon: polygon.clone(),
+                angle: 45.0,
+                spacing: 8.0,
+                color: [0.2, 0.4, 0.6, 0.5],
+                width: 0.6,
+                jitter: 0.0,
+                cross: true,
+            },
+            Op::Stipple { polygon, spacing, radius, .. } => Op::Stipple {
+                polygon: polygon.clone(),
+                spacing: *spacing * 1.5,
+                radius: *radius * 0.6,
+                color: [0.2, 0.4, 0.6, 0.5],
+            },
+            Op::Burst { center, inner, outer, rays, .. } => Op::Burst {
+                center: *center,
+                inner: *inner,
+                outer: *outer,
+                rays: *rays,
+                width: 0.8,
+                color: [0.2, 0.4, 0.6, 1.0],
+                jitter: 0.0,
+            },
+            Op::Figure { x, y, height, pose, construction, ink, head_only, color, head_radius } => {
+                Op::Figure {
+                    x: *x, y: *y, height: *height,
+                    pose: pose.clone(),
+                    construction: *construction,
+                    ink: *ink,
+                    head_only: *head_only,
+                    color: [0.2, 0.4, 0.6, 1.0],
+                    head_radius: *head_radius,
+                }
+            }
+            Op::FigureFlats { x, y, height, pose, color, legs_color, lens_color } => {
+                Op::FigureFlats {
+                    x: *x, y: *y, height: *height,
+                    pose: pose.clone(),
+                    color: [0.2, 0.4, 0.6, 1.0],
+                    legs_color: legs_color.map(|c| c.clone()),
+                    lens_color: lens_color.map(|c| c.clone()),
+                }
+            }
+            Op::Skeleton { joints, construction, ink, head_only, color, head_radius } => {
+                Op::Skeleton {
+                    joints: joints.clone(),
+                    construction: *construction,
+                    ink: *ink,
+                    head_only: *head_only,
+                    color: [0.2, 0.4, 0.6, 1.0],
+                    head_radius: *head_radius,
+                }
+            }
+            Op::Stroke { .. } => op.clone(),
+        },
+        StylePreset::Screentone => match op {
+            Op::Ellipse { center, radius, .. } => Op::Ellipse {
+                center: *center,
+                radius: [radius[0] * 1.1, radius[1] * 1.1],
+                rotation: 0.0,
+                color: [0.5, 0.5, 0.5, 0.4],
+                width: 0.0,
+                brush: "ink".to_string(),
+                filled: true,
+            },
+            Op::Polyline { points, closed, .. } => Op::Hatch {
+                polygon: points.clone(),
+                angle: 30.0,
+                spacing: 6.0,
+                color: [0.5, 0.5, 0.5, 0.45],
+                width: 0.8,
+                jitter: 0.1,
+                cross: false,
+            },
+            _ => op.clone(),
+        },
+        StylePreset::MarkerRough => match op {
+            Op::Line { from, to, .. } => Op::Line {
+                from: *from,
+                to: *to,
+                color: [0.1, 0.1, 0.1, 0.9],
+                width: 3.0,
+                brush: "marker".to_string(),
+                taper: false,
+            },
+            Op::Polyline { points, closed, .. } => Op::Polyline {
+                points: points.clone(),
+                closed: *closed,
+                color: [0.1, 0.1, 0.1, 0.9],
+                width: 2.8,
+                brush: "marker".to_string(),
+                taper: false,
+                smooth: false,
+            },
+            Op::Ellipse { center, radius, rotation, .. } => Op::Ellipse {
+                center: *center,
+                radius: *radius,
+                rotation: *rotation,
+                color: [0.1, 0.1, 0.1, 0.9],
+                width: 2.5,
+                brush: "marker".to_string(),
+                filled: false,
+            },
+            Op::Arc { center, radius, start_deg, end_deg, .. } => Op::Arc {
+                center: *center,
+                radius: *radius,
+                start_deg: *start_deg,
+                end_deg: *end_deg,
+                color: [0.1, 0.1, 0.1, 0.9],
+                width: 2.5,
+                taper: false,
+            },
+            Op::Bezier { p0, p1, p2, p3, .. } => Op::Bezier {
+                p0: *p0,
+                p1: *p1,
+                p2: *p2,
+                p3: *p3,
+                color: [0.1, 0.1, 0.1, 0.9],
+                width: 2.8,
+                brush: "marker".to_string(),
+                taper: false,
+            },
+            Op::Hatch { polygon, angle, spacing, .. } => Op::Hatch {
+                polygon: polygon.clone(),
+                angle: *angle,
+                spacing: *spacing * 1.2,
+                color: [0.1, 0.1, 0.1, 0.7],
+                width: 1.2,
+                jitter: 0.25,
+                cross: false,
+            },
+            Op::Stipple { polygon, spacing, radius, .. } => Op::Stipple {
+                polygon: polygon.clone(),
+                spacing: *spacing * 0.9,
+                radius: *radius * 1.1,
+                color: [0.1, 0.1, 0.1, 0.8],
+            },
+            Op::Burst { center, inner, outer, rays, .. } => Op::Burst {
+                center: *center,
+                inner: *inner,
+                outer: *outer,
+                rays: *rays,
+                width: 2.2,
+                color: [0.1, 0.1, 0.1, 0.9],
+                jitter: 0.3,
+            },
+            Op::Figure { x, y, height, pose, construction, ink, head_only, color, head_radius } => {
+                Op::Figure {
+                    x: *x, y: *y, height: *height,
+                    pose: pose.clone(),
+                    construction: *construction,
+                    ink: *ink,
+                    head_only: *head_only,
+                    color: [0.1, 0.1, 0.1, 0.9],
+                    head_radius: *head_radius,
+                }
+            }
+            Op::FigureFlats { x, y, height, pose, color, legs_color, lens_color } => {
+                Op::FigureFlats {
+                    x: *x, y: *y, height: *height,
+                    pose: pose.clone(),
+                    color: [0.1, 0.1, 0.1, 0.9],
+                    legs_color: legs_color.map(|c| c.clone()),
+                    lens_color: lens_color.map(|c| c.clone()),
+                }
+            }
+            Op::Skeleton { joints, construction, ink, head_only, color, head_radius } => {
+                Op::Skeleton {
+                    joints: joints.clone(),
+                    construction: *construction,
+                    ink: *ink,
+                    head_only: *head_only,
+                    color: [0.1, 0.1, 0.1, 0.9],
+                    head_radius: *head_radius,
+                }
+            }
+            Op::Stroke { .. } => op.clone(),
+        },
+    }
+}
+
+/// Convert an image to kernel `Op`s with a style preset applied.
+pub fn image_to_styled_ops(
+    path: &str,
+    threshold: u8,
+    epsilon: f32,
+    preset: StylePreset,
+) -> anyhow::Result<Vec<Op>> {
+    let ops = image_to_ops(path, threshold, epsilon)?;
+    Ok(ops.into_iter().map(|op| apply_style_preset(&op, preset)).collect())
+}
+
+/// Apply a style preset to all Ops in a Vec.
+pub fn apply_style_to_ops(ops: &[Op], preset: StylePreset) -> Vec<Op> {
+    ops.iter().map(|op| apply_style_preset(op, preset)).collect()
+}
+
+impl std::fmt::Display for StylePreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StylePreset::MangaInk => write!(f, "Manga Ink"),
+            StylePreset::PencilSketch => write!(f, "Pencil Sketch"),
+            StylePreset::TechnicalBlueprint => write!(f, "Technical Blueprint"),
+            StylePreset::Screentone => write!(f, "Screentone"),
+            StylePreset::MarkerRough => write!(f, "Marker Rough"),
+        }
+    }
+}
 
 /// Convert a grayscale image to a set of dark-pixel contours.
 /// Returns a vector of polylines (each a Vec<(x, y)> in pixel space).
@@ -299,13 +798,81 @@ fn default_line(from: [f32; 2], to: [f32; 2]) -> Op {
     }
 }
 
+/// Median luma of an image (sampled via a fixed stride for speed).
+pub fn median_luma(img: &GrayImage) -> u8 {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return 255;
+    }
+    let total = w as u64 * h as u64;
+    let step = (total / 100_000).max(1);
+    let mut hist = [0u64; 256];
+    let mut count = 0u64;
+    let mut idx = 0u64;
+    for y in 0..h {
+        for x in 0..w {
+            idx += 1;
+            if idx % step != 0 {
+                continue;
+            }
+            let v = img.get_pixel(x, y).0[0] as usize;
+            hist[v] += 1;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return 255;
+    }
+    let half = count / 2;
+    let mut acc = 0u64;
+    for (v, &c) in hist.iter().enumerate() {
+        acc += c;
+        if acc >= half {
+            return v as u8;
+        }
+    }
+    255
+}
+
+/// Detect bright-on-dark images (median luma < 100) and return an inverted
+/// copy so the foreground becomes the extracted marks. Handles fluorescence
+/// microscopy, night photos, and negative scans with the same rule.
+fn auto_polarity(img: &GrayImage) -> std::borrow::Cow<'_, GrayImage> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return std::borrow::Cow::Borrowed(img);
+    }
+    if median_luma(img) < 100 {
+        let mut out = GrayImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = img.get_pixel(x, y).0[0];
+                out.put_pixel(x, y, image::Luma([255 - v]));
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(img)
+    }
+}
+
 /// Convert a `GrayImage` to kernel `Op`s with shape detection.
 pub fn gray_image_to_ops(
     img: &GrayImage,
     threshold: u8,
     epsilon: f32,
 ) -> Vec<Op> {
-    let contours = image_to_contours(img, threshold);
+    // Fluorescence / night / negative-scan images are bright-on-dark. Detecting
+    // the polarity and inverting keeps the foreground as the extracted marks.
+    let working = auto_polarity(img);
+    let mut contours = image_to_contours(&working, threshold);
+    // Drop tiny specks (JPEG grain, anti-aliasing debris).
+    contours.retain(|c| c.len() >= MIN_COMPONENT_PIXELS);
+    // Keep the biggest components first, then cap so rendering stays sane.
+    if contours.len() > MAX_MARKS {
+        contours.sort_by(|a, b| b.len().cmp(&a.len()));
+        contours.truncate(MAX_MARKS);
+    }
     let mut ops = Vec::new();
     for contour in contours {
         if contour.len() < 2 {
@@ -320,16 +887,88 @@ pub fn gray_image_to_ops(
     ops
 }
 
+/// Sobel edge-magnitude mask: strong-gradient pixels become black
+/// (foreground), flat regions white. Feeding this to the contour tracer
+/// yields line-art strokes instead of filled blobs — the difference between
+/// a "posterized" look and something that reads as a drawing/sketch.
+pub fn edge_mask(img: &GrayImage, edge_threshold: u8) -> GrayImage {
+    let (w, h) = img.dimensions();
+    let mut out = GrayImage::from_pixel(w, h, image::Luma([255u8]));
+    if w < 3 || h < 3 {
+        return out;
+    }
+    let t = edge_threshold as f32;
+    let p = |xx: u32, yy: u32| img.get_pixel(xx, yy).0[0] as i32;
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let gx = -p(x - 1, y - 1) + p(x + 1, y - 1) - 2 * p(x - 1, y)
+                + 2 * p(x + 1, y)
+                - p(x - 1, y + 1)
+                + p(x + 1, y + 1);
+            let gy = -p(x - 1, y - 1) - 2 * p(x, y - 1) - p(x + 1, y - 1)
+                + p(x - 1, y + 1)
+                + 2 * p(x, y + 1)
+                + p(x + 1, y + 1);
+            let mag = ((gx * gx + gy * gy) as f32).sqrt() / 4.0;
+            if mag >= t {
+                out.put_pixel(x, y, image::Luma([0u8]));
+            }
+        }
+    }
+    out
+}
+
+/// Vectorize a grayscale image along its edges (line-art redraw).
+pub fn gray_image_to_edge_ops(img: &GrayImage, edge_threshold: u8, epsilon: f32) -> Vec<Op> {
+    let mask = edge_mask(img, edge_threshold);
+    gray_image_to_ops(&mask, 128, epsilon)
+}
+
+/// Load an image file and vectorize it as edge strokes.
+pub fn image_to_edge_ops(path: &str, edge_threshold: u8, epsilon: f32) -> anyhow::Result<Vec<Op>> {
+    let img = load_gray_normalized(path, DEFAULT_MAX_DIM)?;
+    Ok(gray_image_to_edge_ops(&img, edge_threshold, epsilon))
+}
+
+/// Load any supported image file as a normalized grayscale buffer:
+/// downscale to `max_dim`, composite alpha over white (so transparent PNGs
+/// don't turn their background into one giant dark blob), then convert to
+/// luma. This is what lets the same pipeline accept JPEGs, PNGs, and
+/// transparent clip-art without special-casing at the call site.
+pub fn load_gray_normalized(path: &str, max_dim: u32) -> anyhow::Result<GrayImage> {
+    use image::ImageReader;
+    let mut img = ImageReader::open(path)?.decode()?;
+    if img.width() > max_dim || img.height() > max_dim {
+        img = img.thumbnail(max_dim, max_dim);
+    }
+    Ok(composite_to_gray(&img))
+}
+
+/// Composite a DynamicImage (any format) over a white background and return
+/// 8-bit luma. Alpha is honored; opaque images pass through unchanged.
+fn composite_to_gray(img: &image::DynamicImage) -> GrayImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = GrayImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let p = rgba.get_pixel(x, y);
+            let a = p.0[3] as f32 / 255.0;
+            let l = 0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32;
+            let composited = (l * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0);
+            out.put_pixel(x, y, image::Luma([composited as u8]));
+        }
+    }
+    out
+}
+
 /// Convert an image file to kernel `Op`s with shape detection.
 pub fn image_to_ops(
     path: &str,
     threshold: u8,
     epsilon: f32,
 ) -> anyhow::Result<Vec<Op>> {
-    use image::ImageReader;
-    let img = ImageReader::open(path)?
-        .decode()?
-        .into_luma8();
+    let img = load_gray_normalized(path, DEFAULT_MAX_DIM)?;
     Ok(gray_image_to_ops(&img, threshold, epsilon))
 }
 
@@ -372,10 +1011,7 @@ pub fn image_to_strokes(
     epsilon: f32,
     samples_per_segment: usize,
 ) -> anyhow::Result<Vec<Stroke>> {
-    use image::ImageReader;
-    let img = ImageReader::open(path)?
-        .decode()?
-        .into_luma8();
+    let img = load_gray_normalized(path, DEFAULT_MAX_DIM)?;
     let contours = image_to_contours(&img, threshold);
     let mut strokes = Vec::new();
     for contour in contours {
@@ -518,6 +1154,29 @@ mod tests {
         for mark in doc.ordered_marks() {
             assert_eq!(mark.layer.as_deref(), Some("extracted"));
         }
+    }
+
+    #[test]
+    fn edge_mask_marks_gradient_pixels() {
+        let img = test_image();
+        let mask = edge_mask(&img, 40);
+        let dark = mask.pixels().filter(|p| p.0[0] < 128).count();
+        let white = mask.pixels().filter(|p| p.0[0] == 255).count();
+        assert!(dark > 20, "edge mask should mark gradient pixels, got {dark}");
+        assert!(white > 1000, "flat regions should stay white, got {white}");
+    }
+
+    #[test]
+    fn edge_ops_produce_line_like_output() {
+        let img = test_image();
+        let ops = gray_image_to_edge_ops(&img, 40, 2.0);
+        assert!(!ops.is_empty(), "edge extraction should produce ops");
+        let ellipses = ops.iter().filter(|o| matches!(o, Op::Ellipse { .. })).count();
+        assert!(
+            ellipses * 2 < ops.len(),
+            "edge ops should mostly be lines/polylines, got {ellipses} ellipses / {} ops",
+            ops.len()
+        );
     }
 
     #[test]

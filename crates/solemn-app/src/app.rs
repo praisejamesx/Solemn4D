@@ -18,6 +18,7 @@ use solemn_engine::smooth::{self, BrushPreset, PressureCurve, LazyBrush, LazyBru
 use solemn_engine::stroke::{Point, BrushType};
 use solemn_engine::stroke::Stroke as EngineStroke;
 use solemn_engine::kernel;
+use solemn_engine::kernel::document::MarkId;
 
 use crate::icons::{self, Icon};
 use crate::theme;
@@ -234,6 +235,10 @@ pub struct SolemnApp {
     pub kernel_component_scale: f32,
     pub kernel_component_dx: f32,
     pub kernel_component_dy: f32,
+    pub kernel_style_preset: String,
+    pub kernel_extract_mode: String,
+    pub kernel_image_dir: String,
+    pub kernel_image_list: Vec<String>,
     // ── kernel drawing language ────────────────────────────────────
     // ── kernel drawing language ────────────────────────────────────
     // ── kernel drawing language ────────────────────────────────────
@@ -346,8 +351,13 @@ impl SolemnApp {
               kernel_component_scale: 1.0,
               kernel_component_dx: 0.0,
               kernel_component_dy: 0.0,
+              kernel_style_preset: "Manga Ink".to_string(),
+              kernel_extract_mode: "edge".to_string(),
+              kernel_image_dir: "C:\\Users\\PRAISE\\Downloads\\Solemn4D_demo".to_string(),
+              kernel_image_list: Vec::new(),
         };
         app.kernel_load_demo();
+        app.kernel_refresh_images();
         if let Err(err) = demo_result {
             app.status = format!("DEMO FAILED // {err}");
         } else {
@@ -1554,6 +1564,69 @@ impl SolemnApp {
                 self.kernel_extract_image();
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(micro_text("extract mode"));
+            egui::ComboBox::from_id_source("kernel_extract_mode")
+                .selected_text(match self.kernel_extract_mode.as_str() {
+                    "edge" => "edges (line art)",
+                    _ => "fills (posterize)",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.kernel_extract_mode,
+                        "edge".to_string(),
+                        "edges (line art)",
+                    );
+                    ui.selectable_value(
+                        &mut self.kernel_extract_mode,
+                        "fill".to_string(),
+                        "fills (posterize)",
+                    );
+                });
+            if mini_button(ui, "REDRAW IMAGE", false).clicked() {
+                self.kernel_redraw_image();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(micro_text("image folder"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.kernel_image_dir)
+                    .desired_width(220.0)
+                    .font(egui::FontId::new(9.0, egui::FontFamily::Monospace)),
+            );
+            if mini_button(ui, "REFRESH", false).clicked() {
+                self.kernel_refresh_images();
+            }
+        });
+        if !self.kernel_image_list.is_empty() {
+            ui.label(micro_text("pick image"));
+            let names = self.kernel_image_list.clone();
+            let dir = self.kernel_image_dir.clone();
+            egui::ScrollArea::vertical()
+                .max_height(66.0)
+                .show(ui, |ui| {
+                    for name in names {
+                        let selected = self.kernel_image_path.ends_with(&name);
+                        if ui
+                            .selectable_label(
+                                selected,
+                                egui::RichText::new(format!("  {name}"))
+                                    .size(8.0)
+                                    .font(egui::FontId::new(8.0, egui::FontFamily::Monospace)),
+                            )
+                            .clicked()
+                        {
+                            let sep = if dir.contains('\\') { '\\' } else { '/' };
+                            self.kernel_image_path = format!(
+                                "{}{}{}",
+                                dir.trim_end_matches(|c| c == '\\' || c == '/'),
+                                sep,
+                                name
+                            );
+                        }
+                    }
+                });
+        }
         ui.add_space(2.0);
 
         // ── Component controls ────────────────────────────────────────
@@ -1625,6 +1698,26 @@ impl SolemnApp {
                 self.kernel_translate_component(&name, dx, dy);
             }
         });
+        ui.add_space(2.0);
+
+        // ── Style restyle ─────────────────────────────────────────────
+        ui.label(micro_text("redraw style"));
+        egui::ComboBox::from_label("")
+            .selected_text(&self.kernel_style_preset)
+            .show_ui(ui, |ui| {
+                for preset in [
+                    "Manga Ink",
+                    "Pencil Sketch",
+                    "Technical Blueprint",
+                    "Screentone",
+                    "Marker Rough",
+                ] {
+                    ui.selectable_value(&mut self.kernel_style_preset, preset.to_string(), preset);
+                }
+            });
+        if mini_button(ui, "REDRAW STYLE", false).clicked() {
+            self.kernel_redraw_style();
+        }
 
         if !self.kernel_log.is_empty() {
             ui.add_space(2.0);
@@ -1834,6 +1927,104 @@ impl SolemnApp {
         }
     }
 
+    /// Scan `kernel_image_dir` for image files and populate the pick list.
+    pub fn kernel_refresh_images(&mut self) {
+        self.kernel_image_list.clear();
+        let dir = self.kernel_image_dir.trim().to_string();
+        if dir.is_empty() {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut names: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    let ext = p
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    match ext.as_deref() {
+                        Some("png") | Some("jpg") | Some("jpeg") | Some("webp")
+                        | Some("bmp") | Some("gif") => {
+                            p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string())
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            names.sort();
+            self.kernel_image_list = names;
+        }
+        self.kernel_log_push(format!(
+            "KERNEL // scanned {} ({} images)",
+            dir,
+            self.kernel_image_list.len()
+        ));
+    }
+
+    /// One-click redraw: load the chosen image, vectorize with the selected
+    /// mode (edge line-art or fill posterize), apply the selected style
+    /// preset, and replace the kernel document. This is the "select an image
+    /// and turn it into a drawing in front of me" flow.
+    pub fn kernel_redraw_image(&mut self) {
+        let path = self.kernel_image_path.trim().to_string();
+        if path.is_empty() {
+            self.kernel_log_push("KERNEL // REDRAW: no image path".into());
+            return;
+        }
+        let preset = match self.kernel_style_preset.as_str() {
+            "Manga Ink" => solemn_engine::vectorize::StylePreset::MangaInk,
+            "Pencil Sketch" => solemn_engine::vectorize::StylePreset::PencilSketch,
+            "Technical Blueprint" => solemn_engine::vectorize::StylePreset::TechnicalBlueprint,
+            "Screentone" => solemn_engine::vectorize::StylePreset::Screentone,
+            "Marker Rough" => solemn_engine::vectorize::StylePreset::MarkerRough,
+            _ => solemn_engine::vectorize::StylePreset::MangaInk,
+        };
+        let mode = self.kernel_extract_mode.clone();
+
+        let gray = match solemn_engine::vectorize::load_gray_normalized(
+            &path,
+            solemn_engine::vectorize::DEFAULT_MAX_DIM,
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                self.kernel_log_push(format!("KERNEL // REDRAW LOAD ERROR: {e}"));
+                self.status = "KERNEL // REDRAW ERROR".to_string();
+                return;
+            }
+        };
+        let (w, h) = gray.dimensions();
+
+        let ops = if mode == "edge" {
+            solemn_engine::vectorize::gray_image_to_edge_ops(&gray, 40, 1.5)
+        } else {
+            solemn_engine::vectorize::gray_image_to_ops(&gray, 128, 2.0)
+        };
+        let mark_count = ops.len();
+
+        let mut doc = solemn_engine::kernel::Document::new();
+        for op in &ops {
+            let styled = solemn_engine::vectorize::apply_style_preset(op, preset);
+            let mut sm = solemn_engine::kernel::document::StyledMark::new(styled);
+            sm.layer = Some("redraw".to_string());
+            doc.add_mark_to(sm, Some("redraw"));
+        }
+        let comp_count = doc.group_by_proximity(25.0, "redraw");
+        self.kernel_doc = doc;
+
+        let report = self.kernel_doc.senses_report();
+        let file = path
+            .rsplit(|c| c == '\\' || c == '/')
+            .next()
+            .unwrap_or(&path)
+            .to_string();
+        self.kernel_log_push(format!(
+            "KERNEL // redraw '{file}' as {} [{mode}] | {mark_count} marks | {comp_count} components | ~{} strokes | {w}x{h}",
+            self.kernel_style_preset, report.total_strokes_estimate
+        ));
+        self.status = format!("KERNEL // REDRAWN {mark_count} MARKS AS {}", self.kernel_style_preset);
+    }
+
     /// Scale a named component by factor s (e.g. "make the tail longer").
     pub fn kernel_scale_component(&mut self, component_name: &str, s: f32) {
         let comp_id = self
@@ -1870,6 +2061,36 @@ impl SolemnApp {
                 "KERNEL // component '{component_name}' not found"
             ));
         }
+    }
+
+    /// Re-style every mark in the document with the selected style preset.
+    /// This is the "redraw in style" operation: same geometry, new look.
+    pub fn kernel_redraw_style(&mut self) {
+        let preset = match self.kernel_style_preset.as_str() {
+            "Manga Ink" => solemn_engine::vectorize::StylePreset::MangaInk,
+            "Pencil Sketch" => solemn_engine::vectorize::StylePreset::PencilSketch,
+            "Technical Blueprint" => solemn_engine::vectorize::StylePreset::TechnicalBlueprint,
+            "Screentone" => solemn_engine::vectorize::StylePreset::Screentone,
+            "Marker Rough" => solemn_engine::vectorize::StylePreset::MarkerRough,
+            _ => solemn_engine::vectorize::StylePreset::MangaInk,
+        };
+
+        let marks: Vec<MarkId> = self.kernel_doc.marks.keys().copied().collect();
+        let mut restyled = 0;
+        for mid in marks {
+            if let Some(mark) = self.kernel_doc.marks.get_mut(&mid) {
+                mark.op = solemn_engine::vectorize::apply_style_preset(&mark.op, preset);
+                restyled += 1;
+            }
+        }
+
+        let report = self.kernel_doc.senses_report();
+        self.kernel_log_push(format!(
+            "KERNEL // restyled {restyled} marks as '{}' | strokes≈{}",
+            self.kernel_style_preset,
+            report.total_strokes_estimate
+        ));
+        self.status = format!("KERNEL // RESTYLED AS {}", self.kernel_style_preset);
     }
 
     /// Create a new empty component.
