@@ -10,14 +10,14 @@
 //! edge, a fold, a shadow terminator or a rhythm line, and omit the rest.
 
 use anyhow::{anyhow, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::stroke::{BrushType, Point, Stroke};
 
 // ── Scalar geometry ─────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct V2 {
     pub x: f32,
     pub y: f32,
@@ -27,7 +27,10 @@ impl V2 {
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
-    fn from(a: [f32; 2]) -> Self {
+    pub fn zero() -> Self {
+        Self { x: 0.0, y: 0.0 }
+    }
+    pub fn from(a: [f32; 2]) -> Self {
         Self { x: a[0], y: a[1] }
     }
     fn add(self, o: V2) -> V2 {
@@ -156,13 +159,15 @@ pub fn ellipse_points(center: V2, rx: f32, ry: f32, rotation_deg: f32, segments:
 
 // ── Style ───────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Style {
     pub color: [f32; 4],
     pub width: f32,
     pub brush: BrushType,
     pub taper: bool,
     pub jitter: f32,
+    pub fill: Option<[f32; 4]>,
+    pub opacity: f32,
 }
 
 impl Default for Style {
@@ -173,6 +178,8 @@ impl Default for Style {
             brush: BrushType::Ink,
             taper: true,
             jitter: 0.0,
+            fill: None,
+            opacity: 1.0,
         }
     }
 }
@@ -215,6 +222,9 @@ impl Style {
     fn with_jitter(mut self, j: f32) -> Self {
         self.jitter = j;
         self
+    }
+    pub fn none() -> Self {
+        Self { color: [0.0, 0.0, 0.0, 0.0], width: 1.0, brush: BrushType::Ink, taper: true, jitter: 0.0, fill: None, opacity: 1.0 }
     }
 }
 
@@ -365,7 +375,7 @@ pub fn radial_burst(center: V2, inner: f32, outer: f32, rays: usize, jitter: f32
 
 /// Named anatomical landmarks. Missing joints fall back to a proportioned
 /// T-pose so an agent can specify only the points it cares about.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Joints {
     #[serde(default)]
     pub head: Option<[f32; 2]>,
@@ -1544,7 +1554,7 @@ fn d_brush() -> String {
     "ink".to_string()
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     Stroke {
@@ -2099,3 +2109,9 @@ mod tests {
         assert!(strokes.len() > 20);
     }
 }
+
+// ── Document layer: marks, layers, frames, sequences ────────────────────
+
+pub mod document;
+pub use document::*;
+pub mod compiler;

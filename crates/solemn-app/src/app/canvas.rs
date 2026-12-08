@@ -338,6 +338,18 @@ impl SolemnApp {
                     render_shape(&painter, &preview, origin, zoom, 1.0);
                 }
 
+                // ── Kernel drawing language ──────────────────────────────
+                // Each mark is an `Op`; resolve it through the real kernel
+                // compiler so taper, hatching, figures and brushes all match
+                // the exported art rather than a simplified re-draw.
+                for sm in self.kernel_doc.ordered_marks() {
+                    let strokes =
+                        solemn_engine::kernel::compile_ops(std::slice::from_ref(&sm.op));
+                    for stroke in &strokes {
+                        render_stroke(&painter, stroke, origin, zoom, sm.style.opacity);
+                    }
+                }
+
                 // Page frame and selection handles.
                 painter.rect_stroke(
                     page_rect,
@@ -1394,3 +1406,4 @@ fn render_sfx(
         true,
     );
 }
+

@@ -17,6 +17,7 @@ use solemn_engine::server::{self, Job, ServerHandle};
 use solemn_engine::smooth::{self, BrushPreset, PressureCurve, LazyBrush, LazyBrushConfig, stroke_width};
 use solemn_engine::stroke::{Point, BrushType};
 use solemn_engine::stroke::Stroke as EngineStroke;
+use solemn_engine::kernel;
 
 use crate::icons::{self, Icon};
 use crate::theme;
@@ -158,6 +159,10 @@ pub enum DragState {
     Pan,
 }
 
+/// A composed opening study for the drawing language. The script lives in the
+/// engine so it can be validated in unit tests (see `kernel::compiler`).
+pub const DEMO_KERNEL_SCRIPT: &str = solemn_engine::kernel::compiler::DEMO_SCRIPT;
+
 pub struct SolemnApp {
     pub doc: Document,
     pub library: AssetLibrary,
@@ -219,6 +224,23 @@ pub struct SolemnApp {
     // ── side terminal ──────────────────────────────────────────────
     pub terminal: Option<terminal::TerminalState>,
     pub terminal_error: Option<String>,
+    // ── kernel drawing language ────────────────────────────────────
+    pub kernel_doc: solemn_engine::kernel::Document,
+    pub kernel_prompt: String,
+    pub kernel_log: Vec<String>,
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
+    // ── kernel drawing language ────────────────────────────────────
 }
 
 /// A stroke being drawn live by an MCP agent.
@@ -309,7 +331,11 @@ impl SolemnApp {
             replay_shapes: Vec::new(),
             terminal: None,
             terminal_error: None,
+              kernel_doc: solemn_engine::kernel::Document::new(),
+              kernel_prompt: DEMO_KERNEL_SCRIPT.to_string(),
+              kernel_log: vec!["KERNEL // ready".to_string()],
         };
+        app.kernel_load_demo();
         if let Err(err) = demo_result {
             app.status = format!("DEMO FAILED // {err}");
         } else {
@@ -1448,6 +1474,52 @@ impl SolemnApp {
             }
         });
 
+        ui.add_space(6.0);
+        section_header(ui, icons::Icon::Terminal, "KERNEL DRAWING LANGUAGE");
+        ui.add_space(2.0);
+        ui.label(
+            micro_text("kernel commands → vector geometry. Each line is one drawing op.")
+        );
+        ui.add_space(2.0);
+        ui.label(micro_text("kernel script"));
+        egui::ScrollArea::vertical()
+            .max_height(120.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.kernel_prompt)
+                        .desired_rows(4)
+                        .font(egui::FontId::new(9.0, egui::FontFamily::Monospace)),
+                );
+            });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if mini_button(ui, "KERNEL DRAW", false).clicked() {
+                self.kernel_draw_prompt();
+            }
+            if mini_button(ui, "DEMO", false).clicked() {
+                self.kernel_load_demo();
+            }
+            if mini_button(ui, "CLEAR", false).clicked() {
+                self.kernel_doc = solemn_engine::kernel::Document::new();
+                self.kernel_prompt.clear();
+                self.kernel_log.clear();
+                self.kernel_log_push("KERNEL // reset".into());
+            }
+        });
+
+        if !self.kernel_log.is_empty() {
+            ui.add_space(2.0);
+            ui.label(micro_text("kernel log"));
+            for line in self.kernel_log.iter().rev().take(6) {
+                ui.label(
+                    egui::RichText::new(format!("› {line}"))
+                        .size(8.0)
+                        .color(theme::MUTED)
+                        .font(egui::FontId::new(8.0, egui::FontFamily::Monospace)),
+                );
+            }
+        }
+
         let tool_count = command::tool_definitions()
             .get("tools")
             .and_then(|t| t.as_array())
@@ -1497,6 +1569,66 @@ impl SolemnApp {
             self.ai_log.remove(0);
         }
         self.push_log(line);
+    }
+
+    pub fn kernel_log_push(&mut self, line: String) {
+        self.kernel_log.push(line.clone());
+        if self.kernel_log.len() > 24 {
+            self.kernel_log.remove(0);
+        }
+        self.push_log(line);
+    }
+
+    pub fn kernel_load_demo(&mut self) {
+        self.kernel_prompt = DEMO_KERNEL_SCRIPT.to_string();
+        self.kernel_doc = solemn_engine::kernel::Document::new();
+        self.kernel_draw_prompt();
+    }
+
+    pub fn kernel_draw_prompt(&mut self) {
+        let text = self.kernel_prompt.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+
+        // `clear` as the first command wipes the document before drawing.
+        let first_cmd = text
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if first_cmd == "clear" || first_cmd == "reset" {
+            self.kernel_doc = solemn_engine::kernel::Document::new();
+        }
+        let script = if first_cmd == "clear" || first_cmd == "reset" {
+            text.lines()
+                .filter(|l| !l.trim().eq_ignore_ascii_case("clear"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            text.clone()
+        };
+
+        match kernel::compiler::compile(&script, &self.kernel_doc) {
+            Ok(result) => {
+                let count = result.mark_count();
+                match kernel::compiler::apply(&mut self.kernel_doc, &result) {
+                    Ok(_) => {
+                        self.kernel_log_push(format!("KERNEL // drew {count} marks"));
+                        self.status = format!("KERNEL // DREW {count} MARKS");
+                    }
+                    Err(err) => {
+                        self.kernel_log_push(format!("KERNEL // APPLY ERROR: {err}"));
+                        self.status = format!("KERNEL // ERROR: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                self.kernel_log_push(format!("KERNEL // COMPILE ERROR: {err}"));
+                self.status = format!("KERNEL // ERROR: {err}");
+            }
+        }
     }
 
     /// Turn a natural-language prompt into a storyboard spec JSON string.
