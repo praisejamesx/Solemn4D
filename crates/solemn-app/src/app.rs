@@ -229,6 +229,7 @@ pub struct SolemnApp {
     pub kernel_prompt: String,
     pub kernel_log: Vec<String>,
     pub kernel_file: String,
+    pub kernel_image_path: String,
     // ── kernel drawing language ────────────────────────────────────
     // ── kernel drawing language ────────────────────────────────────
     // ── kernel drawing language ────────────────────────────────────
@@ -336,6 +337,7 @@ impl SolemnApp {
               kernel_prompt: DEMO_KERNEL_SCRIPT.to_string(),
               kernel_log: vec!["KERNEL // ready".to_string()],
               kernel_file: "drawing.solemn".to_string(),
+              kernel_image_path: String::new(),
         };
         app.kernel_load_demo();
         if let Err(err) = demo_result {
@@ -1532,6 +1534,18 @@ impl SolemnApp {
                 }
             }
         });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(micro_text("image → vector"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.kernel_image_path)
+                    .desired_width(200.0)
+                    .font(egui::FontId::new(9.0, egui::FontFamily::Monospace)),
+            );
+            if mini_button(ui, "EXTRACT IMAGE", false).clicked() {
+                self.kernel_extract_image();
+            }
+        });
 
         if !self.kernel_log.is_empty() {
             ui.add_space(2.0);
@@ -1681,6 +1695,40 @@ impl SolemnApp {
             Err(err) => {
                 self.kernel_log_push(format!("KERNEL // COMPILE ERROR: {err}"));
                 self.status = format!("KERNEL // ERROR: {err}");
+            }
+        }
+    }
+
+    /// Extract vector geometry from a raster image and apply it to the kernel
+    /// Document. This is the image → vector bridge: a sketch, photo, or
+    /// diagram becomes editable kernel marks (lines, ellipses, polylines)
+    /// that can be tweaked, restyled, and saved as .solemn.
+    pub fn kernel_extract_image(&mut self) {
+        let path = self.kernel_image_path.trim();
+        if path.is_empty() {
+            self.kernel_log_push("KERNEL // EXTRACT: no image path".into());
+            return;
+        }
+        match solemn_engine::vectorize::image_to_document(
+            path,
+            &mut self.kernel_doc,
+            128,   // threshold
+            2.0,   // epsilon (RDP simplification tolerance)
+            Some("extracted"),
+        ) {
+            Ok(id_map) => {
+                let count = id_map.len();
+                let report = self.kernel_doc.senses_report();
+                self.kernel_log_push(format!(
+                    "KERNEL // extracted {count} marks from image | strokes≈{} | layers={}",
+                    report.total_strokes_estimate,
+                    report.layers.len()
+                ));
+                self.status = format!("KERNEL // EXTRACTED {count} MARKS");
+            }
+            Err(err) => {
+                self.kernel_log_push(format!("KERNEL // EXTRACT ERROR: {err}"));
+                self.status = format!("KERNEL // EXTRACT ERROR: {err}");
             }
         }
     }
