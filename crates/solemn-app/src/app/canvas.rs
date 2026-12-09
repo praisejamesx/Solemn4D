@@ -71,6 +71,8 @@ impl SolemnApp {
                 let origin = self.page_origin();
                 let zoom = self.zoom;
 
+                // Demo page content is hidden while a redraw owns the canvas.
+                if !self.redraw_focus {
                 // Panels are backgrounds, so they go down first.
                 for panel in &self.doc.page.panels {
                     if panel.visible {
@@ -136,10 +138,11 @@ impl SolemnApp {
                     let uv = egui::Rect::from_x_y_ranges(0.0..=1.0, 0.0..=1.0);
                     painter.image(handle.id(), screen_rect, uv, Color32::WHITE);
                 }
+                }
 
                 // Guides.
                 let page_rect = self.page_rect();
-                if self.show_grid {
+                if !self.redraw_focus && self.show_grid {
                     ui::draw_grid(&painter, page_rect, 32.0 * zoom, theme::grid());
                 }
 
@@ -176,7 +179,7 @@ impl SolemnApp {
 
                 // Replay assembles committed shapes in document order with a
                 // short fade, so the page visibly constructs itself.
-                if replaying && !self.replay_shapes.is_empty() {
+                if !self.redraw_focus && replaying && !self.replay_shapes.is_empty() {
                     let n = self.replay_shapes.len() as f32;
                     let shape_step = (6.0 / n).clamp(0.02, 0.14);
                     for (i, (shape, op)) in self.replay_shapes.iter().enumerate() {
@@ -232,6 +235,9 @@ impl SolemnApp {
                 };
                 let mut last_tip: Option<Pos2> = None;
                 for (si, stroke) in self.doc.agent_strokes.iter().enumerate() {
+                    if self.redraw_focus {
+                        continue;
+                    }
                     let n = stroke.points.len();
                     if n < 2 {
                         continue;

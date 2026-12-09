@@ -252,6 +252,8 @@ pub struct SolemnApp {
     pub redraw_focus: bool,
     /// Original demo page size, restored when leaving redraw focus.
     pub demo_page_size: (f32, f32),
+    /// Dev hook: `SOLEMN_REDRAW_PATH` triggers one redraw on the first frame.
+    pub autorun_redraw_done: bool,
 }
 
 /// A stroke being drawn live by an MCP agent.
@@ -402,6 +404,7 @@ impl SolemnApp {
               kernel_wash_on: true,
               redraw_focus: false,
               demo_page_size,
+              autorun_redraw_done: false,
         };
         app.kernel_load_demo();
         app.kernel_refresh_images();
@@ -1659,6 +1662,10 @@ impl SolemnApp {
                 self.redraw_focus = false;
                 self.doc.page.width = self.demo_page_size.0;
                 self.doc.page.height = self.demo_page_size.1;
+                // Drop the redraw so the comic page is not overdrawn by it.
+                self.kernel_doc = solemn_engine::kernel::Document::new();
+                self.kernel_anim = None;
+                self.kernel_wash = None;
                 self.centered = false;
             }
         });
@@ -2727,6 +2734,17 @@ impl SolemnApp {
 
 impl eframe::App for SolemnApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Dev hook: kick off one redraw from an env var so headless verification
+        // and demos can show the real canvas without manual clicking.
+        if !self.autorun_redraw_done {
+            self.autorun_redraw_done = true;
+            if let Ok(path) = std::env::var("SOLEMN_REDRAW_PATH") {
+                if !path.trim().is_empty() {
+                    self.kernel_image_path = path.trim().to_string();
+                    self.kernel_redraw_image();
+                }
+            }
+        }
         // Drag-and-drop an image straight from the OS: select + redraw instantly.
         let dropped: Option<std::path::PathBuf> = ctx.input(|i| {
             i.raw

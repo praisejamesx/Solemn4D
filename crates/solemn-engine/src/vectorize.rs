@@ -1360,9 +1360,10 @@ fn bridge_gaps(paths: &[Vec<(f32, f32)>], max_gap: f32) -> Vec<([f32; 2], [f32; 
             }
             let ab = vnorm(b.pt[0] - a.pt[0], b.pt[1] - a.pt[1]);
             let ba = [-ab[0], -ab[1]];
-            // At least one tangent must point across the gap, so parallel
-            // strokes (hatching) are not stitched together.
-            if vdot(a.dir, ab).max(vdot(b.dir, ba)) < 0.3 {
+            // Both tangents must run roughly ALONG the bridge (either
+            // direction). A perpendicular spur would otherwise be stitched
+            // onto the line as a crosshair tick.
+            if vdot(a.dir, ab).abs().min(vdot(b.dir, ba).abs()) < 0.3 {
                 continue;
             }
             if best[i].map(|(_, bd)| d < bd).unwrap_or(true) {

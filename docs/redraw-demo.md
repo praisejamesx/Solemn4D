@@ -54,9 +54,11 @@ can be restyled, grouped into components, saved as `.solemn`, or animated.
 
 ### Color wash
 
-For colour images the worker also samples a coarse grid of the source and
-returns `ColorCell`s. The canvas sweeps them in top-to-bottom under the ink, so
-a redraw keeps the picture's palette instead of forcing monochrome. Monochrome
+For colour images the worker also samples a 40-column grid of the source and
+returns a `ColorWash`. The canvas renders it as **one vertex-coloured mesh with
+shared vertices** — colour interpolates smoothly across cells, so there are no
+translucent-rect seams — and reveals it top-to-bottom under the ink. A redraw
+therefore keeps the picture's palette instead of forcing monochrome. Monochrome
 art skips the wash automatically.
 
 ## Run the headless proofs (no GUI)
@@ -95,6 +97,17 @@ prints fragmentation/isolated-endpoint stats.
    edit a part without touching the rest.
 8. **SAVE** / **LOAD** `.solemn` files.
 
+### Hands-free demo / verification
+
+Set `SOLEMN_REDRAW_PATH` before launching and the app runs that redraw on the
+first frame (same worker, swarm animation and wash). This is how the live canvas
+was verified without clicking:
+
+```powershell
+$env:SOLEMN_REDRAW_PATH="C:\path\to\image.jpg"
+cargo run -p solemn-app
+```
+
 ## Robustness added for arbitrary uploads
 
 - **Format-agnostic** decode (JPEG/PNG/WebP/BMP/GIF/TIFF) + alpha over white.
@@ -113,7 +126,7 @@ prints fragmentation/isolated-endpoint stats.
   silhouettes; use **auto** or **edge** for photos.
 - **Edge** mode can double-trace thick strokes and picks up texture (craquelure,
   JPEG grain) on paintings.
-- Colour is a coarse grid wash, not per-region flatting.
+- Colour is a smooth low-resolution wash, not per-region flatting.
 - Component grouping is geometric (proximity/containment), not semantic.
 - Natural-language editing ("make the tail longer") is not wired yet; component
   edits are button/parameter driven today.
