@@ -22,65 +22,102 @@ All images are **CC0 or Public Domain Mark**, sourced via the Openverse API:
 | `manga_tokyo.jpg` | manga / photo | Flickr via Openverse (PDM) |
 | `portrait_jack_london.jpg` | photographic portrait | Wikimedia Commons (CC0) |
 
-## Run the headless proof (no GUI)
+## How extraction works (the scaling-critical part)
+
+Older versions flood-filled dark regions, which shattered thin lines. The
+current pipeline is a proper centerline tracer:
+
+1. **Normalize** — decode any `image`-crate format, downscale to ≤1024px,
+   composite alpha over white.
+2. **Auto polarity** — if the median luma is dark (microscopy, night shots,
+   negatives), invert so the ink is always dark on paper.
+3. **Binarize** — Otsu threshold by default (clamped 110–195 for ink), or an
+   explicit threshold.
+4. **Thin** — Zhang–Suen thinning to a 1px skeleton.
+5. **Trace** — walk the skeleton into ordered paths at endpoints/junctions.
+6. **Simplify** — Ramer–Douglas–Peucker, then emit `Op::Polyline`.
+7. **Continuity** — end-taper is disabled for traced ink (the tessellator used
+   to hairline every segment), and isolated facing endpoints within 16px are
+   bridged with short flat-ended segments.
+
+Because the result is `Op::Polyline`/`Op::Line`/`Op::Ellipse`, the same drawing
+can be restyled, grouped into components, saved as `.solemn`, or animated.
+
+### Modes
+
+| Mode | What it does | Best for |
+|---|---|---|
+| **auto** (default) | Classifies paper-dominant images as ink, everything else as edges | unknown uploads |
+| **ink** | Otsu → thin → centerline paths | line art, diagrams, engravings |
+| **edge** | Sobel → close → thin → paths | photos, portraits, manga |
+| **fill** | Posterize → connected shapes | flat diagrams, silhouettes |
+
+### Color wash
+
+For colour images the worker also samples a coarse grid of the source and
+returns `ColorCell`s. The canvas sweeps them in top-to-bottom under the ink, so
+a redraw keeps the picture's palette instead of forcing monochrome. Monochrome
+art skips the wash automatically.
+
+## Run the headless proofs (no GUI)
 
 ```powershell
 cargo run -p solemn-engine --example real_image_test
 ```
 
-For every image it prints:
+Renders every demo image through the fill/edge styles and prints mark/component
+counts, threshold sweeps, and a `.solemn` roundtrip. Outputs land in
+`C:\Users\PRAISE\Downloads\Solemn4D_demo\redraw_out\`.
 
-- normalized size (downscaled to max 1024px, alpha composited over white)
-- **threshold sweep** (100 / 128 / 160 / 200) — proves output tracks the input
-- mark count, component count, bounding box, ink estimate
-- a rendered PNG per style (fill + edge variants)
-- `.solemn` save/reload roundtrip
+Fast single-image iteration (the one used while tuning ink):
 
-Outputs land in `C:\Users\PRAISE\Downloads\Solemn4D_demo\redraw_out\`.
-Compare `<name>__*.png` against the source image side by side.
+```powershell
+cargo run -p solemn-engine --example sketch_probe -- <image> [ink|edge|skel|paths] <out.png> [threshold]
+```
+
+`threshold = 0` uses Otsu. `skel` writes the raw 1px skeleton, and `paths`
+prints fragmentation/isolated-endpoint stats.
 
 ## Use it in the app
 
 1. Launch `solemn-app.exe` → **AGENT** tab → **KERNEL DRAWING LANGUAGE**.
-2. The image folder defaults to the demo folder. Click **REFRESH** to rescan,
-   or edit the folder path to point anywhere.
-3. Click a filename in **pick image** to select it.
-4. Choose **extract mode**:
-   - **edges (line art)** — Sobel edge tracing; reads like a drawing/sketch
-     (best for photos, portraits, manga).
-   - **fills (posterize)** — threshold + connected components; reads like
-     flat shapes (best for clean diagrams/line art).
-5. Pick a **redraw style**: Manga Ink, Pencil Sketch, Technical Blueprint,
-   Screentone, Marker Rough.
-6. Click **REDRAW IMAGE** — it vectorizes + styles in one step and replaces the
-   canvas. **EXTRACT IMAGE** does vectorization only; **REDRAW STYLE** restyles
-   the current geometry without re-extracting.
-7. Components are listed with bounding boxes. Use **SCALE COMP** / **MOVE COMP**
-   to edit a part without touching the rest.
+2. **Upload**: drag an image file from the OS onto the window, or paste a path
+   into **image → vector**, or point **image folder** somewhere and **REFRESH**.
+3. Click a filename in **pick image** — it selects *and* redraws immediately.
+4. Choose **extract mode** (default `auto`) and a **redraw style**: Manga Ink,
+   Pencil Sketch, Technical Blueprint, Screentone, Marker Rough.
+5. While it vectorizes you get a `VECTORIZING…` HUD; when the result lands, a
+   **14-pen swarm** draws the strokes with red cursors, and the colour wash
+   sweeps in beneath them.
+6. The drawing page is resized to the upload's aspect ratio so landscape photos
+   fill the canvas. **SHOW DEMO** restores the original comic page.
+7. Components are listed with bounding boxes. **SCALE COMP** / **MOVE COMP**
+   edit a part without touching the rest.
 8. **SAVE** / **LOAD** `.solemn` files.
 
-## Real-world handling added for this demo
+## Robustness added for arbitrary uploads
 
-- **Downscale** large photos to ≤1024px before contour tracing (a 5260×7062
-  engraving is decoded then thumbnailed) so flood-fill stays responsive.
-- **Alpha compositing over white** so transparent PNGs don't turn their
-  background into one giant dark blob.
-- **Auto polarity**: images whose median luma is below 100 (fluorescence
-  microscopy, night shots, negatives) are inverted so the foreground is
-  extracted.
-- **Noise filter + mark cap**: components under 12px are dropped; output is
-  capped at 2000 largest marks so a busy photo can't flood the canvas.
-- **Sobel edge mode** for line-art redraws instead of only filled blobs.
+- **Format-agnostic** decode (JPEG/PNG/WebP/BMP/GIF/TIFF) + alpha over white.
+- **Otsu auto-threshold** instead of a magic 128.
+- **Auto mode** so a photo doesn't get binarized into a blob.
+- **Downscale** to ≤1024px before thinning; heavy work runs on a worker thread.
+- **Mark cap** (2000) and RDP simplification keep busy photos bounded.
+- **Upload aspect** drives the page size; fitting is centered with a 4% margin.
+- Drag-and-drop, folder scan, and one-click select→redraw.
 
 ## Honest limitations
 
-- This is **vector tracing + style presets**, not neural style transfer. It
-  does not "understand" that a circle is a nucleus or a line is hair.
-- Edge fitting uses orientation from connected-component point clouds; long
-  curved edges may be simplified into straight segments.
+- This is **vector tracing + style presets**, not neural style transfer. It does
+  not semantically understand that a circle is a nucleus or a line is hair.
+- **Ink** mode is for line art. Running it on a photo produces large dark
+  silhouettes; use **auto** or **edge** for photos.
+- **Edge** mode can double-trace thick strokes and picks up texture (craquelure,
+  JPEG grain) on paintings.
+- Colour is a coarse grid wash, not per-region flatting.
 - Component grouping is geometric (proximity/containment), not semantic.
 - Natural-language editing ("make the tail longer") is not wired yet; component
   edits are button/parameter driven today.
 
-The goal of this demo is to verify the **pipeline is holistic and input-driven**:
-eight very different images, one code path, responsive to threshold/mode changes.
+The goal is to verify the **pipeline is holistic and input-driven**: very
+different images, one code path, responsive to mode/style/threshold changes and
+producing editable vector output.

@@ -150,24 +150,26 @@ impl SolemnApp {
                     self.agent_session = self.doc.agent_session.clone();
                     self.agent_phase = 0.0;
                 }
-                for layer in &self.doc.page.layers {
-                    if !layer.visible {
-                        continue;
-                    }
-                    let opacity = layer.opacity.clamp(0.0, 1.0);
-                    if !replaying {
-                        for stroke in &layer.strokes {
-                            render_stroke(&painter, stroke, origin, zoom, opacity);
+                if !self.redraw_focus {
+                    for layer in &self.doc.page.layers {
+                        if !layer.visible {
+                            continue;
                         }
-                        for shape in &layer.shapes {
-                            if shape.visible {
-                                render_shape(&painter, shape, origin, zoom, opacity);
+                        let opacity = layer.opacity.clamp(0.0, 1.0);
+                        if !replaying {
+                            for stroke in &layer.strokes {
+                                render_stroke(&painter, stroke, origin, zoom, opacity);
+                            }
+                            for shape in &layer.shapes {
+                                if shape.visible {
+                                    render_shape(&painter, shape, origin, zoom, opacity);
+                                }
                             }
                         }
-                    }
-                    for text in &layer.texts {
-                        if text.visible {
-                            render_text_item(&painter, text, origin, zoom, opacity);
+                        for text in &layer.texts {
+                            if text.visible {
+                                render_text_item(&painter, text, origin, zoom, opacity);
+                            }
                         }
                     }
                 }
@@ -186,34 +188,36 @@ impl SolemnApp {
                     }
                 }
 
-                // Screentones (halftone tones) — page-level, drawn above layers.
-                for tone in &self.doc.page.screentones {
-                    if tone.visible {
-                        render_screentone(&painter, tone, origin, zoom);
+                if !self.redraw_focus {
+                    // Screentones (halftone tones) — page-level, drawn above layers.
+                    for tone in &self.doc.page.screentones {
+                        if tone.visible {
+                            render_screentone(&painter, tone, origin, zoom);
+                        }
                     }
-                }
 
-                // Effect lines (speed lines, impact bursts) — page-level.
-                for effect in &self.doc.page.effect_lines {
-                    if effect.visible {
-                        render_effect_lines(&painter, effect, origin, zoom);
+                    // Effect lines (speed lines, impact bursts) — page-level.
+                    for effect in &self.doc.page.effect_lines {
+                        if effect.visible {
+                            render_effect_lines(&painter, effect, origin, zoom);
+                        }
                     }
-                }
 
-                // Perspective rulers — page-level construction guides.
-                for ruler in &self.doc.page.perspective_rulers {
-                    render_perspective_ruler(&painter, ruler, origin, zoom);
-                }
-
-                // Lettering and SFX sit above the art.
-                for bubble in &self.doc.page.bubbles {
-                    if bubble.visible {
-                        render_bubble(&painter, bubble, origin, zoom);
+                    // Perspective rulers — page-level construction guides.
+                    for ruler in &self.doc.page.perspective_rulers {
+                        render_perspective_ruler(&painter, ruler, origin, zoom);
                     }
-                }
-                for sfx in &self.doc.page.sound_effects {
-                    if sfx.visible {
-                        render_sfx(&painter, sfx, origin, zoom);
+
+                    // Lettering and SFX sit above the art.
+                    for bubble in &self.doc.page.bubbles {
+                        if bubble.visible {
+                            render_bubble(&painter, bubble, origin, zoom);
+                        }
+                    }
+                    for sfx in &self.doc.page.sound_effects {
+                        if sfx.visible {
+                            render_sfx(&painter, sfx, origin, zoom);
+                        }
                     }
                 }
 
@@ -342,11 +346,187 @@ impl SolemnApp {
                 // Each mark is an `Op`; resolve it through the real kernel
                 // compiler so taper, hatching, figures and brushes all match
                 // the exported art rather than a simplified re-draw.
-                for sm in self.kernel_doc.ordered_marks() {
-                    let strokes =
-                        solemn_engine::kernel::compile_ops(std::slice::from_ref(&sm.op));
-                    for stroke in &strokes {
-                        render_stroke(&painter, stroke, origin, zoom, sm.style.opacity);
+                // ── Color wash (underpainting) ───────────────────────────
+                // Sweeps in top-to-bottom during the first part of a redraw,
+                // then remains as a soft colour base beneath the ink.
+                if let Some(wash) = &self.kernel_wash {
+                    if self.redraw_focus {
+                        let wash_progress = if let Some(anim) = &self.kernel_anim {
+                            (anim.elapsed / 0.85).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        // One vertex-coloured mesh with *shared* vertices: the
+                        // colour interpolates across cells, so there are no
+                        // translucent-rect seams or blocks.
+                        let cols = wash.cols.max(1);
+                        let rows = wash.rows.max(1);
+                        let vw = cols + 1;
+                        let vh = rows + 1;
+                        let dx = wash.w / cols as f32;
+                        let dy = wash.h / rows as f32;
+                        let mut mesh = egui::Mesh::default();
+                        mesh.vertices.reserve((vw * vh) as usize);
+                        for vy in 0..vh {
+                            for vx in 0..vw {
+                                let px = wash.x + vx as f32 * dx;
+                                let py = wash.y + vy as f32 * dy;
+                                // Vertex colour = average of up to four adjacent cells.
+                                let mut acc = [0.0f32; 4];
+                                let mut n = 0.0f32;
+                                for cy in [vy as i32 - 1, vy as i32] {
+                                    for cx in [vx as i32 - 1, vx as i32] {
+                                        if cx >= 0 && cy >= 0 && (cx as u32) < cols && (cy as u32) < rows {
+                                            let c = wash.color_at(cx as u32, cy as u32);
+                                            for k in 0..4 {
+                                                acc[k] += c[k];
+                                            }
+                                            n += 1.0;
+                                        }
+                                    }
+                                }
+                                let color = if n > 0.0 {
+                                    scaled_color(
+                                        [acc[0] / n, acc[1] / n, acc[2] / n, acc[3] / n],
+                                        1.0,
+                                    )
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                };
+                                mesh.vertices.push(egui::epaint::Vertex {
+                                    pos: to_screen(origin, zoom, px, py),
+                                    uv: egui::Pos2::ZERO,
+                                    color,
+                                });
+                            }
+                        }
+                        for cy in 0..rows {
+                            for cx in 0..cols {
+                                let i = (cy * vw + cx) as u32;
+                                let b = i + 1;
+                                let c = i + vw as u32;
+                                let d = c + 1;
+                                mesh.indices.extend_from_slice(&[i, b, d, i, d, c]);
+                            }
+                        }
+                        // Reveal top-to-bottom with a growing clip rect.
+                        let clip = Rect::from_min_max(
+                            page_rect.min,
+                            egui::pos2(
+                                page_rect.right(),
+                                page_rect.top() + page_rect.height() * wash_progress,
+                            ),
+                        );
+                        painter.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+                        if wash_progress < 1.0 {
+                            let y = page_rect.top() + page_rect.height() * wash_progress;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(page_rect.left(), y),
+                                    egui::pos2(page_rect.right(), y),
+                                ],
+                                egui::Stroke::new(2.0_f32, theme::PRIMARY_RED),
+                            );
+                        }
+                    }
+                }
+
+                let mut anim_finished = false;
+                if let Some(anim) = &mut self.kernel_anim {
+                    anim.elapsed += ctx.input(|i| i.stable_dt).clamp(0.0, 0.08);
+                    let t_now = anim.elapsed;
+                    let mut tips: Vec<Option<Pos2>> = vec![None; anim.buckets];
+                    for s in &anim.strokes {
+                        let t = ((t_now - s.start) / s.duration.max(0.001)).clamp(0.0, 1.0);
+                        if t <= 0.0 {
+                            continue;
+                        }
+                        let n = s.points.len();
+                        let reveal = ((n as f32 * t).ceil() as usize).clamp(2, n);
+                        let mut draw: Vec<(Pos2, f32)> = Vec::with_capacity(reveal);
+                        for i in 0..reveal {
+                            let p = s.points[i];
+                            let tt = i as f32 / (n - 1).max(1) as f32;
+                            let edge = (tt * 6.0)
+                                .clamp(0.0, 1.0)
+                                .min(((1.0 - tt) * 6.0).clamp(0.0, 1.0));
+                            let pressure = 0.55 + 0.6 * p[2].clamp(0.05, 1.4);
+                            let w = (s.width * zoom * pressure * (0.6 + 0.4 * edge)).max(1.0);
+                            draw.push((to_screen(origin, zoom, p[0], p[1]), w));
+                        }
+                        render_tapered_polyline(
+                            &painter,
+                            &draw,
+                            origin,
+                            zoom,
+                            scaled_color(s.color, 1.0),
+                        );
+                        if t < 1.0 {
+                            if let Some((tip, _)) = draw.last() {
+                                if s.bucket < tips.len() {
+                                    tips[s.bucket] = Some(*tip);
+                                }
+                            }
+                        }
+                    }
+                    for (i, tip) in tips.iter().enumerate() {
+                        if let Some(pos) = tip {
+                            let pulse =
+                                ((t_now * 9.0 + i as f32 * 0.7).sin() * 1.2 + 5.5).max(3.5);
+                            painter.circle_filled(*pos, pulse * 2.6, theme::red_alpha(20));
+                            painter.circle_filled(*pos, pulse, theme::PRIMARY_RED);
+                            painter.circle_stroke(
+                                *pos,
+                                pulse + 2.4,
+                                egui::Stroke::new(1.2_f32, Color32::WHITE),
+                            );
+                            painter.circle_stroke(
+                                *pos,
+                                pulse + 5.5,
+                                egui::Stroke::new(1.0_f32, theme::red_alpha(90)),
+                            );
+                        }
+                    }
+                    if t_now > anim.total + 0.25 {
+                        anim_finished = true;
+                    }
+                    ctx.request_repaint();
+                } else {
+                    for sm in self.kernel_doc.ordered_marks() {
+                        let strokes =
+                            solemn_engine::kernel::compile_ops(std::slice::from_ref(&sm.op));
+                        for stroke in &strokes {
+                            render_stroke(&painter, stroke, origin, zoom, sm.style.opacity);
+                        }
+                    }
+                }
+                if anim_finished {
+                    let n = self.kernel_anim.as_ref().map(|a| a.strokes.len()).unwrap_or(0);
+                    self.kernel_anim = None;
+                    self.status = format!("REDRAW // COMPLETE · {n} STROKES");
+                    ctx.request_repaint();
+                }
+                if self.kernel_job_pending || self.kernel_anim.is_some() {
+                    let msg = if self.kernel_job_pending {
+                        "VECTORIZING…".to_string()
+                    } else if let Some(a) = &self.kernel_anim {
+                        format!(
+                            "SWARM ×{} · {:.0}%",
+                            a.buckets,
+                            (a.elapsed / a.total.max(0.01) * 100.0).clamp(0.0, 100.0)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    if !msg.is_empty() {
+                        let pos = egui::pos2(rect.center().x, rect.top() + 16.0);
+                        painter.text(
+                            pos,
+                            Align2::CENTER_CENTER,
+                            msg,
+                            FontId::new(11.0, FontFamily::Monospace),
+                            theme::PRIMARY_RED,
+                        );
                     }
                 }
 

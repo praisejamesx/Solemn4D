@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use solemn_engine::comic::{Layer, Page};
 use solemn_engine::kernel::{compile_ops, Document};
 use solemn_engine::vectorize::{
-    apply_style_preset, gray_image_to_edge_ops, gray_image_to_ops,
+    apply_style_preset, gray_image_to_ops, gray_to_edge_sketch_ops, gray_to_sketch_ops,
     load_gray_normalized, median_luma, ops_to_document, StylePreset, DEFAULT_MAX_DIM,
 };
 
@@ -147,29 +147,35 @@ fn main() {
             println!("  redraw {label:<20} → {stroke_count} strokes → {}", out_file.file_name().unwrap().to_string_lossy());
         }
 
-        // ── Edge-based line-art extraction (reads as a drawing) ──────────
-        let edge_ops = gray_image_to_edge_ops(&gray, 40, 1.5);
-        println!("  edge marks  : {} (sobel ≥ 40)", edge_ops.len());
-        for (label, preset) in [
-            ("edge_manga_ink", StylePreset::MangaInk),
-            ("edge_pencil_sketch", StylePreset::PencilSketch),
-        ] {
-            let mut strokes = Vec::new();
-            for op in &edge_ops {
-                let styled = apply_style_preset(op, preset);
-                strokes.extend(compile_ops(std::slice::from_ref(&styled)));
+        // ── Skeleton line-art tracing (ordered centerlines) ─────────────
+        let sketch_modes = [
+            ("ink", gray_to_sketch_ops(&gray, 128, 1.2)),
+            ("edges", gray_to_edge_sketch_ops(&gray, 40, 1.2)),
+        ];
+        for (mode_label, sops) in &sketch_modes {
+            println!("  sketch {mode_label:<6}: {} marks", sops.len());
+            for (style_label, preset) in [
+                ("manga_ink", StylePreset::MangaInk),
+                ("pencil_sketch", StylePreset::PencilSketch),
+            ] {
+                let mut strokes = Vec::new();
+                for op in sops {
+                    let styled = apply_style_preset(op, preset);
+                    strokes.extend(compile_ops(std::slice::from_ref(&styled)));
+                }
+                let stroke_count = strokes.len();
+                let mut page = Page::new(w as f32, h as f32);
+                page.layers = vec![Layer::new("styled", "Styled")];
+                page.layers[0].strokes = strokes;
+                let img = solemn_engine::render_png::render_page(&page, &font, 1.0);
+                let out_file = out_dir.join(format!(
+                    "{stem}__sketch_{mode_label}_{style_label}.png"
+                ));
+                img.save(&out_file).expect("write sketch render png");
+                println!(
+                    "  redraw sketch_{mode_label}_{style_label:<14} → {stroke_count} strokes"
+                );
             }
-            let stroke_count = strokes.len();
-            let mut page = Page::new(w as f32, h as f32);
-            page.layers = vec![Layer::new("styled", "Styled")];
-            page.layers[0].strokes = strokes;
-            let img = solemn_engine::render_png::render_page(&page, &font, 1.0);
-            let out_file = out_dir.join(format!("{stem}__{label}.png"));
-            img.save(&out_file).expect("write edge render png");
-            println!(
-                "  redraw {label:<20} → {stroke_count} strokes → {}",
-                out_file.file_name().unwrap().to_string_lossy()
-            );
         }
 
         // Save + reload roundtrip.

@@ -239,19 +239,19 @@ pub struct SolemnApp {
     pub kernel_extract_mode: String,
     pub kernel_image_dir: String,
     pub kernel_image_list: Vec<String>,
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
-    // ── kernel drawing language ────────────────────────────────────
+    /// Active live redraw animation: a swarm of virtual pens drawing the
+    /// freshly vectorized kernel document stroke by stroke.
+    pub kernel_anim: Option<KernelAnim>,
+    /// Background redraw worker (keeps the UI responsive while vectorizing).
+    pub kernel_job_rx: Option<std::sync::mpsc::Receiver<RedrawJobResult>>,
+    pub kernel_job_pending: bool,
+    /// Coarse source-colour underpainting drawn beneath the ink.
+    pub kernel_wash: Option<solemn_engine::vectorize::ColorWash>,
+    pub kernel_wash_on: bool,
+    /// When true the canvas hides the demo comic and shows only the redraw.
+    pub redraw_focus: bool,
+    /// Original demo page size, restored when leaving redraw focus.
+    pub demo_page_size: (f32, f32),
 }
 
 /// A stroke being drawn live by an MCP agent.
@@ -262,6 +262,45 @@ pub struct AgentStroke {
     pub width: f32,
     pub session: String,
     pub t: f32, // 0..1 completion along the stroke
+}
+
+/// One compiled stroke queued for the live redraw animation.
+#[derive(Clone, Debug)]
+pub struct KernelAnimStroke {
+    /// x, y, pressure — already in kernel page coordinates.
+    pub points: Vec<[f32; 3]>,
+    pub color: [f32; 4],
+    pub width: f32,
+    /// Seconds after the animation starts before this stroke begins.
+    pub start: f32,
+    /// Seconds this stroke takes to draw.
+    pub duration: f32,
+    /// Which virtual pen draws it (0..buckets-1).
+    pub bucket: usize,
+}
+
+/// A live "agent swarm" redraw: compiled strokes plus playback clock.
+#[derive(Clone, Debug, Default)]
+pub struct KernelAnim {
+    pub strokes: Vec<KernelAnimStroke>,
+    pub elapsed: f32,
+    pub buckets: usize,
+    pub total: f32,
+    pub done: bool,
+}
+
+/// What the background redraw worker sends back to the UI thread.
+pub struct RedrawJobResult {
+    pub ops: Vec<solemn_engine::kernel::Op>,
+    /// Coarse source-colour underpainting cells (already fitted to the page).
+    pub wash: Option<solemn_engine::vectorize::ColorWash>,
+    pub marks: usize,
+    pub width: u32,
+    pub height: u32,
+    pub file: String,
+    pub mode: String,
+    pub preset_label: String,
+    pub error: Option<String>,
 }
 
 impl SolemnApp {
@@ -279,6 +318,7 @@ impl SolemnApp {
             Err(anyhow::anyhow!("docs/storyboard-spec.json not found"))
         };
         doc.library = library.clone();
+        let demo_page_size = (doc.page.width, doc.page.height);
         let (job_tx, job_rx) = channel();
 
         let mut app = Self {
@@ -352,9 +392,16 @@ impl SolemnApp {
               kernel_component_dx: 0.0,
               kernel_component_dy: 0.0,
               kernel_style_preset: "Manga Ink".to_string(),
-              kernel_extract_mode: "edge".to_string(),
+              kernel_extract_mode: "auto".to_string(),
               kernel_image_dir: "C:\\Users\\PRAISE\\Downloads\\Solemn4D_demo".to_string(),
               kernel_image_list: Vec::new(),
+              kernel_anim: None,
+              kernel_job_rx: None,
+              kernel_job_pending: false,
+              kernel_wash: None,
+              kernel_wash_on: true,
+              redraw_focus: false,
+              demo_page_size,
         };
         app.kernel_load_demo();
         app.kernel_refresh_images();
@@ -1565,17 +1612,29 @@ impl SolemnApp {
             }
         });
         ui.horizontal(|ui| {
-            ui.label(micro_text("extract mode"));
+            ui.label(micro_text("redraw style"));
             egui::ComboBox::from_id_source("kernel_extract_mode")
                 .selected_text(match self.kernel_extract_mode.as_str() {
-                    "edge" => "edges (line art)",
-                    _ => "fills (posterize)",
+                    "ink" => "ink (centerline)",
+                    "edge" => "edges (clean contours)",
+                    "fill" => "fills (posterize)",
+                    _ => "auto (detect)",
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
                         &mut self.kernel_extract_mode,
+                        "auto".to_string(),
+                        "auto (detect)",
+                    );
+                    ui.selectable_value(
+                        &mut self.kernel_extract_mode,
+                        "ink".to_string(),
+                        "ink (centerline)",
+                    );
+                    ui.selectable_value(
+                        &mut self.kernel_extract_mode,
                         "edge".to_string(),
-                        "edges (line art)",
+                        "edges (clean contours)",
                     );
                     ui.selectable_value(
                         &mut self.kernel_extract_mode,
@@ -1583,8 +1642,24 @@ impl SolemnApp {
                         "fills (posterize)",
                     );
                 });
-            if mini_button(ui, "REDRAW IMAGE", false).clicked() {
+            let drawing = self.kernel_anim.is_some() || self.kernel_job_pending;
+            let label = if drawing { "DRAWING…" } else { "REDRAW →" };
+            if mini_button(ui, label, drawing).clicked() && !drawing {
                 self.kernel_redraw_image();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.kernel_wash_on,
+                egui::RichText::new("color wash")
+                    .size(8.0)
+                    .font(egui::FontId::new(8.0, egui::FontFamily::Monospace)),
+            );
+            if self.redraw_focus && mini_button(ui, "SHOW DEMO", false).clicked() {
+                self.redraw_focus = false;
+                self.doc.page.width = self.demo_page_size.0;
+                self.doc.page.height = self.demo_page_size.1;
+                self.centered = false;
             }
         });
         ui.horizontal(|ui| {
@@ -1603,7 +1678,7 @@ impl SolemnApp {
             let names = self.kernel_image_list.clone();
             let dir = self.kernel_image_dir.clone();
             egui::ScrollArea::vertical()
-                .max_height(66.0)
+                .max_height(140.0)
                 .show(ui, |ui| {
                     for name in names {
                         let selected = self.kernel_image_path.ends_with(&name);
@@ -1623,6 +1698,8 @@ impl SolemnApp {
                                 sep,
                                 name
                             );
+                            // One click = select + redraw + live draw. Smooth.
+                            self.kernel_redraw_image();
                         }
                     }
                 });
@@ -1945,7 +2022,8 @@ impl SolemnApp {
                         .map(|s| s.to_ascii_lowercase());
                     match ext.as_deref() {
                         Some("png") | Some("jpg") | Some("jpeg") | Some("webp")
-                        | Some("bmp") | Some("gif") => {
+                        | Some("bmp") | Some("gif") | Some("tif") | Some("tiff")
+                        | Some("jfif") => {
                             p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string())
                         }
                         _ => None,
@@ -1972,57 +2050,172 @@ impl SolemnApp {
             self.kernel_log_push("KERNEL // REDRAW: no image path".into());
             return;
         }
+        if self.kernel_job_pending {
+            return;
+        }
+        // Match the drawing page to the upload's aspect so a landscape photo
+        // fills the canvas instead of becoming a small strip on a portrait page.
+        if let Ok((iw, ih)) = image::image_dimensions(&path) {
+            if iw > 0 && ih > 0 {
+                let s = 1400.0 / iw.max(ih) as f32;
+                self.doc.page.width = (iw as f32 * s).max(320.0);
+                self.doc.page.height = (ih as f32 * s).max(320.0);
+                self.centered = false;
+            }
+        }
         let preset = match self.kernel_style_preset.as_str() {
-            "Manga Ink" => solemn_engine::vectorize::StylePreset::MangaInk,
             "Pencil Sketch" => solemn_engine::vectorize::StylePreset::PencilSketch,
             "Technical Blueprint" => solemn_engine::vectorize::StylePreset::TechnicalBlueprint,
             "Screentone" => solemn_engine::vectorize::StylePreset::Screentone,
             "Marker Rough" => solemn_engine::vectorize::StylePreset::MarkerRough,
             _ => solemn_engine::vectorize::StylePreset::MangaInk,
         };
+        let preset_label = self.kernel_style_preset.clone();
         let mode = self.kernel_extract_mode.clone();
+        let wash = self.kernel_wash_on;
+        let page_w = self.doc.page.width;
+        let page_h = self.doc.page.height;
+        self.kernel_anim = None;
+        self.kernel_job_pending = true;
+        self.status = "KERNEL // VECTORIZING…".to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.kernel_job_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        self.ctx.request_repaint();
+        std::thread::spawn(move || {
+            let mut result = match compute_redraw(&path, &mode, preset, wash, page_w, page_h) {
+                Ok(r) => r,
+                Err(e) => RedrawJobResult {
+                    ops: Vec::new(),
+                    wash: None,
+                    marks: 0,
+                    width: 0,
+                    height: 0,
+                    file: String::new(),
+                    mode: mode.clone(),
+                    preset_label: preset_label.clone(),
+                    error: Some(e.to_string()),
+                },
+            };
+            result.preset_label = preset_label;
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
 
-        let gray = match solemn_engine::vectorize::load_gray_normalized(
-            &path,
-            solemn_engine::vectorize::DEFAULT_MAX_DIM,
-        ) {
-            Ok(g) => g,
-            Err(e) => {
-                self.kernel_log_push(format!("KERNEL // REDRAW LOAD ERROR: {e}"));
-                self.status = "KERNEL // REDRAW ERROR".to_string();
-                return;
+    /// Poll the background redraw worker. When a fresh document arrives, swap
+    /// it in and start the swarm animation.
+    pub fn pump_kernel_job(&mut self) {
+        let mut received: Option<RedrawJobResult> = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.kernel_job_rx {
+            match rx.try_recv() {
+                Ok(res) => received = Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => disconnected = true,
             }
-        };
-        let (w, h) = gray.dimensions();
-
-        let ops = if mode == "edge" {
-            solemn_engine::vectorize::gray_image_to_edge_ops(&gray, 40, 1.5)
         } else {
-            solemn_engine::vectorize::gray_image_to_ops(&gray, 128, 2.0)
-        };
-        let mark_count = ops.len();
-
+            return;
+        }
+        if disconnected {
+            self.kernel_job_rx = None;
+            self.kernel_job_pending = false;
+            self.doc.page.width = self.demo_page_size.0;
+            self.doc.page.height = self.demo_page_size.1;
+            self.centered = false;
+            self.kernel_log_push("KERNEL // REDRAW ERROR: worker disconnected".into());
+            self.status = "KERNEL // REDRAW ERROR".into();
+            return;
+        }
+        let Some(res) = received else { return; };
+        self.kernel_job_rx = None;
+        self.kernel_job_pending = false;
+        if let Some(err) = res.error {
+            // Put the demo page back so a failed upload never leaves a
+            // mis-sized blank canvas.
+            self.doc.page.width = self.demo_page_size.0;
+            self.doc.page.height = self.demo_page_size.1;
+            self.centered = false;
+            self.kernel_log_push(format!("KERNEL // REDRAW ERROR: {err}"));
+            self.status = "KERNEL // REDRAW ERROR".into();
+            self.ctx.request_repaint();
+            return;
+        }
+        self.kernel_wash = res.wash;
+        self.redraw_focus = true;
         let mut doc = solemn_engine::kernel::Document::new();
-        for op in &ops {
-            let styled = solemn_engine::vectorize::apply_style_preset(op, preset);
-            let mut sm = solemn_engine::kernel::document::StyledMark::new(styled);
+        for op in res.ops {
+            let mut sm = solemn_engine::kernel::document::StyledMark::new(op);
             sm.layer = Some("redraw".to_string());
             doc.add_mark_to(sm, Some("redraw"));
         }
-        let comp_count = doc.group_by_proximity(25.0, "redraw");
+        let comps = doc.group_by_proximity(25.0, "redraw");
+        let strokes = doc.senses_report().total_strokes_estimate;
         self.kernel_doc = doc;
-
-        let report = self.kernel_doc.senses_report();
-        let file = path
-            .rsplit(|c| c == '\\' || c == '/')
-            .next()
-            .unwrap_or(&path)
-            .to_string();
+        self.kernel_anim = Some(self.kernel_build_anim(14));
         self.kernel_log_push(format!(
-            "KERNEL // redraw '{file}' as {} [{mode}] | {mark_count} marks | {comp_count} components | ~{} strokes | {w}x{h}",
-            self.kernel_style_preset, report.total_strokes_estimate
+            "KERNEL // redraw '{}' as {} [{}] | {} marks | {} components | ~{} strokes | {}x{}",
+            res.file, res.preset_label, res.mode, res.marks, comps, strokes, res.width, res.height
         ));
-        self.status = format!("KERNEL // REDRAWN {mark_count} MARKS AS {}", self.kernel_style_preset);
+        self.status = format!("KERNEL // DRAWING {} MARKS…", res.marks);
+        self.ctx.request_repaint();
+    }
+
+    /// Compile the current kernel document into a swarm animation: strokes are
+    /// distributed across `buckets` virtual pens, each drawing its share in
+    /// sequence. The schedule is normalized to ~2.6s so the page lands fast
+    /// but stays legible.
+    fn kernel_build_anim(&self, buckets: usize) -> KernelAnim {
+        let mut compiled: Vec<solemn_engine::stroke::Stroke> = Vec::new();
+        for sm in self.kernel_doc.ordered_marks() {
+            compiled.extend(solemn_engine::kernel::compile_ops(std::slice::from_ref(&sm.op)));
+        }
+        let buckets = buckets.max(1);
+        let mut bucket_t = vec![0.0_f32; buckets];
+        let mut strokes: Vec<KernelAnimStroke> = Vec::with_capacity(compiled.len());
+        for (i, st) in compiled.into_iter().enumerate() {
+            let n = st.points.len();
+            if n < 2 {
+                continue;
+            }
+            let mut len = 0.0;
+            for j in 1..n {
+                let dx = st.points[j].x - st.points[j - 1].x;
+                let dy = st.points[j].y - st.points[j - 1].y;
+                len += (dx * dx + dy * dy).sqrt();
+            }
+            let dur = (len * 0.00045).clamp(0.006, 0.09);
+            let bucket = i % buckets;
+            let start = bucket_t[bucket];
+            bucket_t[bucket] = start + dur + 0.0015;
+            strokes.push(KernelAnimStroke {
+                points: st.points.iter().map(|p| [p.x, p.y, p.pressure]).collect(),
+                color: st.color,
+                width: st.width,
+                start,
+                duration: dur,
+                bucket,
+            });
+        }
+        let raw_total = bucket_t.iter().cloned().fold(0.0_f32, f32::max);
+        let scale = if raw_total > 0.0001 {
+            (2.6 / raw_total).clamp(0.15, 12.0)
+        } else {
+            1.0
+        };
+        for s in &mut strokes {
+            s.start *= scale;
+            s.duration *= scale;
+        }
+        KernelAnim {
+            strokes,
+            elapsed: 0.0,
+            buckets,
+            total: raw_total * scale,
+            done: false,
+        }
     }
 
     /// Scale a named component by factor s (e.g. "make the tail longer").
@@ -2534,7 +2727,36 @@ impl SolemnApp {
 
 impl eframe::App for SolemnApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Drag-and-drop an image straight from the OS: select + redraw instantly.
+        let dropped: Option<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .find(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif"
+                                    | "tiff" | "jfif"
+                            )
+                        })
+                        .unwrap_or(false)
+                })
+        });
+        if let Some(path) = dropped {
+            self.kernel_image_path = path.to_string_lossy().to_string();
+            if let Some(parent) = path.parent() {
+                self.kernel_image_dir = parent.to_string_lossy().to_string();
+                self.kernel_refresh_images();
+            }
+            self.kernel_log_push(format!("KERNEL // dropped {}", path.display()));
+            self.kernel_redraw_image();
+        }
         self.pump_jobs();
+        self.pump_kernel_job();
         if let Some(term) = self.terminal.as_mut() {
             term.pump();
         }
@@ -2552,6 +2774,88 @@ impl eframe::App for SolemnApp {
     }
 }
 
+/// Heavy redraw work: load, normalize, vectorize, fit to the page, and build a
+/// coarse color underpainting. Runs on a worker thread so the UI stays live.
+fn compute_redraw(
+    path: &str,
+    mode: &str,
+    preset: solemn_engine::vectorize::StylePreset,
+    wash: bool,
+    page_w: f32,
+    page_h: f32,
+) -> anyhow::Result<RedrawJobResult> {
+    let gray = solemn_engine::vectorize::load_gray_normalized(
+        path,
+        solemn_engine::vectorize::DEFAULT_MAX_DIM,
+    )?;
+    let (width, height) = gray.dimensions();
+    let resolved = if mode == "auto" {
+        solemn_engine::vectorize::recommend_mode(&gray)
+    } else {
+        mode
+    };
+    let mut raw = match resolved {
+        "edge" => solemn_engine::vectorize::gray_to_edge_sketch_ops(&gray, 0, 1.2),
+        "fill" => solemn_engine::vectorize::gray_image_to_ops(&gray, 128, 2.0),
+        _ => solemn_engine::vectorize::gray_to_sketch_ops(&gray, 0, 1.2),
+    };
+    // Fit the image geometry into the comic page, preserving aspect ratio.
+    solemn_engine::vectorize::fit_ops(
+        &mut raw,
+        width as f32,
+        height as f32,
+        page_w,
+        page_h,
+        0.04,
+    );
+    let marks = raw.len();
+    let ops: Vec<solemn_engine::kernel::Op> = raw
+        .iter()
+        .map(|op| solemn_engine::vectorize::apply_style_preset(op, preset))
+        .collect();
+
+    // Coarse color underpainting from the source (skipped for B&W art).
+    let mut wash_grid = None;
+    if wash {
+        if let Ok(rgb) =
+            solemn_engine::vectorize::load_rgb_normalized(path, solemn_engine::vectorize::DEFAULT_MAX_DIM)
+        {
+            if let Some(mut grid) =
+                solemn_engine::vectorize::color_wash_grid(&rgb, 40, 0.40)
+            {
+                // Same fit as the ink so the colour sits exactly under the lines.
+                let avail_w = page_w * 0.92;
+                let avail_h = page_h * 0.92;
+                let s = (avail_w / width as f32).min(avail_h / height as f32);
+                let tx = (page_w - width as f32 * s) * 0.5;
+                let ty = (page_h - height as f32 * s) * 0.5;
+                grid.x = grid.x * s + tx;
+                grid.y = grid.y * s + ty;
+                grid.w *= s;
+                grid.h *= s;
+                wash_grid = Some(grid);
+            }
+        }
+    }
+
+    let file = path
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .unwrap_or(path)
+        .to_string();
+    Ok(RedrawJobResult {
+        ops,
+        wash: wash_grid,
+        marks,
+        width,
+        height,
+        file,
+        mode: resolved.to_string(),
+        preset_label: String::new(),
+        error: None,
+    })
+}
+
 /// Resolve the shipped storyboard fixture both when running from the repo
 /// (`cargo run`) and when the executable lives under `target/debug`.
 fn storyboard_spec_path() -> Option<std::path::PathBuf> {
@@ -2563,4 +2867,159 @@ fn storyboard_spec_path() -> Option<std::path::PathBuf> {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/storyboard-spec.json"),
     );
     candidates.into_iter().find(|p| p.exists())
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+    use solemn_engine::kernel::Op;
+
+    fn out_dir() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join("solemn4d_redraw_test");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    fn line_art_png() -> String {
+        let p = out_dir().join("line_art.png");
+        let img = image::RgbImage::from_fn(400, 300, |x, y| {
+            let dx = x as f32 - 200.0;
+            let dy = y as f32 - 150.0;
+            let r = (dx * dx + dy * dy).sqrt();
+            let ring = (r - 80.0).abs() < 4.0;
+            let bar = y >= 250 && y <= 258;
+            if ring || bar {
+                image::Rgb([10, 10, 10])
+            } else {
+                image::Rgb([252, 250, 245])
+            }
+        });
+        img.save(&p).unwrap();
+        p.to_string_lossy().to_string()
+    }
+
+    fn color_png() -> String {
+        let p = out_dir().join("color.png");
+        let img = image::RgbImage::from_fn(320, 240, |x, y| match (x < 160, y < 120) {
+            (true, true) => image::Rgb([200, 30, 30]),
+            (true, false) => image::Rgb([30, 160, 60]),
+            (false, true) => image::Rgb([30, 60, 200]),
+            (false, false) => image::Rgb([220, 180, 20]),
+        });
+        img.save(&p).unwrap();
+        p.to_string_lossy().to_string()
+    }
+
+    fn photo_png() -> String {
+        let p = out_dir().join("photo.png");
+        let img = image::RgbImage::from_fn(360, 260, |x, y| {
+            let base = x as f32 / 360.0 * 150.0 + 20.0;
+            let dx = x as f32 - 260.0;
+            let dy = y as f32 - 90.0;
+            let glow = (1.0 - ((dx * dx + dy * dy).sqrt() / 90.0)).clamp(0.0, 1.0) * 220.0;
+            // A dark portrait-ish silhouette gives the edge detector real
+            // contours instead of a featureless gradient.
+            let sx = (x as f32 - 170.0) / 72.0;
+            let sy = (y as f32 - 130.0) / 92.0;
+            let head = sx * sx + sy * sy < 1.0;
+            let v = if head { 28.0 } else { (base + glow).min(255.0) };
+            image::Rgb([v as u8, v as u8, v as u8])
+        });
+        img.save(&p).unwrap();
+        p.to_string_lossy().to_string()
+    }
+
+    fn add_bounds(op: &Op, min: &mut [f32; 2], max: &mut [f32; 2]) {
+        let mut add = |x: f32, y: f32| {
+            min[0] = min[0].min(x);
+            min[1] = min[1].min(y);
+            max[0] = max[0].max(x);
+            max[1] = max[1].max(y);
+        };
+        match op {
+            Op::Line { from, to, .. } => {
+                add(from[0], from[1]);
+                add(to[0], to[1]);
+            }
+            Op::Polyline { points, .. } | Op::Stroke { points, .. } => {
+                for p in points {
+                    add(p[0], p[1]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn auto_line_art_is_fitted_vector_without_wash() {
+        let path = line_art_png();
+        let r = compute_redraw(
+            &path,
+            "auto",
+            solemn_engine::vectorize::StylePreset::MangaInk,
+            true,
+            600.0,
+            600.0,
+        )
+        .expect("redraw should succeed");
+        assert!(r.error.is_none());
+        assert!(r.marks > 0, "expected vector marks");
+        assert!(r.wash.is_none(), "B&W line art should skip the wash");
+        assert_eq!(r.mode, "ink", "auto should classify line art as ink");
+
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for op in &r.ops {
+            add_bounds(op, &mut min, &mut max);
+        }
+        assert!(min[0].is_finite(), "expected some point geometry");
+        assert!(min[0] >= -6.0 && min[1] >= -6.0, "fitted min out of page");
+        assert!(max[0] <= 606.0 && max[1] <= 606.0, "fitted max out of page");
+    }
+
+    #[test]
+    fn color_upload_produces_dense_wash() {
+        let path = color_png();
+        let r = compute_redraw(
+            &path,
+            "auto",
+            solemn_engine::vectorize::StylePreset::MangaInk,
+            true,
+            600.0,
+            600.0,
+        )
+        .expect("redraw should succeed");
+        assert!(r.marks > 0);
+        let w = r.wash.expect("colour image should produce a wash");
+        assert!(w.cols >= 8 && w.rows >= 8);
+        assert_eq!(w.colors.len(), (w.cols * w.rows) as usize);
+        assert!(w.w > 0.0 && w.h > 0.0);
+        assert!(w.colors.iter().any(|c| c[3] > 0.0), "wash should not be empty");
+    }
+
+    #[test]
+    fn auto_photo_chooses_edge_mode() {
+        let path = photo_png();
+        let gray = solemn_engine::vectorize::load_gray_normalized(
+            &path,
+            solemn_engine::vectorize::DEFAULT_MAX_DIM,
+        )
+        .expect("load photo");
+        assert_eq!(
+            solemn_engine::vectorize::recommend_mode(&gray),
+            "edge",
+            "photo-like content should route to edges"
+        );
+        let r = compute_redraw(
+            &path,
+            "auto",
+            solemn_engine::vectorize::StylePreset::MangaInk,
+            false,
+            600.0,
+            600.0,
+        )
+        .expect("redraw should succeed");
+        assert_eq!(r.mode, "edge");
+        assert!(r.marks > 0);
+    }
 }

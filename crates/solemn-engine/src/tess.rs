@@ -67,7 +67,13 @@ fn stroke_width(stroke: &Stroke, i: usize, n: usize) -> f32 {
     // End taper: hairline at both ends, full width in the middle.
     let end_taper = 4.0 * t * (1.0 - t);
     let taper_amount = stroke.taper.clamp(0.0, 1.0);
-    let pressure_eff = p * (0.25 + 0.75 * end_taper * taper_amount);
+    // taper_amount == 0 must mean uniform FULL width, not a permanently
+    // half-width rope (the old formula always applied the 0.25 floor).
+    let pressure_eff = if taper_amount <= 0.0 {
+        p
+    } else {
+        p * (0.25 + 0.75 * end_taper * taper_amount)
+    };
     (stroke.width * (0.35 + 0.65 * pressure_eff)).max(0.5)
 }
 

@@ -252,7 +252,12 @@ pub fn make_stroke(points: &[V2], style: Style) -> Stroke {
             (taper * (0.92 + 0.08 * hash(i, 9.1))).clamp(0.05, 1.0),
         ));
     }
-    Stroke::from_points(pts, style.color, style.width.max(0.2), style.brush)
+    let mut stroke = Stroke::from_points(pts, style.color, style.width.max(0.2), style.brush);
+    // `from_points` defaults to a full end-taper. Respect the op instead so
+    // extracted line work (taper: false) draws as continuous ink rather than
+    // a run of dashes at every traced segment.
+    stroke.taper = if style.taper { 1.0 } else { 0.0 };
+    stroke
 }
 
 // ── Hatching / tone ─────────────────────────────────────────────────────
