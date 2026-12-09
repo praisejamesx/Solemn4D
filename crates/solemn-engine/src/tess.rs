@@ -1,12 +1,12 @@
 //! Variable-width stroke tessellation.
 //
-//! Converts a `Stroke` (sampled points with per-point pressure) into an
-//! indexed triangle mesh of solid geometry: quads per segment with
-//! per-point widths, bevel joints at interior vertices, flat butt caps at
-//! both ends. Replaces the constant-width ribbon renderer so inking reads
-//! as pressure-tapered lines instead of uniform ropes.
+//! Converts a `Stroke` (sampled points with per-point pressure, tilt,
+//! rotation, velocity) into an indexed triangle mesh of solid geometry:
+//! quads per segment with per-point widths, bevel joints at interior
+//! vertices, flat butt caps at both ends. Brush tip shape (round/flat/chisel
+//! /textured) and tilt/velocity modulation give calligraphic response.
 
-use crate::stroke::{Point, Stroke};
+use crate::stroke::{BrushTip, Stroke};
 
 /// A 2D vertex.
 #[derive(Clone, Copy, Debug)]
@@ -57,24 +57,98 @@ fn perp(a: [f32; 2]) -> [f32; 2] {
     [-a[1], a[0]]
 }
 
-/// Width at point `i` derived from pressure plus automatic end-taper so every
-/// stroke naturally thins at start and end (calligraphic ink effect).
-/// `taper_amount` (0..1, from `stroke.taper`) controls how strong the end
-/// taper is; 0 = uniform width, 1 = hairline at both ends.
+/// Width at point `i` derived from pressure, tilt, velocity, and brush tip.
+///
+/// - Pressure scales width (harder press = wider, for sensitive brushes).
+/// - Tilt skews the effective width (calligraphic: flat brushes get wider
+///   when tilted, narrower when upright).
+/// - Velocity modulates width (faster = thinner for ink/g-pen, thicker for
+///   marker/airbrush).
+/// - End taper thins both ends when `taper_amount > 0`.
 fn stroke_width(stroke: &Stroke, i: usize, n: usize) -> f32 {
-    let p = stroke.points[i].pressure.clamp(0.0, 1.0);
+    let p = stroke.points[i];
+    let pressure = p.pressure.clamp(0.0, 1.0);
     let t = if n > 1 { i as f32 / (n - 1) as f32 } else { 0.5 };
+
+    // Base width from pressure, modulated by brush sensitivity.
+    let pressure_response = if stroke.brush.pressure_sensitive() {
+        0.3 + 0.7 * pressure
+    } else {
+        1.0
+    };
+
+    // Tilt response: calligraphic width variation for flat/chisel/GPen/marker.
+    let tilt_mag = (p.tilt_x.powi(2) + p.tilt_y.powi(2)).sqrt();
+    let tilt_response = if stroke.brush.tilt_sensitive() && tilt_mag > 0.01 {
+        // More tilt = wider effective tip (calligraphic).
+        1.0 + 0.8 * tilt_mag.min(1.0)
+    } else {
+        1.0
+    };
+
+    // Velocity response: faster strokes draw thinner (ink/g-pen) or thicker (marker).
+    let vel_response = if stroke.brush.velocity_sensitive() && p.velocity > 0.0 {
+        // Faster = thinner, clamped to a sane range.
+        (1.0 / (1.0 + 0.3 * p.velocity / 1000.0)).clamp(0.4, 1.4)
+    } else {
+        1.0
+    };
+
+    // Brush tip shape modifier.
+    let tip_mod = match stroke.tip {
+        BrushTip::Round => 1.0,
+        BrushTip::Flat { aspect } => aspect.clamp(0.2, 5.0),
+        BrushTip::Chisel { .. } => 1.0, // rotation handles chisel direction
+        BrushTip::Textured { grain } => 1.0 + grain * 0.3,
+    };
+
     // End taper: hairline at both ends, full width in the middle.
     let end_taper = 4.0 * t * (1.0 - t);
     let taper_amount = stroke.taper.clamp(0.0, 1.0);
-    // taper_amount == 0 must mean uniform FULL width, not a permanently
-    // half-width rope (the old formula always applied the 0.25 floor).
-    let pressure_eff = if taper_amount <= 0.0 {
-        p
+    let taper_mod = if taper_amount <= 0.0 {
+        1.0 // uniform full width
     } else {
-        p * (0.25 + 0.75 * end_taper * taper_amount)
+        0.25 + 0.75 * end_taper * taper_amount
     };
-    (stroke.width * (0.35 + 0.65 * pressure_eff)).max(0.5)
+
+    let width = stroke.width
+        * pressure_response
+        * tilt_response
+        * vel_response
+        * tip_mod
+        * taper_mod;
+
+    width.max(0.5)
+}
+
+/// Orientation angle at point `i`, derived from tilt/rotation or the segment
+/// tangent. Used by the renderer to rotate non-round brush tips.
+pub fn stroke_angle(stroke: &Stroke, i: usize, n: usize) -> f32 {
+    let p = &stroke.points[i];
+    // Explicit rotation takes priority.
+    if p.rotation.abs() > 0.001 {
+        return p.rotation;
+    }
+    // Tilt-derived angle: atan2(tilt_y, tilt_x).
+    if (p.tilt_x.abs() + p.tilt_y.abs()) > 0.001 {
+        return p.tilt_y.atan2(p.tilt_x);
+    }
+    // Fall back to segment tangent.
+    if n > 1 {
+        if i == 0 {
+            let d = sub(stroke.points[1].into_xy(), p.into_xy());
+            return d[1].atan2(d[0]);
+        } else if i == n - 1 {
+            let d = sub(p.into_xy(), stroke.points[n - 2].into_xy());
+            return d[1].atan2(d[0]);
+        } else {
+            let d0 = sub(p.into_xy(), stroke.points[i - 1].into_xy());
+            let d1 = sub(stroke.points[i + 1].into_xy(), p.into_xy());
+            let mid = [d0[0] + d1[0], d0[1] + d1[1]];
+            return mid[1].atan2(mid[0]);
+        }
+    }
+    0.0
 }
 
 /// Tessellate a polyline with explicit per-point widths into solid geometry.
@@ -132,6 +206,9 @@ pub fn tessellate_polyline(pts: &[[f32; 2]], widths: &[f32]) -> Mesh {
 /// segment direction). Each segment emits two triangles forming a quad;
 /// interior vertices use an angle-bisector bevel join; ends are flat butt
 /// caps.
+///
+/// Non-round brush tips are approximated by scaling the width along the
+/// tip's major/minor axis according to `stroke_angle`.
 pub fn tessellate_stroke(stroke: &Stroke) -> Mesh {
     let mut mesh = Mesh::default();
     let pts = &stroke.points;
@@ -167,7 +244,31 @@ pub fn tessellate_stroke(stroke: &Stroke) -> Mesh {
             norm(add(perp(dirs[i - 1]), perp(dirs[i])))
         };
         let rn = [-ln[0], -ln[1]];
-        let w = wid[i] * 0.5;
+        let mut w = wid[i] * 0.5;
+
+        // For flat/chisel tips, scale the width perpendicular to the tip
+        // angle so the stroke reads as a broad/narrow nib.
+        let tip_aspect = match stroke.tip {
+            BrushTip::Flat { aspect } => Some(aspect.clamp(0.2, 5.0)),
+            BrushTip::Chisel { .. } => Some(4.0),
+            _ => None,
+        };
+        if let Some(aspect) = tip_aspect {
+            let angle = stroke_angle(stroke, i, n);
+            // Project the segment direction onto the tip's minor axis.
+            let seg = if i > 0 && i < n - 1 {
+                norm(sub(pos[i + 1], pos[i - 1]))
+            } else if i == 0 {
+                dirs[0]
+            } else {
+                dirs[n - 2]
+            };
+            let minor = [-angle.sin(), angle.cos()]; // perpendicular to tip angle
+            let alignment = dot(seg, minor).abs();
+            // When drawing along the minor axis, the stroke is narrowest.
+            w *= 1.0 - 0.6 * alignment * (1.0 - 1.0 / aspect);
+        }
+
         left.push(add(pos[i], mul(ln, w)));
         right.push(add(pos[i], mul(rn, w)));
     }
@@ -202,8 +303,10 @@ mod tests {
             color: [0.0, 0.0, 0.0, 1.0],
             width,
             brush: BrushType::Ink,
+            tip: BrushTip::Round,
             erase: false,
             taper: 1.0,
+            opacity: 1.0,
         }
     }
 
@@ -260,5 +363,27 @@ mod tests {
         assert!(tessellate_stroke(&s).vtx.is_empty());
         let s = stroke(4.0, &[Point::new(1.0, 2.0)]);
         assert!(tessellate_stroke(&s).vtx.is_empty());
+    }
+
+    #[test]
+    fn flat_tip_changes_width_by_angle() {
+        let flat = Stroke {
+            points: vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+            ],
+            color: [0.0, 0.0, 0.0, 1.0],
+            width: 8.0,
+            brush: BrushType::Flat,
+            tip: BrushTip::Flat { aspect: 4.0 },
+            erase: false,
+            taper: 0.0,
+            opacity: 1.0,
+        };
+        let m = tessellate_stroke(&flat);
+        assert_eq!(m.vtx.len(), 4);
+        // Width at point 0 should be near full (drawing perpendicular to flat tip minor axis).
+        let w = (m.vtx[1].pos[1] - m.vtx[0].pos[1]).abs();
+        assert!(w > 3.0, "flat tip should be wide: {w}");
     }
 }

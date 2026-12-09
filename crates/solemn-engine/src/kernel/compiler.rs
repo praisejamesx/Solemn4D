@@ -734,6 +734,12 @@ fn parse_brush(tok: &str) -> Result<crate::stroke::BrushType, String> {
         "pencil" | "graphite" => Ok(BrushType::Pencil),
         "marker" | "felt" => Ok(BrushType::Marker),
         "airbrush" | "soft" => Ok(BrushType::Airbrush),
+        "round" => Ok(BrushType::Round),
+        "flat" => Ok(BrushType::Flat),
+        "chisel" => Ok(BrushType::Chisel),
+        "gpen" | "g-pen" => Ok(BrushType::GPen),
+        "mapping" | "mapping-pen" => Ok(BrushType::MappingPen),
+        "textured" => Ok(BrushType::Textured),
         other => Err(format!("unknown brush `{other}`")),
     }
 }
@@ -745,6 +751,12 @@ fn brush_name(b: crate::stroke::BrushType) -> String {
         BrushType::Pencil => "pencil",
         BrushType::Marker => "marker",
         BrushType::Airbrush => "airbrush",
+        BrushType::Round => "round",
+        BrushType::Flat => "flat",
+        BrushType::Chisel => "chisel",
+        BrushType::GPen => "gpen",
+        BrushType::MappingPen => "mapping",
+        BrushType::Textured => "textured",
     }
     .to_string()
 }

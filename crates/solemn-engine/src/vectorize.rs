@@ -151,6 +151,7 @@ pub fn apply_style_preset(op: &Op, preset: StylePreset) -> Op {
                 }
             }
             Op::Stroke { .. } => op.clone(),
+            _ => op.clone(),
         },
         StylePreset::PencilSketch => match op {
             Op::Line { from, to, .. } => Op::Line {
@@ -253,6 +254,7 @@ pub fn apply_style_preset(op: &Op, preset: StylePreset) -> Op {
                 }
             }
             Op::Stroke { .. } => op.clone(),
+            _ => op.clone(),
         },
         StylePreset::TechnicalBlueprint => match op {
             Op::Line { from, to, .. } => Op::Line {
@@ -355,6 +357,7 @@ pub fn apply_style_preset(op: &Op, preset: StylePreset) -> Op {
                 }
             }
             Op::Stroke { .. } => op.clone(),
+            _ => op.clone(),
         },
         StylePreset::Screentone => match op {
             Op::Ellipse { center, radius, .. } => Op::Ellipse {
@@ -478,6 +481,7 @@ pub fn apply_style_preset(op: &Op, preset: StylePreset) -> Op {
                 }
             }
             Op::Stroke { .. } => op.clone(),
+            _ => op.clone(),
         },
     }
 }

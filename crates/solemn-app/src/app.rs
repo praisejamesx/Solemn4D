@@ -2161,7 +2161,7 @@ impl SolemnApp {
         let comps = doc.group_by_proximity(25.0, "redraw");
         let strokes = doc.senses_report().total_strokes_estimate;
         self.kernel_doc = doc;
-        self.kernel_anim = Some(self.kernel_build_anim(14));
+        self.kernel_anim = Some(self.kernel_build_anim(4));
         self.kernel_log_push(format!(
             "KERNEL // redraw '{}' as {} [{}] | {} marks | {} components | ~{} strokes | {}x{}",
             res.file, res.preset_label, res.mode, res.marks, comps, strokes, res.width, res.height

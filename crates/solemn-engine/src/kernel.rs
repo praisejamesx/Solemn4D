@@ -246,10 +246,15 @@ pub fn make_stroke(points: &[V2], style: Style) -> Stroke {
             V2::new(0.0, 0.0)
         };
         let q = p.add(wobble);
-        pts.push(Point::with_pressure(
+        pts.push(Point::sample(
             q.x,
             q.y,
             (taper * (0.92 + 0.08 * hash(i, 9.1))).clamp(0.05, 1.0),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            i as f32 * 0.016,
         ));
     }
     let mut stroke = Stroke::from_points(pts, style.color, style.width.max(0.2), style.brush);
@@ -1728,6 +1733,63 @@ pub enum Op {
         #[serde(default)]
         lens_color: Option<[f32; 4]>,
     },
+    // ── Semantic drawing language: named anchors & constraints ──
+    /// Define a named anchor at an absolute position or relative to another anchor.
+    Anchor {
+        name: String,
+        #[serde(default)]
+        at: Option<[f32; 2]>,
+        #[serde(default)]
+        rel: Option<AnchorRel>,
+    },
+    /// Constrain the relationship between two named anchors.
+    /// Relations: same_x, same_y, same, distance, ratio.
+    Constraint {
+        name: String,
+        a: String,
+        b: String,
+        relation: String,
+        #[serde(default)]
+        value: Option<f32>,
+    },
+    /// Draw a stroke through anchor-referenced points.
+    StrokeRef {
+        points: Vec<AnchorRef>,
+        #[serde(default = "d_ink")]
+        color: [f32; 4],
+        #[serde(default = "d_width")]
+        width: f32,
+        #[serde(default = "d_brush")]
+        brush: String,
+        #[serde(default = "d_true")]
+        taper: bool,
+        #[serde(default)]
+        smooth: bool,
+    },
+    /// Draw a line from one anchor to another.
+    LineRef {
+        from: AnchorRef,
+        to: AnchorRef,
+        #[serde(default = "d_ink")]
+        color: [f32; 4],
+        #[serde(default = "d_width")]
+        width: f32,
+        #[serde(default = "d_brush")]
+        brush: String,
+        #[serde(default = "d_true")]
+        taper: bool,
+    },
+    /// Draw a circle/ellipse centered on an anchor.
+    CircleRef {
+        center: AnchorRef,
+        radius: f32,
+        #[serde(default = "d_ink")]
+        color: [f32; 4],
+        #[serde(default = "d_width")]
+        width: f32,
+        #[serde(default = "d_brush")]
+        brush: String,
+    },
 }
 
 fn d_angle() -> f32 {
@@ -1755,6 +1817,166 @@ fn d_pose() -> String {
     "hero".to_string()
 }
 
+// ── Semantic drawing language: named anchors, relative refs, constraints ──
+
+/// A reference to a drawing position: either a concrete point or a named
+/// anchor resolved by the pre-pass. Serde accepts either `[x, y]` or a bare
+/// string name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AnchorRef {
+    Point([f32; 2]),
+    Named(String),
+}
+
+impl AnchorRef {
+    pub fn point(x: f32, y: f32) -> Self {
+        AnchorRef::Point([x, y])
+    }
+    pub fn named(name: impl Into<String>) -> Self {
+        AnchorRef::Named(name.into())
+    }
+}
+
+/// A relative anchor definition: position = base_anchor + (dx, dy).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnchorRel {
+    pub anchor: String,
+    #[serde(default)]
+    pub dx: f32,
+    #[serde(default)]
+    pub dy: f32,
+}
+
+/// Resolved anchor symbol table: name -> concrete position.
+pub type AnchorTable = std::collections::HashMap<String, [f32; 2]>;
+
+/// Resolve all Anchor and Constraint ops into a symbol table.
+///
+/// Two passes:
+///   1. Collect absolute anchors and relative anchor definitions.
+///   2. Resolve relative positions, then iterate constraints to a fixed point
+///      (same_x, same_y, same, distance, ratio).
+///
+/// Returns the anchor table plus the indices of Anchor/Constraint ops that
+/// should be stripped from the compile stream (they produce no strokes).
+pub fn resolve_anchors(ops: &[Op]) -> (AnchorTable, Vec<usize>) {
+    use std::collections::HashMap;
+    let mut table: AnchorTable = HashMap::new();
+    let mut strip: Vec<usize> = Vec::new();
+
+    // Relative anchor definitions awaiting resolution.
+    let mut relative: Vec<(usize, String, AnchorRel)> = Vec::new();
+
+    // Pass 1: absolute anchors + collect relative definitions.
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            Op::Anchor { name, at, rel } => {
+                strip.push(i);
+                if let Some(p) = at {
+                    table.insert(name.clone(), *p);
+                } else if let Some(r) = rel {
+                    relative.push((i, name.clone(), r.clone()));
+                }
+            }
+            Op::Constraint { .. } => {
+                strip.push(i);
+            }
+            _ => {}
+        }
+    }
+
+    // Resolve relative anchors (base must already be in table).
+    for (_, name, rel) in &relative {
+        if let Some(base) = table.get(&rel.anchor) {
+            table.insert(name.clone(), [base[0] + rel.dx, base[1] + rel.dy]);
+        }
+    }
+
+    // Pass 2: iterate constraints to a fixed point.
+    let relations: Vec<(usize, String, String, String, Option<f32>)> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            if let Op::Constraint { name: _, a, b, relation, value } = op {
+                Some((i, a.clone(), b.clone(), relation.clone(), *value))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut changed = true;
+    let mut iterations = 0;
+    while changed && iterations < 50 {
+        changed = false;
+        iterations += 1;
+        for (_, a, b, relation, value) in &relations {
+            let pa = table.get(a);
+            let pb = table.get(b);
+            match (pa, pb) {
+                (Some(pa), Some(pb)) => {
+                    let mut na = *pa;
+                    let mut nb = *pb;
+                    match relation.as_str() {
+                        "same_x" => {
+                            let mx = (pa[0] + pb[0]) * 0.5;
+                            if (na[0] - mx).abs() > 0.5 { na[0] = mx; changed = true; }
+                            if (nb[0] - mx).abs() > 0.5 { nb[0] = mx; changed = true; }
+                        }
+                        "same_y" => {
+                            let my = (pa[1] + pb[1]) * 0.5;
+                            if (na[1] - my).abs() > 0.5 { na[1] = my; changed = true; }
+                            if (nb[1] - my).abs() > 0.5 { nb[1] = my; changed = true; }
+                        }
+                        "same" => {
+                            let mx = (pa[0] + pb[0]) * 0.5;
+                            let my = (pa[1] + pb[1]) * 0.5;
+                            if (na[0] - mx).abs() > 0.5 { na[0] = mx; changed = true; }
+                            if (na[1] - my).abs() > 0.5 { na[1] = my; changed = true; }
+                            if (nb[0] - mx).abs() > 0.5 { nb[0] = mx; changed = true; }
+                            if (nb[1] - my).abs() > 0.5 { nb[1] = my; changed = true; }
+                        }
+                        "distance" => {
+                            let d = value.unwrap_or(0.0);
+                            let dx = pb[0] - pa[0];
+                            let dy = pb[1] - pa[1];
+                            let cur = (dx * dx + dy * dy).sqrt();
+                            if cur > 0.5 {
+                                let scale = d / cur;
+                                let mid = [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5];
+                                na[0] = mid[0] - dx * scale * 0.5;
+                                na[1] = mid[1] - dy * scale * 0.5;
+                                nb[0] = mid[0] + dx * scale * 0.5;
+                                nb[1] = mid[1] + dy * scale * 0.5;
+                                changed = true;
+                            }
+                        }
+                        "ratio" => {
+                            let r = value.unwrap_or(1.0);
+                            let dx = pb[0] - pa[0];
+                            let dy = pb[1] - pa[1];
+                            let target_dx = dx * r;
+                            let target_dy = dy * r;
+                            if (dx - target_dx).abs() > 0.5 || (dy - target_dy).abs() > 0.5 {
+                                nb[0] = pa[0] + target_dx;
+                                nb[1] = pa[1] + target_dy;
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    table.insert(a.clone(), na);
+                    table.insert(b.clone(), nb);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (table, strip)
+}
+
 fn style_of(color: [f32; 4], width: f32, brush: &str, taper: bool, jitter: f32) -> Style {
     Style::ink()
         .with_color(color)
@@ -1775,8 +1997,26 @@ impl Tap for Style {
 }
 
 pub fn compile_ops(ops: &[Op]) -> Vec<Stroke> {
+    // ── Semantic pre-pass: resolve named anchors & constraints ──
+    let (anchor_table, strip_indices) = resolve_anchors(ops);
+    let strip: std::collections::HashSet<usize> = strip_indices.into_iter().collect();
+
+    /// Resolve an AnchorRef to a concrete point using the anchor table.
+    fn resolve_ref(table: &AnchorTable, r: &AnchorRef) -> V2 {
+        match r {
+            AnchorRef::Point(p) => V2::new(p[0], p[1]),
+            AnchorRef::Named(name) => table
+                .get(name)
+                .map(|p| V2::new(p[0], p[1]))
+                .unwrap_or(V2::zero()),
+        }
+    }
+
     let mut out = Vec::new();
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
+        if strip.contains(&i) {
+            continue;
+        }
         match op {
             Op::Stroke {
                 points,
@@ -2042,6 +2282,66 @@ pub fn compile_ops(ops: &[Op]) -> Vec<Stroke> {
                     *color,
                     *legs_color,
                     *lens_color,
+                ));
+            }
+            // ── Semantic drawing language: anchor-referenced drawing ──
+            Op::Anchor { .. } | Op::Constraint { .. } => {
+                // Stripped by the pre-pass; should not reach here.
+            }
+            Op::StrokeRef {
+                points,
+                color,
+                width,
+                brush,
+                taper,
+                smooth,
+            } => {
+                let mut pts: Vec<V2> = points
+                    .iter()
+                    .map(|p| resolve_ref(&anchor_table, p))
+                    .collect();
+                if *smooth {
+                    pts = catmull_rom(&pts, 8);
+                }
+                out.push(make_stroke(
+                    &pts,
+                    style_of(*color, *width, brush, *taper, 0.0),
+                ));
+            }
+            Op::LineRef {
+                from,
+                to,
+                color,
+                width,
+                brush,
+                taper,
+            } => {
+                let p0 = resolve_ref(&anchor_table, from);
+                let p1 = resolve_ref(&anchor_table, to);
+                out.push(make_stroke(
+                    &[p0, p1],
+                    style_of(*color, *width, brush, *taper, 0.0),
+                ));
+            }
+            Op::CircleRef {
+                center,
+                radius,
+                color,
+                width,
+                brush,
+            } => {
+                let c = resolve_ref(&anchor_table, center);
+                let r = radius.max(0.5);
+                // Approximate circle with a polyline (16 segments).
+                let pts: Vec<V2> = (0..16)
+                    .map(|i| {
+                        let a = i as f32 * std::f32::consts::TAU / 16.0;
+                        V2::new(c.x + a.cos() * r, c.y + a.sin() * r)
+                    })
+                    .collect();
+                out.push(make_stroke(
+                    &pts,
+                    style_of(*color, *width, brush, true, 0.0),
                 ));
             }
         }

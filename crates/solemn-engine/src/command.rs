@@ -14,7 +14,7 @@ use crate::comic::{
 };
 use crate::document::{AgentStroke, Document};
 use crate::font::FontContext;
-use crate::stroke::{BrushType, Point, Stroke};
+use crate::stroke::{BrushTip, BrushType, Point, Stroke};
 use crate::{smooth, vectorize};
 
 // ────────────────────────────────────────────────────────────────────
@@ -277,7 +277,17 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             let color = arg_color(args, "color", arg_color(args, "colour", INK));
             let width = arg_f(args, "width", 3.0).max(0.25);
             let brush = brush_from(args.get("brush").and_then(|v| v.as_str()));
+            let tip = match args.get("tip").and_then(|v| v.as_str()) {
+                Some("round") => BrushTip::Round,
+                Some("flat") => BrushTip::Flat { aspect: arg_f(args, "aspect", 4.0) },
+                Some("chisel") => BrushTip::Chisel { angle: arg_f(args, "angle", 0.0) },
+                Some("textured") => BrushTip::Textured { grain: arg_f(args, "grain", 0.5) },
+                _ => BrushTip::Round,
+            };
+            let opacity = arg_f(args, "opacity", 1.0).clamp(0.0, 1.0);
             let mut stroke = Stroke::from_points(std::mem::take(&mut points), color, width, brush);
+            stroke.tip = tip;
+            stroke.opacity = opacity;
             stroke.erase = args.get("erase").and_then(|v| v.as_bool()).unwrap_or(false);
             if stroke.erase {
                 stroke.color = PAPER;
@@ -1482,7 +1492,13 @@ fn parse_points(value: Option<&Value>) -> Result<Vec<Point>> {
         } else if let Some(obj) = item.as_object() {
             let x = obj.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
             let y = obj.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            out.push(Point::new(x, y));
+            let pressure = obj.get("pressure").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let tilt_x = obj.get("tilt_x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let tilt_y = obj.get("tilt_y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let rotation = obj.get("rotation").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let velocity = obj.get("velocity").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let timestamp = obj.get("timestamp").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            out.push(Point::sample(x, y, pressure, tilt_x, tilt_y, rotation, velocity, timestamp));
         }
     }
     Ok(out)
@@ -1493,6 +1509,12 @@ fn brush_from(value: Option<&str>) -> BrushType {
         "pencil" => BrushType::Pencil,
         "marker" => BrushType::Marker,
         "airbrush" => BrushType::Airbrush,
+        "round" => BrushType::Round,
+        "flat" => BrushType::Flat,
+        "chisel" => BrushType::Chisel,
+        "gpen" | "g-pen" => BrushType::GPen,
+        "mapping" | "mapping-pen" => BrushType::MappingPen,
+        "textured" => BrushType::Textured,
         _ => BrushType::Ink,
     }
 }

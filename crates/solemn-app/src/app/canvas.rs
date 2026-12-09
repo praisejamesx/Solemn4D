@@ -431,7 +431,7 @@ impl SolemnApp {
                                     egui::pos2(page_rect.left(), y),
                                     egui::pos2(page_rect.right(), y),
                                 ],
-                                egui::Stroke::new(2.0_f32, theme::PRIMARY_RED),
+                                egui::Stroke::new(1.0_f32, theme::red_alpha(110)),
                             );
                         }
                     }
@@ -475,23 +475,14 @@ impl SolemnApp {
                             }
                         }
                     }
-                    for (i, tip) in tips.iter().enumerate() {
-                        if let Some(pos) = tip {
-                            let pulse =
-                                ((t_now * 9.0 + i as f32 * 0.7).sin() * 1.2 + 5.5).max(3.5);
-                            painter.circle_filled(*pos, pulse * 2.6, theme::red_alpha(20));
-                            painter.circle_filled(*pos, pulse, theme::PRIMARY_RED);
-                            painter.circle_stroke(
-                                *pos,
-                                pulse + 2.4,
-                                egui::Stroke::new(1.2_f32, Color32::WHITE),
-                            );
-                            painter.circle_stroke(
-                                *pos,
-                                pulse + 5.5,
-                                egui::Stroke::new(1.0_f32, theme::red_alpha(90)),
-                            );
-                        }
+                    for tip in tips.iter().flatten() {
+                        // A small, steady pen nib: no pulsing halo, no bloom.
+                        painter.circle_filled(*tip, 2.4, theme::PRIMARY_RED);
+                        painter.circle_stroke(
+                            *tip,
+                            3.8,
+                            egui::Stroke::new(1.0_f32, Color32::WHITE),
+                        );
                     }
                     if t_now > anim.total + 0.25 {
                         anim_finished = true;
@@ -1135,6 +1126,7 @@ fn render_stroke(
         BrushType::Pencil => (0.88, 0.35),
         BrushType::Marker => (0.46, 0.18),
         BrushType::Airbrush => (0.22, 0.30),
+        _ => (0.7, 0.4),
     };
     let opacity = if stroke.erase {
         1.0

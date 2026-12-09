@@ -705,6 +705,9 @@ fn draw_brush_point(
                         0.0
                     }
                 }
+                _ => {
+                    if dist <= width / 2.0 { 1.0 } else { 0.0 }
+                }
             };
 
             if alpha_factor <= 0.0 {

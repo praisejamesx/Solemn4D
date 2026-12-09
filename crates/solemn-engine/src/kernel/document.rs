@@ -691,6 +691,7 @@ fn op_bbox(op: &Op) -> Option<[[f32; 2]; 2]> {
             Some([[c[0] - outer, c[1] - outer], [c[0] + outer, c[1] + outer]])
         }
         Op::Skeleton { .. } => None,
+        _ => None,
     }
 }
 
@@ -816,6 +817,7 @@ fn scale_op(op: &Op, center: [f32; 2], s: f32) -> Op {
             }
         }
         Op::Stroke { .. } => op.clone(),
+        _ => op.clone(),
     }
 }
 
@@ -928,6 +930,7 @@ fn translate_op(op: &Op, dx: f32, dy: f32) -> Op {
             }
         }
         Op::Stroke { .. } => op.clone(),
+        _ => op.clone(),
     }
 }
 
