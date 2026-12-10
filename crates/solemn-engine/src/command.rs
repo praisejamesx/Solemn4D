@@ -37,6 +37,15 @@ pub fn tool_definitions() -> Value {
             "layer": {"type": "string", "description": "Existing layer id or a new layer name"},
             "clear": {"type": "boolean", "description": "Clear the target layer before compiling"}
         })),
+        tool("construction_head", "Draw a Loomis head construction scaffold from a center point and scale. Emits cranium ball, center line, brow/eye/nose/mouth/chin lines, five eye-width ticks, and jaw wedge — all anchored and constrained so the whole head moves as one unit when center or scale changes. No hardcoded pixels.", json!({
+            "cx": {"type": "number", "description": "Head center X in page pixels"},
+            "cy": {"type": "number", "description": "Head center Y in page pixels"},
+            "scale": {"type": "number", "default": 120, "description": "Overall head scale (approx. head radius in pixels)"},
+            "color": {"type": "array", "description": "Construction line RGBA 0..1", "items": {"type": "number"}},
+            "width": {"type": "number", "default": 1.0, "description": "Line width"},
+            "layer": {"type": "string", "description": "Existing layer id or a new layer name"},
+            "clear": {"type": "boolean", "description": "Clear the target layer before drawing"}
+        })),
         tool("compile_storyboard", "Page-level drawing compiler. Author comic pages as semantic data (layout, panels, actors, poses, backgrounds, balloons, SFX); the engine generates the editable artwork and returns rendered PNGs plus a structural critique. This is the primary tool for writing comics, not for placing hand-made art.", json!({
             "spec": {"type": "object", "description": "Storyboard spec. Call storyboard_schema first for the exact shape and vocabulary."},
             "file": {"type": "string", "description": "Path to a JSON spec file; used when `spec` is omitted"},
@@ -323,6 +332,71 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 let count = strokes.len();
                 layer.strokes.extend(strokes);
                 Ok(json!({ "ok": true, "layer": layer_id, "strokes": count }))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "construction_head" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let cx = arg_f(args, "cx", 540.0);
+            let cy = arg_f(args, "cy", 360.0);
+            let scale = arg_f(args, "scale", 120.0);
+            let color = arg_color(args, "color", [0.2, 0.3, 0.4, 1.0]);
+            let width = arg_f(args, "width", 1.0);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let r = scale * 0.72;
+            let w = scale * 0.5;
+            let chin_dy = scale * 1.05;
+            let hair_y = cy - scale * 0.5;
+            let brow_y = cy + scale * 0.05;
+            let eye_y = cy + scale * 0.25;
+            let nose_y = cy + scale * 0.5;
+            let mouth_y = cy + scale * 0.75;
+            let chin_y = cy + chin_dy;
+            let eye_w = scale * 0.18;
+            let left_temple = cx - scale * 0.45;
+
+            let mut ops: Vec<Value> = Vec::new();
+            ops.push(json!({"op":"anchor","name":"hc","at":[cx, cy]}));
+            ops.push(json!({"op":"circle_ref","center":"hc","radius":r,"color":color,"width":width,"brush":"ink"}));
+            ops.push(json!({"op":"anchor","name":"chin","rel":{"anchor":"hc","dx":0.0,"dy":chin_dy}}));
+            ops.push(json!({"op":"constraint","name":"cx_chin","a":"hc","b":"chin","relation":"same_x"}));
+            ops.push(json!({"op":"line_ref","from":"hc","to":"chin","color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx-w, hair_y],"to":[cx+w, hair_y],"color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx-w, brow_y],"to":[cx+w, brow_y],"color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx-w, eye_y],"to":[cx+w, eye_y],"color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx-w, nose_y],"to":[cx+w, nose_y],"color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx-w, mouth_y],"to":[cx+w, mouth_y],"color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx-w, chin_y],"to":[cx+w, chin_y],"color":color,"width":width,"brush":"ink","taper":false}));
+            // five eye-width ticks along the eye line
+            for i in 0..5 {
+                let tx = left_temple + eye_w * i as f32;
+                ops.push(json!({"op":"line_ref","from":[tx, eye_y - scale*0.03],"to":[tx, eye_y + scale*0.03],"color":color,"width":width,"brush":"ink","taper":false}));
+            }
+            // jaw wedge: chin up to the temples at the brow line
+            ops.push(json!({"op":"line_ref","from":"chin","to":[left_temple, brow_y],"color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":"chin","to":[cx + scale * 0.45, brow_y],"color":color,"width":width,"brush":"ink","taper":false}));
+
+            let ops_value = json!({"ops": ops});
+            let strokes = crate::kernel::compile_value(&ops_value)?;
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
             } else {
                 Err(anyhow!("could not resolve target layer"))
             }

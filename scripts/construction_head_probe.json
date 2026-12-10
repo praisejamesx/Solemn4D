@@ -1,0 +1,9 @@
+{
+  "page": { "width": 1080, "height": 720, "background": [0.996, 0.988, 0.972, 1] },
+  "commands": [
+    { "tool": "add_layer", "params": { "name": "CONSTRUCTION" } },
+    { "tool": "construction_head", "params": { "cx": 540, "cy": 360, "scale": 140, "layer": "CONSTRUCTION", "color": [0.2, 0.3, 0.4, 1], "width": 1.0 } },
+    { "tool": "construction_head", "params": { "cx": 300, "cy": 360, "scale": 90, "layer": "CONSTRUCTION", "color": [0.2, 0.3, 0.4, 1], "width": 1.0 } },
+    { "tool": "construction_head", "params": { "cx": 780, "cy": 360, "scale": 110, "layer": "CONSTRUCTION", "color": [0.2, 0.3, 0.4, 1], "width": 1.0 } }
+  ]
+}
