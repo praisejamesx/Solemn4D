@@ -7,3 +7,10 @@
 
 [target.x86_64-pc-windows-gnu]
 linker = "C:/Users/PRAISE/Documents/Code/Solemn4D/tools/mingw64/bin/gcc.exe"
+# Route linking through LLVM's lld (already bundled in tools/mingw64/bin).
+# lld links the large egui binary dramatically faster than GNU ld.
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# Keep the dev profile lean. See [profile.dev] / [profile.dev.package."*"] in
+# Cargo.toml: dependencies ship no debug info and our crates use line-tables,
+# which shrinks the debug binary and cuts final link time to seconds.

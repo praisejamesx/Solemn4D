@@ -1,0 +1,39 @@
+{
+  "page": { "width": 600, "height": 400, "background": [0.996, 0.988, 0.972, 1] },
+  "commands": [
+    { "tool": "add_layer", "params": { "name": "FLATS" } },
+    { "tool": "add_layer", "params": { "name": "INK" } },
+    {
+      "tool": "fill_polygon",
+      "params": {
+        "layer": "FLATS",
+        "fill": [0.82, 0.14, 0.16, 1],
+        "color": [0.06, 0.08, 0.11, 1],
+        "width": 0,
+        "points": [[120, 80], [240, 60], [280, 180], [180, 240], [90, 190]]
+      }
+    },
+    {
+      "tool": "draw_ellipse",
+      "params": {
+        "layer": "FLATS",
+        "x": 320, "y": 100, "w": 160, "h": 160,
+        "filled": true,
+        "fill": [0.22, 0.62, 0.44, 1],
+        "color": [0.06, 0.08, 0.11, 1],
+        "width": 0
+      }
+    },
+    {
+      "tool": "draw_composition",
+      "params": {
+        "layer": "INK",
+        "ops": [
+          { "op": "stroke", "points": [[60, 320], [150, 280], [240, 320], [330, 280], [420, 320], [500, 300]], "color": [0.06, 0.08, 0.11, 1], "width": 5, "brush": "ink", "taper": true, "smooth": true },
+          { "op": "ellipse", "center": [400, 200], "radius": [60, 60], "color": [0.06, 0.08, 0.11, 1], "width": 5, "brush": "ink" },
+          { "op": "hatch", "polygon": [[90, 190], [180, 240], [280, 180], [240, 60], [120, 80]], "angle": 45, "spacing": 8, "color": [0.06, 0.08, 0.11, 1], "width": 1.0, "jitter": 0.3 }
+        ]
+      }
+    }
+  ]
+}

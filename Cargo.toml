@@ -7,6 +7,23 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+# --- Dev-profile tuning for fast iteration ---
+# Debug info across all of egui/wgpu/etc. was making solemn-app.exe ~234 MB
+# and the final link ~6 minutes. Dependencies get no debug info; our own
+# crates keep line tables so panics still resolve to source. Combined with
+# the lld linker in .cargo/config.toml this cuts link time to seconds.
+[profile.dev]
+debug = 1            # line-tables-only for workspace crates
+incremental = true   # recompile only changed modules
+
+[profile.dev.package."*"]
+debug = false        # dependencies ship no debug info (this is the big win)
+
+# `cargo build --profile dev-fast` skips even line tables for the fastest loop.
+[profile.dev-fast]
+inherits = "dev"
+debug = false
+
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

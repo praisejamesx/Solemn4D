@@ -292,7 +292,7 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             if stroke.erase {
                 stroke.color = PAPER;
             }
-            if let Some(layer) = layer_for(doc, args) {
+            if let Some(layer) = ensure_layer(doc, args) {
                 doc.begin_undo();
                 if let Some(l) = doc.page.layers.iter_mut().find(|l| l.id == layer) {
                     l.strokes.push(stroke);
@@ -306,8 +306,8 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
         "draw_composition" => {
             let strokes = crate::kernel::compile_value(args)?;
             let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
-                Some(id) if doc.page.layers.iter().any(|l| l.id == id) => id.to_string(),
-                Some(name) => doc.add_layer(Some(name.to_string())),
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
                 None => doc
                     .page
                     .active_layer
@@ -1529,19 +1529,32 @@ fn shape_from(value: Option<&str>) -> BubbleShape {
     }
 }
 
+/// Resolve a `layer` argument by id *or* display name. Returns `None` when no
+/// `layer` argument was supplied.
 fn layer_for(doc: &Document, args: &Value) -> Option<String> {
-    let id = args.get("layer").and_then(|v| v.as_str())?;
-    if doc.page.layers.iter().any(|l| l.id == id) {
-        Some(id.to_string())
-    } else {
-        None
+    let key = args.get("layer").and_then(|v| v.as_str())?;
+    doc.page
+        .layers
+        .iter()
+        .find(|l| l.id == key || l.name == key)
+        .map(|l| l.id.clone())
+}
+
+/// Like [`layer_for`], but creates a layer named after the argument when it is
+/// missing. This lets scripts and agents target layers by human name
+/// (`"layer": "INK"`) without first round-tripping `add_layer` for its id.
+fn ensure_layer(doc: &mut Document, args: &Value) -> Option<String> {
+    let key = args.get("layer").and_then(|v| v.as_str())?;
+    if let Some(l) = doc.page.layers.iter().find(|l| l.id == key || l.name == key) {
+        return Some(l.id.clone());
     }
+    Some(doc.add_layer(Some(key.to_string())))
 }
 
 fn push_shape(doc: &mut Document, mut shape: ShapeItem, args: &Value) {
     doc.begin_undo();
     shape.id = doc.page.next_id("shape");
-    if let Some(layer_id) = args.get("layer").and_then(|v| v.as_str()) {
+    if let Some(layer_id) = ensure_layer(doc, args) {
         if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
             layer.shapes.push(shape);
             return;
