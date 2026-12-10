@@ -308,17 +308,13 @@ pub struct RedrawJobResult {
 impl SolemnApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let library = AssetLibrary::load("assets/library.json").unwrap_or_default();
-        let mut doc = Document::new("THE CARTOGRAPHER");
-        let demo_result = if let Some(path) = storyboard_spec_path() {
-            let args = serde_json::json!({
-                "file": path.to_string_lossy(),
-                "page": 1,
-                "render": false
-            });
-            command::apply(&mut doc, "compile_storyboard", &args).map(|_| ())
-        } else {
-            Err(anyhow::anyhow!("docs/storyboard-spec.json not found"))
-        };
+        // The studio opens on a blank sheet. The boot-time "THE CARTOGRAPHER"
+        // comic is deliberately NOT loaded: the first marks on screen should be
+        // the agent's own construction, not a hardcoded demo.
+        let mut doc = Document::new("UNTITLED");
+        if doc.page.layers.is_empty() {
+            doc.add_layer(Some("INK".to_string()));
+        }
         doc.library = library.clone();
         let demo_page_size = (doc.page.width, doc.page.height);
         let (job_tx, job_rx) = channel();
@@ -364,7 +360,7 @@ impl SolemnApp {
             last_page: Pos2::ZERO,
             last_paint_pos: None,
             resize_orig: None,
-            status: "READY // DEMO PAGE LOADED".to_string(),
+            status: "READY // BLANK CANVAS".to_string(),
             project_path: "export/project.solemn.json".to_string(),
             export_path: "export/solemn4d.svg".to_string(),
             show_file: false,
@@ -385,7 +381,7 @@ impl SolemnApp {
             terminal: None,
             terminal_error: None,
               kernel_doc: solemn_engine::kernel::Document::new(),
-              kernel_prompt: DEMO_KERNEL_SCRIPT.to_string(),
+              kernel_prompt: String::new(),
               kernel_log: vec!["KERNEL // ready".to_string()],
               kernel_file: "drawing.solemn".to_string(),
               kernel_image_path: String::new(),
@@ -406,13 +402,8 @@ impl SolemnApp {
               demo_page_size,
               autorun_redraw_done: false,
         };
-        app.kernel_load_demo();
         app.kernel_refresh_images();
-        if let Err(err) = demo_result {
-            app.status = format!("DEMO FAILED // {err}");
-        } else {
-            app.start_replay();
-        }
+        app.status = "READY // BLANK CANVAS".to_string();
         if std::env::var_os("SOLEMN4D_TERM").is_some() {
             app.right_tab = RightTab::Terminal;
         }
