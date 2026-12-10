@@ -3,12 +3,14 @@
 //! The engine owns this so the egui shell, the MCP command layer, and future
 //! headless tools all mutate the same thing through the same API.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use image::{GenericImageView, ImageReader};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::asset::{Asset, AssetLibrary};
 use crate::comic::{
@@ -24,6 +26,10 @@ pub struct Document {
     pub library: AssetLibrary,
     #[serde(default)]
     pub characters: Vec<crate::character::CharacterModel>,
+    #[serde(default)]
+    pub anchors: HashMap<String, [f32; 2]>,
+    #[serde(default)]
+    pub snapshots: HashMap<String, Value>,
     #[serde(skip)]
     undo_stack: Vec<Page>,
     #[serde(skip)]
@@ -60,6 +66,8 @@ impl Document {
             page: Page::new(1080.0, 720.0),
             library: AssetLibrary::default(),
             characters: Vec::new(),
+            anchors: HashMap::new(),
+            snapshots: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             agent_session: None,
@@ -72,6 +80,20 @@ impl Document {
         let mut doc = Self::new(name);
         doc.library = library;
         doc
+    }
+
+    // ── anchors ─────────────────────────────────────────────────────
+
+    pub fn anchor_table(&self) -> &HashMap<String, [f32; 2]> {
+        &self.anchors
+    }
+
+    pub fn set_anchor(&mut self, name: &str, pos: [f32; 2]) {
+        self.anchors.insert(name.to_string(), pos);
+    }
+
+    pub fn remove_anchor(&mut self, name: &str) {
+        self.anchors.remove(name);
     }
 
     // ── history ─────────────────────────────────────────────────────

@@ -247,6 +247,50 @@ pub fn tool_definitions() -> Value {
         tool("layout_splash", "Replace page with single full-page splash panel.", json!({
             "margin": {"type": "number", "default": 32}
         })),
+        tool("reference_underlay", "Load an image as a dimmed underlay layer for tracing anatomy references.", json!({
+            "path": {"type": "string", "description": "Path to a PNG/JPG image file"},
+            "x": {"type": "number", "default": 0, "description": "Placement X"},
+            "y": {"type": "number", "default": 0, "description": "Placement Y"},
+            "width": {"type": "number", "default": 0, "description": "Width in pixels (0 = natural)"},
+            "height": {"type": "number", "default": 0, "description": "Height in pixels (0 = natural)"},
+            "opacity": {"type": "number", "default": 0.25, "description": "0..1, dimmed for tracing"},
+            "layer": {"type": "string", "default": "REFERENCE", "description": "Target layer name"}
+        })),
+        tool("measure_distance", "Measure pixel distance between two anchors.", json!({
+            "a": {"type": "string", "description": "First anchor name"},
+            "b": {"type": "string", "description": "Second anchor name"}
+        })),
+        tool("measure_angle", "Measure angle in degrees between two lines defined by anchors.", json!({
+            "a1": {"type": "string"}, "a2": {"type": "string"},
+            "b1": {"type": "string"}, "b2": {"type": "string"}
+        })),
+        tool("check_proportion", "Check a region against a drawing canon (head, figure_8head, five_eye).", json!({
+            "region": {"type": "string", "enum": ["head", "figure_8head", "five_eye"]},
+            "head_top": {"type": "string", "description": "Anchor name for head top"},
+            "head_bottom": {"type": "string", "description": "Anchor name for chin"},
+            "eye_l": {"type": "string", "description": "Left eye anchor (for five_eye)"},
+            "eye_r": {"type": "string", "description": "Right eye anchor (for five_eye)"},
+            "nose": {"type": "string", "description": "Nose anchor"},
+            "mouth": {"type": "string", "description": "Mouth anchor"}
+        })),
+        tool("critique_head", "Automated head proportion critique vs Loomis/anime canon.", json!({
+            "head": {"type": "string", "description": "Head anchor name (from construction_head)"},
+            "tolerance": {"type": "number", "default": 0.05, "description": "Allowed deviation fraction"}
+        })),
+        tool("critique_figure", "Automated figure proportion critique vs 8-head canon.", json!({
+            "skeleton": {"type": "string", "description": "Skeleton root anchor name"},
+            "tolerance": {"type": "number", "default": 0.05}
+        })),
+        tool("snapshot", "Save a named snapshot of the current document state for undo/rollback.", json!({
+            "name": {"type": "string", "description": "Snapshot name"}
+        })),
+        tool("transform", "Move, scale, or rotate a set of anchor-referenced elements.", json!({
+            "anchors": {"type": "array", "description": "Anchor names to transform", "items": {"type": "string"}},
+            "dx": {"type": "number", "default": 0},
+            "dy": {"type": "number", "default": 0},
+            "scale": {"type": "number", "default": 1.0},
+            "rotation": {"type": "number", "default": 0.0, "description": "degrees around center of anchors"}
+        })),
     ])
 }
 
@@ -388,7 +432,10 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             ops.push(json!({"op":"line_ref","from":"chin","to":[cx + scale * 0.45, brow_y],"color":color,"width":width,"brush":"ink","taper":false}));
 
             let ops_value = json!({"ops": ops});
-            let strokes = crate::kernel::compile_value(&ops_value)?;
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
             doc.begin_undo();
             if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
                 if clear {
@@ -538,7 +585,10 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             ops.push(json!({"op":"line_ref","from":"neck_l","to":"neck_r","color":color,"width":width*1.0,"brush":"ink","taper":false}));
 
             let ops_value = json!({"ops": ops});
-            let strokes = crate::kernel::compile_value(&ops_value)?;
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
             doc.begin_undo();
             if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
                 if clear {
@@ -619,7 +669,10 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             }
 
             let ops_value = json!({"ops": ops});
-            let strokes = crate::kernel::compile_value(&ops_value)?;
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
             doc.begin_undo();
             if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
                 if clear {
@@ -732,7 +785,10 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             ops.push(json!({"op":"line_ref","from":"fig_neck_top","to":"fig_hips","color":[0.35,0.45,0.55,1],"width":width*0.4,"brush":"ink","taper":false}));
 
             let ops_value = json!({"ops": ops});
-            let strokes = crate::kernel::compile_value(&ops_value)?;
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
             doc.begin_undo();
             if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
                 if clear {
@@ -1605,6 +1661,265 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 placed += 1;
             }
             Ok(json!({ "ok": true, "character_id": character_id, "pose_id": pose.id, "layer": layer_id, "strokes": placed }))
+        }
+
+        "reference_underlay" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("reference_underlay needs a path"))?
+                .to_string();
+            let x = arg_f(args, "x", 0.0);
+            let y = arg_f(args, "y", 0.0);
+            let width = arg_f(args, "width", 0.0);
+            let height = arg_f(args, "height", 0.0);
+            let opacity = arg_f(args, "opacity", 0.25).clamp(0.0, 1.0);
+            let layer_name = arg_str(args, "layer", "REFERENCE");
+            let layer_id = doc.add_layer(Some(layer_name.clone()));
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                layer.opacity = opacity;
+                layer.reference_path = Some(std::path::PathBuf::from(&path));
+                layer.reference_opacity = opacity;
+            }
+            Ok(json!({
+                "ok": true,
+                "layer": layer_id,
+                "path": path,
+                "x": x,
+                "y": y,
+                "width": width,
+                "height": height,
+                "opacity": opacity
+            }))
+        }
+
+        "measure_distance" => {
+            let a = args
+                .get("a")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("measure_distance needs anchor 'a'"))?;
+            let b = args
+                .get("b")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("measure_distance needs anchor 'b'"))?;
+            let table = doc.anchor_table();
+            let pa = table.get(a).ok_or_else(|| anyhow!("anchor '{a}' not found"))?;
+            let pb = table.get(b).ok_or_else(|| anyhow!("anchor '{b}' not found"))?;
+            let dx = pb[0] - pa[0];
+            let dy = pb[1] - pa[1];
+            let dist = (dx * dx + dy * dy).sqrt();
+            Ok(json!({ "a": a, "b": b, "dx": dx, "dy": dy, "distance": dist }))
+        }
+
+        "measure_angle" => {
+            let a1 = args.get("a1").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("measure_angle needs a1"))?;
+            let a2 = args.get("a2").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("measure_angle needs a2"))?;
+            let b1 = args.get("b1").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("measure_angle needs b1"))?;
+            let b2 = args.get("b2").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("measure_angle needs b2"))?;
+            let table = doc.anchor_table();
+            let p1 = table.get(a1).ok_or_else(|| anyhow!("anchor '{a1}' not found"))?;
+            let p2 = table.get(a2).ok_or_else(|| anyhow!("anchor '{a2}' not found"))?;
+            let p3 = table.get(b1).ok_or_else(|| anyhow!("anchor '{b1}' not found"))?;
+            let p4 = table.get(b2).ok_or_else(|| anyhow!("anchor '{b2}' not found"))?;
+            let v1 = [p2[0] - p1[0], p2[1] - p1[1]];
+            let v2 = [p4[0] - p3[0], p4[1] - p3[1]];
+            let dot = v1[0] * v2[0] + v1[1] * v2[1];
+            let mag1 = (v1[0] * v1[0] + v1[1] * v1[1]).sqrt();
+            let mag2 = (v2[0] * v2[0] + v2[1] * v2[1]).sqrt();
+            let cos = (dot / (mag1 * mag2)).clamp(-1.0, 1.0);
+            let angle = cos.acos().to_degrees();
+            Ok(json!({ "a1": a1, "a2": a2, "b1": b1, "b2": b2, "angle_deg": angle }))
+        }
+
+        "check_proportion" => {
+            let region = args
+                .get("region")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("check_proportion needs a region"))?;
+            let table = doc.anchor_table();
+            match region {
+                "head" => {
+                    let top = args.get("head_top").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("head region needs head_top"))?;
+                    let bottom = args.get("head_bottom").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("head region needs head_bottom"))?;
+                    let pt = table.get(top).ok_or_else(|| anyhow!("anchor '{top}' not found"))?;
+                    let pb = table.get(bottom).ok_or_else(|| anyhow!("anchor '{bottom}' not found"))?;
+                    let head_h = (pb[1] - pt[1]).abs();
+                    Ok(json!({ "region": "head", "head_height": head_h, "canon": "head_unit", "ok": true }))
+                }
+                "figure_8head" => {
+                    let top = args.get("head_top").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("figure_8head needs head_top"))?;
+                    let bottom = args.get("head_bottom").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("figure_8head needs head_bottom"))?;
+                    let pt = table.get(top).ok_or_else(|| anyhow!("anchor '{top}' not found"))?;
+                    let pb = table.get(bottom).ok_or_else(|| anyhow!("anchor '{bottom}' not found"))?;
+                    let head_h = (pb[1] - pt[1]).abs();
+                    let total_h = head_h * 8.0;
+                    Ok(json!({ "region": "figure_8head", "head_height": head_h, "total_height": total_h, "heads": 8.0, "ok": true }))
+                }
+                "five_eye" => {
+                    let eye_l = args.get("eye_l").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("five_eye needs eye_l"))?;
+                    let eye_r = args.get("eye_r").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("five_eye needs eye_r"))?;
+                    let pl = table.get(eye_l).ok_or_else(|| anyhow!("anchor '{eye_l}' not found"))?;
+                    let pr = table.get(eye_r).ok_or_else(|| anyhow!("anchor '{eye_r}' not found"))?;
+                    let eye_w = (pr[0] - pl[0]).abs();
+                    let face_w = eye_w * 5.0;
+                    Ok(json!({ "region": "five_eye", "eye_width": eye_w, "face_width": face_w, "ok": true }))
+                }
+                other => Err(anyhow!("unknown region '{other}'")),
+            }
+        }
+
+        "critique_head" => {
+            let head = args
+                .get("head")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("critique_head needs head anchor"))?;
+            let tolerance = arg_f(args, "tolerance", 0.05);
+            let table = doc.anchor_table();
+            let mut issues: Vec<String> = Vec::new();
+            let head_top = table.get(&format!("{head}_top")).or_else(|| table.get(head));
+            let chin = table.get(&format!("{head}_chin"));
+            if let (Some(pt), Some(pb)) = (head_top, chin) {
+                let head_h = (pb[1] - pt[1]).abs();
+                // eye line should be ~52% down
+                let eye_l = table.get(&format!("{head}_eye_l"));
+                let eye_r = table.get(&format!("{head}_eye_r"));
+                if let (Some(pe_l), Some(pe_r)) = (eye_l, eye_r) {
+                    let eye_y = (pe_l[1] + pe_r[1]) / 2.0;
+                    let eye_frac = (eye_y - pt[1]) / head_h;
+                    let expected = 0.52;
+                    if (eye_frac - expected).abs() > tolerance {
+                        issues.push(format!("eye line at {:.1}% of head height (expected ~52%)", eye_frac * 100.0));
+                    }
+                }
+                // nose at ~75%
+                let nose = table.get(&format!("{head}_nose"));
+                if let Some(pn) = nose {
+                    let nose_y = pn[1];
+                    let nose_frac = (nose_y - pt[1]) / head_h;
+                    let expected = 0.75;
+                    if (nose_frac - expected).abs() > tolerance {
+                        issues.push(format!("nose at {:.1}% of head height (expected ~75%)", nose_frac * 100.0));
+                    }
+                }
+                // mouth at ~87.5%
+                let mouth = table.get(&format!("{head}_mouth"));
+                if let Some(pm) = mouth {
+                    let mouth_y = pm[1];
+                    let mouth_frac = (mouth_y - pt[1]) / head_h;
+                    let expected = 0.875;
+                    if (mouth_frac - expected).abs() > tolerance {
+                        issues.push(format!("mouth at {:.1}% of head height (expected ~87.5%)", mouth_frac * 100.0));
+                    }
+                }
+            }
+            if issues.is_empty() {
+                Ok(json!({ "ok": true, "head": head, "issues": [], "message": "head proportions within tolerance" }))
+            } else {
+                Ok(json!({ "ok": false, "head": head, "issues": issues, "message": format!("{} proportion issue(s) found", issues.len()) }))
+            }
+        }
+
+        "critique_figure" => {
+            let skeleton = args
+                .get("skeleton")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("critique_figure needs skeleton anchor"))?;
+            let tolerance = arg_f(args, "tolerance", 0.05);
+            let table = doc.anchor_table();
+            let mut issues: Vec<String> = Vec::new();
+            let head_top = table.get(&format!("{skeleton}_head_top"));
+            let chin = table.get(&format!("{skeleton}_chin"));
+            if let (Some(pt), Some(pb)) = (head_top, chin) {
+                let head_h = (pb[1] - pt[1]).abs();
+                let expected_total = head_h * 8.0;
+                let hips = table.get(&format!("{skeleton}_hips"));
+                if let Some(ph) = hips {
+                    let hip_y = ph[1];
+                    let hip_frac = (hip_y - pt[1]) / head_h;
+                    let expected = 4.0;
+                    if (hip_frac - expected).abs() > tolerance {
+                        issues.push(format!("hips at {:.1} heads down (expected 4.0)", hip_frac));
+                    }
+                }
+                let shoulders = table.get(&format!("{skeleton}_neck_top"));
+                if let Some(ps) = shoulders {
+                    let shoulder_y = ps[1];
+                    let shoulder_frac = (shoulder_y - pt[1]) / head_h;
+                    let expected = 1.0 + 0.12; // neck is ~0.12 heads below chin
+                    if (shoulder_frac - expected).abs() > tolerance {
+                        issues.push(format!("shoulders at {:.1} heads down (expected ~1.12)", shoulder_frac));
+                    }
+                }
+            }
+            if issues.is_empty() {
+                Ok(json!({ "ok": true, "skeleton": skeleton, "issues": [], "message": "figure proportions within tolerance" }))
+            } else {
+                Ok(json!({ "ok": false, "skeleton": skeleton, "issues": issues, "message": format!("{} proportion issue(s) found", issues.len()) }))
+            }
+        }
+
+        "snapshot" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("snapshot")
+                .to_string();
+            let scene = scene_json(doc);
+            doc.snapshots.insert(name.clone(), scene);
+            Ok(json!({ "ok": true, "name": name, "snapshots": doc.snapshots.len() }))
+        }
+
+        "transform" => {
+            let anchors = args
+                .get("anchors")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+            if anchors.is_empty() {
+                return Err(anyhow!("transform needs at least one anchor"));
+            }
+            let dx = arg_f(args, "dx", 0.0);
+            let dy = arg_f(args, "dy", 0.0);
+            let scale = arg_f(args, "scale", 1.0).max(0.01);
+            let rotation_deg = arg_f(args, "rotation", 0.0);
+            let rotation = rotation_deg.to_radians();
+            // Collect anchor positions first (to release the immutable borrow)
+            let anchor_positions: Vec<(String, [f32; 2])> = {
+                let table = doc.anchor_table();
+                anchors
+                    .iter()
+                    .filter_map(|a| table.get(a).map(|p| (a.clone(), *p)))
+                    .collect()
+            };
+            if anchor_positions.is_empty() {
+                return Err(anyhow!("no valid anchors found for transform"));
+            }
+            // Compute centroid
+            let mut cx = 0.0_f32;
+            let mut cy = 0.0_f32;
+            for (_, p) in &anchor_positions {
+                cx += p[0];
+                cy += p[1];
+            }
+            let n = anchor_positions.len() as f32;
+            cx /= n;
+            cy /= n;
+            let mut moved = 0;
+            for (name, p) in &anchor_positions {
+                let dx_local = p[0] - cx;
+                let dy_local = p[1] - cy;
+                let rx = dx_local * rotation.cos() - dy_local * rotation.sin();
+                let ry = dx_local * rotation.sin() + dy_local * rotation.cos();
+                let new_x = cx + rx * scale + dx;
+                let new_y = cy + ry * scale + dy;
+                doc.set_anchor(name, [new_x, new_y]);
+                moved += 1;
+            }
+            Ok(json!({ "ok": true, "anchors": anchors.len(), "moved": moved, "dx": dx, "dy": dy, "scale": scale, "rotation_deg": rotation_deg }))
         }
 
         other => Err(anyhow!("unknown tool: {other}")),

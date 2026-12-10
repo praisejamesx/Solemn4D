@@ -628,6 +628,12 @@ pub struct Layer {
     /// texture only when it actually changed.
     #[serde(default)]
     pub raster_version: u64,
+    /// Optional reference image path for underlay/tracing layers.
+    #[serde(default)]
+    pub reference_path: Option<std::path::PathBuf>,
+    /// Opacity multiplier applied when rendering the reference image.
+    #[serde(default)]
+    pub reference_opacity: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -651,6 +657,8 @@ impl Layer {
             texts: Vec::new(),
             raster: None,
             raster_version: 0,
+            reference_path: None,
+            reference_opacity: 1.0,
         }
     }
 
@@ -1230,3 +1238,4 @@ mod tests {
         assert_eq!(svg.matches("id=\"layers\"").count(), 1);
     }
 }
+

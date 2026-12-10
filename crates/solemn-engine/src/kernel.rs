@@ -1997,6 +1997,12 @@ impl Tap for Style {
 }
 
 pub fn compile_ops(ops: &[Op]) -> Vec<Stroke> {
+    compile_ops_with_anchors(ops).0
+}
+
+/// Like [`compile_ops`] but also returns the resolved anchor table so callers
+/// can register named anchors in the document for measurement and critique.
+pub fn compile_ops_with_anchors(ops: &[Op]) -> (Vec<Stroke>, AnchorTable) {
     // ── Semantic pre-pass: resolve named anchors & constraints ──
     let (anchor_table, strip_indices) = resolve_anchors(ops);
     let strip: std::collections::HashSet<usize> = strip_indices.into_iter().collect();
@@ -2346,11 +2352,17 @@ pub fn compile_ops(ops: &[Op]) -> Vec<Stroke> {
             }
         }
     }
-    out
+    (out, anchor_table)
 }
 
 /// Compile a composition JSON object (`{ "ops": [...] }` or a bare array).
 pub fn compile_value(value: &Value) -> Result<Vec<Stroke>> {
+    let (strokes, _anchors) = compile_value_with_anchors(value)?;
+    Ok(strokes)
+}
+
+/// Like [`compile_value`] but also returns the resolved anchor table.
+pub fn compile_value_with_anchors(value: &Value) -> Result<(Vec<Stroke>, AnchorTable)> {
     let ops_value = if value.is_array() {
         value.clone()
     } else {
@@ -2361,7 +2373,7 @@ pub fn compile_value(value: &Value) -> Result<Vec<Stroke>> {
     };
     let ops: Vec<Op> = serde_json::from_value(ops_value)
         .map_err(|e| anyhow!("invalid composition op: {e}"))?;
-    Ok(compile_ops(&ops))
+    Ok(compile_ops_with_anchors(&ops))
 }
 
 /// Convenience for Rust callers (demo pages, tests).
