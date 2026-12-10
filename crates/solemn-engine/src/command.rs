@@ -552,6 +552,87 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             }
         }
 
+        "hair" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let head = arg_str(args, "head", "hc");
+            let cx = arg_f(args, "cx", 540.0);
+            let cy = arg_f(args, "cy", 360.0);
+            let scale = arg_f(args, "scale", 120.0);
+            let color = arg_color(args, "color", [0.06, 0.08, 0.11, 1.0]);
+            let fill = arg_color(args, "fill", [0.06, 0.08, 0.11, 1.0]);
+            let head_ref = head.as_str();
+            let width = arg_f(args, "width", 1.0);
+            let style = arg_str(args, "style", "short");
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let mut ops: Vec<Value> = Vec::new();
+
+            // ── Hair anchors (locked to head center) ──
+            ops.push(json!({"op":"anchor","name":"hair_top","rel":{"anchor":head_ref,"dx":0.0,"dy":-scale*0.42}}));
+            ops.push(json!({"op":"anchor","name":"hair_l","rel":{"anchor":head_ref,"dx":-scale*0.42,"dy":scale*0.05}}));
+            ops.push(json!({"op":"anchor","name":"hair_r","rel":{"anchor":head_ref,"dx":scale*0.42,"dy":scale*0.05}}));
+            ops.push(json!({"op":"anchor","name":"hair_back_l","rel":{"anchor":head_ref,"dx":-scale*0.55,"dy":scale*0.25}}));
+            ops.push(json!({"op":"anchor","name":"hair_back_r","rel":{"anchor":head_ref,"dx":scale*0.55,"dy":scale*0.25}}));
+            ops.push(json!({"op":"anchor","name":"hair_neck_l","rel":{"anchor":head_ref,"dx":-scale*0.30,"dy":scale*0.95}}));
+            ops.push(json!({"op":"anchor","name":"hair_neck_r","rel":{"anchor":head_ref,"dx":scale*0.30,"dy":scale*0.95}}));
+
+            // ── Constraints ──
+            ops.push(json!({"op":"constraint","name":"hair_top_x","a":"hair_top","b":head_ref,"relation":"same_x"}));
+            ops.push(json!({"op":"constraint","name":"hair_l_y","a":"hair_l","b":"hair_r","relation":"same_y"}));
+            ops.push(json!({"op":"constraint","name":"hair_back_y","a":"hair_back_l","b":"hair_back_r","relation":"same_y"}));
+
+            // ── Hair silhouette (outline strokes) ──
+            let hair_fill = json!([
+                [cx - scale*0.42, cy - scale*0.05],
+                [cx - scale*0.30, cy - scale*0.28],
+                [cx - scale*0.12, cy - scale*0.40],
+                [cx, cy - scale*0.44],
+                [cx + scale*0.12, cy - scale*0.40],
+                [cx + scale*0.30, cy - scale*0.28],
+                [cx + scale*0.42, cy - scale*0.05],
+                [cx + scale*0.45, cy + scale*0.10],
+                [cx + scale*0.35, cy + scale*0.20],
+                [cx + scale*0.25, cy + scale*0.28],
+                [cx - scale*0.25, cy + scale*0.28],
+                [cx - scale*0.35, cy + scale*0.20],
+                [cx - scale*0.45, cy + scale*0.10],
+            ]);
+            let arr = hair_fill.as_array().unwrap();
+            let n = arr.len();
+            for i in 0..n {
+                let p0 = &arr[i];
+                let p1 = &arr[(i + 1) % n];
+                ops.push(json!({
+                    "op":"line_ref",
+                    "from":[p0[0].as_f64().unwrap() as f32, p0[1].as_f64().unwrap() as f32],
+                    "to":[p1[0].as_f64().unwrap() as f32, p1[1].as_f64().unwrap() as f32],
+                    "color":color,"width":width*1.1,"brush":"ink","taper":false
+                }));
+            }
+
+            let ops_value = json!({"ops": ops});
+            let strokes = crate::kernel::compile_value(&ops_value)?;
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
         "compile_storyboard" => {
             let font = FontContext::new();
             let spec = match args.get("spec") {
