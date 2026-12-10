@@ -633,6 +633,119 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             }
         }
 
+        "figure_skeleton" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let cx = arg_f(args, "cx", 540.0);
+            let cy = arg_f(args, "cy", 360.0);
+            let height = arg_f(args, "height", 480.0);
+            let pose = arg_str(args, "pose", "stand");
+            let color = arg_color(args, "color", [0.2, 0.3, 0.4, 1.0]);
+            let width = arg_f(args, "width", 1.0);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let h = height / 8.0; // one head unit
+
+            let mut ops: Vec<Value> = Vec::new();
+
+            // ── Head ──
+            ops.push(json!({"op":"anchor","name":"fig_head_top","at":[cx, cy]}));
+            ops.push(json!({"op":"anchor","name":"fig_chin","rel":{"anchor":"fig_head_top","dx":0.0,"dy":h}}));
+            ops.push(json!({"op":"constraint","name":"fig_head_cx","a":"fig_head_top","b":"fig_chin","relation":"same_x"}));
+            ops.push(json!({"op":"circle_ref","center":"fig_head_top","radius":h*0.48,"color":color,"width":width,"brush":"ink"}));
+
+            // ── Neck ──
+            ops.push(json!({"op":"anchor","name":"fig_neck_top","rel":{"anchor":"fig_chin","dx":0.0,"dy":h*0.12}}));
+            ops.push(json!({"op":"anchor","name":"fig_neck_bot","rel":{"anchor":"fig_chin","dx":0.0,"dy":h*0.28}}));
+            ops.push(json!({"op":"constraint","name":"fig_neck_top_cx","a":"fig_neck_top","b":"fig_chin","relation":"same_x"}));
+            ops.push(json!({"op":"constraint","name":"fig_neck_bot_cx","a":"fig_neck_bot","b":"fig_chin","relation":"same_x"}));
+            ops.push(json!({"op":"line_ref","from":"fig_neck_top","to":"fig_neck_bot","color":color,"width":width*1.2,"brush":"ink","taper":false}));
+
+            // ── Shoulders ──
+            let shoulder_w = h * 1.5;
+            ops.push(json!({"op":"anchor","name":"fig_shoulder_l","rel":{"anchor":"fig_neck_top","dx":-shoulder_w/2.0,"dy":h*0.08}}));
+            ops.push(json!({"op":"anchor","name":"fig_shoulder_r","rel":{"anchor":"fig_neck_top","dx":shoulder_w/2.0,"dy":h*0.08}}));
+            ops.push(json!({"op":"constraint","name":"fig_shoulder_y","a":"fig_shoulder_l","b":"fig_shoulder_r","relation":"same_y"}));
+            ops.push(json!({"op":"line_ref","from":"fig_shoulder_l","to":"fig_shoulder_r","color":color,"width":width*1.0,"brush":"ink","taper":false}));
+
+            // ── Torso ──
+            ops.push(json!({"op":"anchor","name":"fig_chest","rel":{"anchor":"fig_neck_top","dx":0.0,"dy":h*0.9}}));
+            ops.push(json!({"op":"anchor","name":"fig_waist","rel":{"anchor":"fig_chest","dx":0.0,"dy":h*1.0}}));
+            ops.push(json!({"op":"anchor","name":"fig_hips","rel":{"anchor":"fig_waist","dx":0.0,"dy":h*0.9}}));
+            ops.push(json!({"op":"constraint","name":"fig_torso_cx","a":"fig_chest","b":"fig_neck_top","relation":"same_x"}));
+            ops.push(json!({"op":"constraint","name":"fig_waist_cx","a":"fig_waist","b":"fig_chest","relation":"same_x"}));
+            ops.push(json!({"op":"constraint","name":"fig_hips_cx","a":"fig_hips","b":"fig_chest","relation":"same_x"}));
+            ops.push(json!({"op":"line_ref","from":"fig_shoulder_l","to":"fig_chest","color":color,"width":width*0.9,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":"fig_shoulder_r","to":"fig_chest","color":color,"width":width*0.9,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":"fig_chest","to":"fig_waist","color":color,"width":width*0.9,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":"fig_waist","to":"fig_hips","color":color,"width":width*0.9,"brush":"ink","taper":false}));
+
+            // ── Hips width ──
+            let hip_w = h * 1.1;
+            ops.push(json!({"op":"anchor","name":"fig_hip_l","rel":{"anchor":"fig_hips","dx":-hip_w/2.0,"dy":0.0}}));
+            ops.push(json!({"op":"anchor","name":"fig_hip_r","rel":{"anchor":"fig_hips","dx":hip_w/2.0,"dy":0.0}}));
+            ops.push(json!({"op":"constraint","name":"fig_hip_y","a":"fig_hip_l","b":"fig_hips","relation":"same_y"}));
+            ops.push(json!({"op":"line_ref","from":"fig_hip_l","to":"fig_hip_r","color":color,"width":width*0.9,"brush":"ink","taper":false}));
+
+            // ── Arms ──
+            let upper_arm = h * 0.9;
+            let forearm = h * 0.85;
+            for (side, sgn) in [("l", -1.0f32), ("r", 1.0f32)] {
+                let sh = format!("fig_shoulder_{}", side);
+                let el = format!("fig_elbow_{}", side);
+                let wr = format!("fig_wrist_{}", side);
+                let sh_name = format!("fig_shoulder_{}", side);
+                ops.push(json!({"op":"anchor","name":sh_name,"rel":{"anchor":sh,"dx":0.0,"dy":0.0}}));
+                ops.push(json!({"op":"anchor","name":el,"rel":{"anchor":sh,"dx":sgn*upper_arm*0.55,"dy":h*0.4}}));
+                ops.push(json!({"op":"anchor","name":wr,"rel":{"anchor":el,"dx":sgn*forearm*0.65,"dy":h*0.35}}));
+                ops.push(json!({"op":"constraint","name":format!("fig_arm_{}_cx",side),"a":el,"b":sh_name,"relation":"same_x"}));
+                ops.push(json!({"op":"line_ref","from":sh_name,"to":el,"color":color,"width":width*1.0,"brush":"ink","taper":false}));
+                ops.push(json!({"op":"line_ref","from":el,"to":wr,"color":color,"width":width*0.9,"brush":"ink","taper":false}));
+            }
+
+            // ── Legs ──
+            let thigh = h * 1.0;
+            let shin = h * 1.0;
+            for (side, sgn) in [("l", -1.0f32), ("r", 1.0f32)] {
+                let ho = format!("fig_hip_outer_{}", side);
+                let kn = format!("fig_knee_{}", side);
+                let ak = format!("fig_ankle_{}", side);
+                let ft = format!("fig_foot_{}", side);
+                let hl = format!("fig_hip_{}", side);
+                ops.push(json!({"op":"anchor","name":ho,"rel":{"anchor":hl,"dx":sgn*hip_w*0.12,"dy":0.0}}));
+                ops.push(json!({"op":"anchor","name":kn,"rel":{"anchor":ho,"dx":sgn*thigh*0.25,"dy":h*0.85}}));
+                ops.push(json!({"op":"anchor","name":ak,"rel":{"anchor":kn,"dx":sgn*shin*0.2,"dy":h*0.95}}));
+                ops.push(json!({"op":"anchor","name":ft,"rel":{"anchor":ak,"dx":sgn*h*0.18,"dy":h*0.08}}));
+                ops.push(json!({"op":"line_ref","from":ho,"to":kn,"color":color,"width":width*1.0,"brush":"ink","taper":false}));
+                ops.push(json!({"op":"line_ref","from":kn,"to":ak,"color":color,"width":width*0.9,"brush":"ink","taper":false}));
+                ops.push(json!({"op":"line_ref","from":ak,"to":ft,"color":color,"width":width*0.8,"brush":"ink","taper":false}));
+            }
+
+            // ── Center line ──
+            ops.push(json!({"op":"line_ref","from":"fig_neck_top","to":"fig_hips","color":[0.35,0.45,0.55,1],"width":width*0.4,"brush":"ink","taper":false}));
+
+            let ops_value = json!({"ops": ops});
+            let strokes = crate::kernel::compile_value(&ops_value)?;
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
         "compile_storyboard" => {
             let font = FontContext::new();
             let spec = match args.get("spec") {
