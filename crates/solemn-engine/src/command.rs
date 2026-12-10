@@ -402,6 +402,156 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             }
         }
 
+        "face_features" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let head = arg_str(args, "head", "hc");
+            let cx = arg_f(args, "cx", 540.0);
+            let cy = arg_f(args, "cy", 360.0);
+            let scale = arg_f(args, "scale", 120.0);
+            let color = arg_color(args, "color", [0.2, 0.3, 0.4, 1.0]);
+            let width = arg_f(args, "width", 1.0);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let eye_y = cy + scale * 0.25;
+            let nose_y = cy + scale * 0.5;
+            let mouth_y = cy + scale * 0.75;
+            let chin_y = cy + scale * 1.05;
+            let eye_w = scale * 0.16;
+            let eye_h = scale * 0.07;
+
+            let mut ops: Vec<Value> = Vec::new();
+
+            // ── Chin anchor (needed for neck) ──
+            ops.push(json!({"op":"anchor","name":"chin","rel":{"anchor":head,"dx":0.0,"dy":scale*1.05}}));
+            ops.push(json!({"op":"constraint","name":"ff_chin_x","a":"chin","b":head,"relation":"same_x"}));
+
+            // ── Eye anchors ──
+            ops.push(json!({"op":"anchor","name":"eye_l","rel":{"anchor":head,"dx":-scale*0.28,"dy":scale*0.25}}));
+            ops.push(json!({"op":"anchor","name":"eye_r","rel":{"anchor":head,"dx":scale*0.28,"dy":scale*0.25}}));
+            ops.push(json!({"op":"anchor","name":"brow_l","rel":{"anchor":head,"dx":-scale*0.28,"dy":scale*0.10}}));
+            ops.push(json!({"op":"anchor","name":"brow_r","rel":{"anchor":head,"dx":scale*0.28,"dy":scale*0.10}}));
+            ops.push(json!({"op":"anchor","name":"nose","rel":{"anchor":head,"dx":0.0,"dy":scale*0.50}}));
+            ops.push(json!({"op":"anchor","name":"mouth","rel":{"anchor":head,"dx":0.0,"dy":scale*0.75}}));
+            ops.push(json!({"op":"anchor","name":"ear_l","rel":{"anchor":head,"dx":-scale*0.42,"dy":scale*0.30}}));
+            ops.push(json!({"op":"anchor","name":"ear_r","rel":{"anchor":head,"dx":scale*0.42,"dy":scale*0.30}}));
+            ops.push(json!({"op":"anchor","name":"neck_l","rel":{"anchor":"chin","dx":-scale*0.18,"dy":scale*0.45}}));
+            ops.push(json!({"op":"anchor","name":"neck_r","rel":{"anchor":"chin","dx":scale*0.18,"dy":scale*0.45}}));
+
+            // ── Constraints: keep features locked to head center ──
+            ops.push(json!({"op":"constraint","name":"ff_eye_l_x","a":"eye_l","b":head,"relation":"same_x"}));
+            ops.push(json!({"op":"constraint","name":"ff_eye_r_x","a":"eye_r","b":head,"relation":"same_x"}));
+            ops.push(json!({"op":"constraint","name":"ff_nose_x","a":"nose","b":head,"relation":"same_x"}));
+            ops.push(json!({"op":"constraint","name":"ff_mouth_x","a":"mouth","b":head,"relation":"same_x"}));
+
+            let eh = eye_h;
+            // ── Eyes: upper lash (thick), lower lid (thin), iris, pupil ──
+            for (e, side) in [("eye_l", -1.0f32), ("eye_r", 1.0f32)] {
+                let ex = cx + side * scale * 0.28;
+                let ew = eye_w;
+                // Upper lash — thick almond curve
+                ops.push(json!({
+                    "op":"stroke_ref",
+                    "points":[
+                        [ex - ew/2.0, eye_y],
+                        [ex - ew/4.0, eye_y - eh/2.0 * 0.85],
+                        [ex, eye_y - eh/2.0],
+                        [ex + ew/4.0, eye_y - eh/2.0 * 0.85],
+                        [ex + ew/2.0, eye_y]
+                    ],
+                    "color":color,"width":width*2.2,"brush":"ink","taper":true,"smooth":true
+                }));
+                // Lower lid — thin curve
+                ops.push(json!({
+                    "op":"stroke_ref",
+                    "points":[
+                        [ex - ew/2.0, eye_y],
+                        [ex - ew/4.0, eye_y + eh/2.0 * 0.45],
+                        [ex, eye_y + eh/2.0 * 0.45],
+                        [ex + ew/4.0, eye_y + eh/2.0 * 0.45],
+                        [ex + ew/2.0, eye_y]
+                    ],
+                    "color":color,"width":width*0.6,"brush":"ink","taper":true,"smooth":true
+                }));
+                // Iris
+                ops.push(json!({"op":"circle_ref","center":e,"radius":eh*0.62,"color":color,"width":width*1.1,"brush":"ink"}));
+                // Pupil
+                ops.push(json!({"op":"circle_ref","center":e,"radius":eh*0.30,"color":[0.05,0.06,0.08,1.0],"width":width*0.9,"brush":"ink"}));
+            }
+
+            // ── Eyebrows ──
+            for (e, side) in [("brow_l", -1.0f32), ("brow_r", 1.0f32)] {
+                let ex = cx + side * scale * 0.28;
+                let ew = eye_w * 1.4;
+                ops.push(json!({
+                    "op":"stroke_ref",
+                    "points":[
+                        [ex - ew/2.0, cy + scale*0.10 - eh*0.15],
+                        [ex - ew/4.0, cy + scale*0.10 - eh*0.45],
+                        [ex, cy + scale*0.10 - eh*0.25],
+                        [ex + ew/4.0, cy + scale*0.10 - eh*0.45],
+                        [ex + ew/2.0, cy + scale*0.10 - eh*0.15]
+                    ],
+                    "color":color,"width":width*1.4,"brush":"ink","taper":true,"smooth":true
+                }));
+            }
+
+            // ── Nose ──
+            ops.push(json!({
+                "op":"line_ref","from":[cx - scale*0.04, nose_y],"to":[cx + scale*0.04, nose_y + scale*0.03],
+                "color":color,"width":width*1.2,"brush":"ink","taper":false
+            }));
+            ops.push(json!({
+                "op":"line_ref","from":[cx + scale*0.04, nose_y + scale*0.03],"to":[cx, nose_y + scale*0.09],
+                "color":color,"width":width*1.0,"brush":"ink","taper":false
+            }));
+
+            // ── Mouth ──
+            let mw = scale * 0.18;
+            ops.push(json!({
+                "op":"stroke_ref",
+                "points":[
+                    [cx - mw/2.0, mouth_y],
+                    [cx - mw/4.0, mouth_y + scale*0.04],
+                    [cx, mouth_y + scale*0.07],
+                    [cx + mw/4.0, mouth_y + scale*0.04],
+                    [cx + mw/2.0, mouth_y]
+                ],
+                "color":color,"width":width*1.3,"brush":"ink","taper":true,"smooth":true
+            }));
+
+            // ── Ears ──
+            for (e, side) in [("ear_l", -1.0f32), ("ear_r", 1.0f32)] {
+                ops.push(json!({"op":"circle_ref","center":e,"radius":eh*0.55,"color":color,"width":width*1.0,"brush":"ink"}));
+            }
+
+            // ── Neck ──
+            ops.push(json!({"op":"line_ref","from":"chin","to":"neck_l","color":color,"width":width*1.5,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":"chin","to":"neck_r","color":color,"width":width*1.5,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":"neck_l","to":"neck_r","color":color,"width":width*1.0,"brush":"ink","taper":false}));
+
+            let ops_value = json!({"ops": ops});
+            let strokes = crate::kernel::compile_value(&ops_value)?;
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
         "compile_storyboard" => {
             let font = FontContext::new();
             let spec = match args.get("spec") {
