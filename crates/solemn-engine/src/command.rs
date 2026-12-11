@@ -247,6 +247,26 @@ pub fn tool_definitions() -> Value {
         tool("layout_splash", "Replace page with single full-page splash panel.", json!({
             "margin": {"type": "number", "default": 32}
         })),
+        tool("figure_torso", "Add torso volume (ribcage/pelvis curves) locked to figure_skeleton anchors.", json!({
+            "cx": {"type": "number", "default": 540}, "cy": {"type": "number", "default": 360},
+            "height": {"type": "number", "default": 480},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 1.0},
+            "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
+        tool("figure_arm", "Add arm volume (upper arm + forearm + hand block) locked to skeleton anchors.", json!({
+            "side": {"type": "string", "enum": ["l", "r"], "default": "l", "description": "Left or right arm"},
+            "cx": {"type": "number", "default": 540}, "cy": {"type": "number", "default": 360},
+            "height": {"type": "number", "default": 480},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 1.0},
+            "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
+        tool("figure_leg", "Add leg volume (thigh + shin + foot) locked to skeleton anchors.", json!({
+            "side": {"type": "string", "enum": ["l", "r"], "default": "l", "description": "Left or right leg"},
+            "cx": {"type": "number", "default": 540}, "cy": {"type": "number", "default": 360},
+            "height": {"type": "number", "default": 480},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 1.0},
+            "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
         tool("reference_underlay", "Load an image as a dimmed underlay layer for tracing anatomy references.", json!({
             "path": {"type": "string", "description": "Path to a PNG/JPG image file"},
             "x": {"type": "number", "default": 0, "description": "Placement X"},
@@ -402,10 +422,10 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             let w = scale * 0.5;
             let chin_dy = scale * 1.05;
             let hair_y = cy - scale * 0.5;
-            let brow_y = cy + scale * 0.05;
-            let eye_y = cy + scale * 0.25;
-            let nose_y = cy + scale * 0.5;
-            let mouth_y = cy + scale * 0.75;
+            let brow_y = cy + scale * 0.03;
+            let eye_y = cy + scale * 0.20;
+            let nose_y = cy + scale * 0.61;
+            let mouth_y = cy + scale * 0.83;
             let chin_y = cy + chin_dy;
             let eye_w = scale * 0.18;
             let left_temple = cx - scale * 0.45;
@@ -431,7 +451,18 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             ops.push(json!({"op":"line_ref","from":"chin","to":[left_temple, brow_y],"color":color,"width":width,"brush":"ink","taper":false}));
             ops.push(json!({"op":"line_ref","from":"chin","to":[cx + scale * 0.45, brow_y],"color":color,"width":width,"brush":"ink","taper":false}));
 
-            let ops_value = json!({"ops": ops});
+            // ── Facial landmark anchors (for critique / downstream features) ──
+            ops.push(json!({"op":"anchor","name":"head_top","at":[cx, cy - r]}));
+            ops.push(json!({"op":"anchor","name":"brow_l","at":[cx - scale * 0.27, brow_y]}));
+            ops.push(json!({"op":"anchor","name":"brow_r","at":[cx + scale * 0.27, brow_y]}));
+            ops.push(json!({"op":"anchor","name":"eye_l","at":[cx - scale * 0.27, eye_y]}));
+            ops.push(json!({"op":"anchor","name":"eye_r","at":[cx + scale * 0.27, eye_y]}));
+            ops.push(json!({"op":"anchor","name":"nose","at":[cx, nose_y]}));
+            ops.push(json!({"op":"anchor","name":"mouth","at":[cx, mouth_y]}));
+            ops.push(json!({"op":"anchor","name":"ear_l","at":[cx - r, cy]}));
+            ops.push(json!({"op":"anchor","name":"ear_r","at":[cx + r, cy]}));
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
             let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
             for (name, pos) in &anchor_table {
                 doc.set_anchor(name, *pos);
@@ -584,7 +615,7 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             ops.push(json!({"op":"line_ref","from":"chin","to":"neck_r","color":color,"width":width*1.5,"brush":"ink","taper":false}));
             ops.push(json!({"op":"line_ref","from":"neck_l","to":"neck_r","color":color,"width":width*1.0,"brush":"ink","taper":false}));
 
-            let ops_value = json!({"ops": ops});
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
             let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
             for (name, pos) in &anchor_table {
                 doc.set_anchor(name, *pos);
@@ -668,7 +699,7 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 }));
             }
 
-            let ops_value = json!({"ops": ops});
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
             let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
             for (name, pos) in &anchor_table {
                 doc.set_anchor(name, *pos);
@@ -712,7 +743,15 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             ops.push(json!({"op":"anchor","name":"fig_head_top","at":[cx, cy]}));
             ops.push(json!({"op":"anchor","name":"fig_chin","rel":{"anchor":"fig_head_top","dx":0.0,"dy":h}}));
             ops.push(json!({"op":"constraint","name":"fig_head_cx","a":"fig_head_top","b":"fig_chin","relation":"same_x"}));
-            ops.push(json!({"op":"circle_ref","center":"fig_head_top","radius":h*0.48,"color":color,"width":width,"brush":"ink"}));
+            // Head as an oval spanning top -> chin so it reads as a head, not a
+            // detached sphere; a jaw taper narrows the lower third.
+            ops.push(json!({
+                "op":"ellipse","center":[cx, cy + h*0.5],
+                "radius":[h*0.40, h*0.5],"rotation":0.0,
+                "color":color,"width":width,"brush":"ink"
+            }));
+            ops.push(json!({"op":"line_ref","from":[cx-h*0.40, cy+h*0.5],"to":"fig_chin","color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx+h*0.40, cy+h*0.5],"to":"fig_chin","color":color,"width":width,"brush":"ink","taper":false}));
 
             // ── Neck ──
             ops.push(json!({"op":"anchor","name":"fig_neck_top","rel":{"anchor":"fig_chin","dx":0.0,"dy":h*0.12}}));
@@ -748,24 +787,21 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             ops.push(json!({"op":"line_ref","from":"fig_hip_l","to":"fig_hip_r","color":color,"width":width*0.9,"brush":"ink","taper":false}));
 
             // ── Arms ──
-            let upper_arm = h * 0.9;
-            let forearm = h * 0.85;
+            // 8-head canon: elbow near the waist (~2.75 heads down), wrist near
+            // the hip (~3.9 heads down). Fingertips extend below the wrist.
             for (side, sgn) in [("l", -1.0f32), ("r", 1.0f32)] {
                 let sh = format!("fig_shoulder_{}", side);
                 let el = format!("fig_elbow_{}", side);
                 let wr = format!("fig_wrist_{}", side);
-                let sh_name = format!("fig_shoulder_{}", side);
-                ops.push(json!({"op":"anchor","name":sh_name,"rel":{"anchor":sh,"dx":0.0,"dy":0.0}}));
-                ops.push(json!({"op":"anchor","name":el,"rel":{"anchor":sh,"dx":sgn*upper_arm*0.55,"dy":h*0.4}}));
-                ops.push(json!({"op":"anchor","name":wr,"rel":{"anchor":el,"dx":sgn*forearm*0.65,"dy":h*0.35}}));
-                ops.push(json!({"op":"constraint","name":format!("fig_arm_{}_cx",side),"a":el,"b":sh_name,"relation":"same_x"}));
-                ops.push(json!({"op":"line_ref","from":sh_name,"to":el,"color":color,"width":width*1.0,"brush":"ink","taper":false}));
-                ops.push(json!({"op":"line_ref","from":el,"to":wr,"color":color,"width":width*0.9,"brush":"ink","taper":false}));
+                ops.push(json!({"op":"anchor","name":el,"rel":{"anchor":sh,"dx":sgn*h*0.5,"dy":h*1.55}}));
+                ops.push(json!({"op":"anchor","name":wr,"rel":{"anchor":el,"dx":sgn*h*0.35,"dy":h*1.15}}));
+                ops.push(json!({"op":"line_ref","from":sh.as_str(),"to":el.as_str(),"color":color,"width":width*1.0,"brush":"ink","taper":false}));
+                ops.push(json!({"op":"line_ref","from":el.as_str(),"to":wr.as_str(),"color":color,"width":width*0.9,"brush":"ink","taper":false}));
             }
 
             // ── Legs ──
-            let thigh = h * 1.0;
-            let shin = h * 1.0;
+            // 8-head canon: knee ~1.75 heads below hip, ankle ~2 heads below
+            // knee, feet at ~8 heads total from the top of the head.
             for (side, sgn) in [("l", -1.0f32), ("r", 1.0f32)] {
                 let ho = format!("fig_hip_outer_{}", side);
                 let kn = format!("fig_knee_{}", side);
@@ -773,18 +809,268 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 let ft = format!("fig_foot_{}", side);
                 let hl = format!("fig_hip_{}", side);
                 ops.push(json!({"op":"anchor","name":ho,"rel":{"anchor":hl,"dx":sgn*hip_w*0.12,"dy":0.0}}));
-                ops.push(json!({"op":"anchor","name":kn,"rel":{"anchor":ho,"dx":sgn*thigh*0.25,"dy":h*0.85}}));
-                ops.push(json!({"op":"anchor","name":ak,"rel":{"anchor":kn,"dx":sgn*shin*0.2,"dy":h*0.95}}));
-                ops.push(json!({"op":"anchor","name":ft,"rel":{"anchor":ak,"dx":sgn*h*0.18,"dy":h*0.08}}));
-                ops.push(json!({"op":"line_ref","from":ho,"to":kn,"color":color,"width":width*1.0,"brush":"ink","taper":false}));
-                ops.push(json!({"op":"line_ref","from":kn,"to":ak,"color":color,"width":width*0.9,"brush":"ink","taper":false}));
-                ops.push(json!({"op":"line_ref","from":ak,"to":ft,"color":color,"width":width*0.8,"brush":"ink","taper":false}));
+                ops.push(json!({"op":"anchor","name":kn,"rel":{"anchor":ho,"dx":sgn*h*0.15,"dy":h*1.75}}));
+                ops.push(json!({"op":"anchor","name":ak,"rel":{"anchor":kn,"dx":sgn*h*0.10,"dy":h*2.0}}));
+                ops.push(json!({"op":"anchor","name":ft,"rel":{"anchor":ak,"dx":sgn*h*0.18,"dy":h*0.18}}));
+                ops.push(json!({"op":"line_ref","from":ho.as_str(),"to":kn.as_str(),"color":color,"width":width*1.0,"brush":"ink","taper":false}));
+                ops.push(json!({"op":"line_ref","from":kn.as_str(),"to":ak.as_str(),"color":color,"width":width*0.9,"brush":"ink","taper":false}));
+                ops.push(json!({"op":"line_ref","from":ak.as_str(),"to":ft.as_str(),"color":color,"width":width*0.8,"brush":"ink","taper":false}));
             }
 
             // ── Center line ──
             ops.push(json!({"op":"line_ref","from":"fig_neck_top","to":"fig_hips","color":[0.35,0.45,0.55,1],"width":width*0.4,"brush":"ink","taper":false}));
 
-            let ops_value = json!({"ops": ops});
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "figure_torso" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let cx = arg_f(args, "cx", 540.0);
+            let cy = arg_f(args, "cy", 360.0);
+            let height = arg_f(args, "height", 480.0);
+            let color = arg_color(args, "color", [0.2, 0.3, 0.4, 1.0]);
+            let width = arg_f(args, "width", 1.0);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let h = fig_head_unit(doc, height / 8.0);
+            let build = arg_str(args, "build", "neutral"); // male | female | neutral
+
+            // Resolve required skeleton anchors, with a geometric fallback.
+            let sh_l = anchor_at(doc, "fig_shoulder_l").unwrap_or([cx - h * 0.75, cy + h * 1.7]);
+            let sh_r = anchor_at(doc, "fig_shoulder_r").unwrap_or([cx + h * 0.75, cy + h * 1.7]);
+            let chest = anchor_at(doc, "fig_chest").unwrap_or([cx, cy + h * 2.5]);
+            let waist = anchor_at(doc, "fig_waist").unwrap_or([cx, cy + h * 3.5]);
+            let hip_l = anchor_at(doc, "fig_hip_l").unwrap_or([cx - h * 0.55, cy + h * 4.4]);
+            let hip_r = anchor_at(doc, "fig_hip_r").unwrap_or([cx + h * 0.55, cy + h * 4.4]);
+
+            let span = (sh_r[0] - sh_l[0]).abs().max(1.0);
+            let (chest_hw, waist_hw) = match build.as_str() {
+                "male" => (span * 0.40, span * 0.28),
+                "female" => (span * 0.34, span * 0.26),
+                _ => (span * 0.38, span * 0.28),
+            };
+
+            // Outer contour anchors (left/right), tapering through chest/waist.
+            let chest_l = [chest[0] - chest_hw, chest[1]];
+            let chest_r = [chest[0] + chest_hw, chest[1]];
+            let waist_l = [waist[0] - waist_hw, waist[1]];
+            let waist_r = [waist[0] + waist_hw, waist[1]];
+
+            let mut ops: Vec<Value> = Vec::new();
+            ops.push(json!({"op":"anchor","name":"torso_chest_l","at":chest_l}));
+            ops.push(json!({"op":"anchor","name":"torso_chest_r","at":chest_r}));
+            ops.push(json!({"op":"anchor","name":"torso_waist_l","at":waist_l}));
+            ops.push(json!({"op":"anchor","name":"torso_waist_r","at":waist_r}));
+
+            // Left + right silhouette: shoulder -> chest -> waist -> hip.
+            ops.push(json!({
+                "op":"stroke_ref",
+                "points":["fig_shoulder_l","torso_chest_l","torso_waist_l","fig_hip_l"],
+                "color":color,"width":width*0.9,"brush":"ink","taper":false,"smooth":true
+            }));
+            ops.push(json!({
+                "op":"stroke_ref",
+                "points":["fig_shoulder_r","torso_chest_r","torso_waist_r","fig_hip_r"],
+                "color":color,"width":width*0.9,"brush":"ink","taper":false,"smooth":true
+            }));
+            // Hip-to-hip closure + centerline.
+            ops.push(json!({"op":"line_ref","from":"fig_hip_l","to":"fig_hip_r","color":color,"width":width*0.9,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":"fig_neck_top","to":"fig_hips","color":[0.45,0.5,0.58,1.0],"width":width*0.3,"brush":"ink","taper":false}));
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "figure_arm" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let side = arg_str(args, "side", "l"); // "l" or "r"
+            let cx = arg_f(args, "cx", 540.0);
+            let cy = arg_f(args, "cy", 360.0);
+            let height = arg_f(args, "height", 480.0);
+            let color = arg_color(args, "color", [0.2, 0.3, 0.4, 1.0]);
+            let width = arg_f(args, "width", 1.0);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let h = fig_head_unit(doc, height / 8.0);
+            let sgn = if side == "r" { 1.0 } else { -1.0 };
+
+            let sh_name = format!("fig_shoulder_{}", side);
+            let el_name = format!("fig_elbow_{}", side);
+            let wr_name = format!("fig_wrist_{}", side);
+            let sh = anchor_at(doc, &sh_name)
+                .unwrap_or([cx + sgn * h * 0.75, cy + h * 1.7]);
+            let el = anchor_at(doc, &el_name)
+                .unwrap_or([sh[0] + sgn * h * 0.5, sh[1] + h * 0.9]);
+            let wr = anchor_at(doc, &wr_name)
+                .unwrap_or([el[0] + sgn * h * 0.35, el[1] + h * 0.85]);
+
+            // Tapered cylinder contour: shoulder fat -> wrist thin.
+            let center = [sh, el, wr];
+            let hw = [h * 0.11, h * 0.075, h * 0.05];
+            let (outer, inner) = limb_contour(&center, &hw);
+            let hand = [wr[0] + sgn * h * 0.02, wr[1] + h * 0.10];
+
+            let mut ops: Vec<Value> = Vec::new();
+            for i in 0..3 {
+                ops.push(json!({"op":"anchor","name":format!("arm_{side}_o{i}"),"at":outer[i]}));
+                ops.push(json!({"op":"anchor","name":format!("arm_{side}_i{i}"),"at":inner[i]}));
+            }
+            let o0 = format!("arm_{side}_o0");
+            let o1 = format!("arm_{side}_o1");
+            let o2 = format!("arm_{side}_o2");
+            let i0 = format!("arm_{side}_i0");
+            let i1 = format!("arm_{side}_i1");
+            let i2 = format!("arm_{side}_i2");
+            ops.push(json!({
+                "op":"stroke_ref",
+                "points":[o0.as_str(),o1.as_str(),o2.as_str()],
+                "color":color,"width":width*1.0,"brush":"ink","taper":false,"smooth":true
+            }));
+            ops.push(json!({
+                "op":"stroke_ref",
+                "points":[i0.as_str(),i1.as_str(),i2.as_str()],
+                "color":color,"width":width*1.0,"brush":"ink","taper":false,"smooth":true
+            }));
+            // Wrist cap + simple hand mass.
+            ops.push(json!({"op":"anchor","name":"arm_hand","at":hand}));
+            ops.push(json!({"op":"line_ref","from":wr_name.as_str(),"to":"arm_hand","color":color,"width":width*1.0,"brush":"ink","taper":false}));
+            ops.push(json!({
+                "op":"ellipse","center":[(wr[0]+hand[0])*0.5,(wr[1]+hand[1])*0.5],
+                "radius":[h*0.055,h*0.10],"rotation":0.0,
+                "color":color,"width":width*0.9,"brush":"ink"
+            }));
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "figure_leg" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let side = arg_str(args, "side", "l");
+            let cx = arg_f(args, "cx", 540.0);
+            let cy = arg_f(args, "cy", 360.0);
+            let height = arg_f(args, "height", 480.0);
+            let color = arg_color(args, "color", [0.2, 0.3, 0.4, 1.0]);
+            let width = arg_f(args, "width", 1.0);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let h = fig_head_unit(doc, height / 8.0);
+            let sgn = if side == "r" { 1.0 } else { -1.0 };
+
+            let hip_name = format!("fig_hip_outer_{}", side);
+            let kn_name = format!("fig_knee_{}", side);
+            let ak_name = format!("fig_ankle_{}", side);
+            let ft_name = format!("fig_foot_{}", side);
+            let hip = anchor_at(doc, &hip_name)
+                .unwrap_or([cx + sgn * h * 0.18, cy + h * 4.4]);
+            let knee = anchor_at(doc, &kn_name)
+                .unwrap_or([hip[0] + sgn * h * 0.25, hip[1] + h * 0.85]);
+            let ankle = anchor_at(doc, &ak_name)
+                .unwrap_or([knee[0] + sgn * h * 0.2, knee[1] + h * 0.95]);
+            let foot = anchor_at(doc, &ft_name)
+                .unwrap_or([ankle[0] + sgn * h * 0.18, ankle[1] + h * 0.08]);
+
+            let center = [hip, knee, ankle];
+            let hw = [h * 0.14, h * 0.085, h * 0.055];
+            let (outer, inner) = limb_contour(&center, &hw);
+
+            let mut ops: Vec<Value> = Vec::new();
+            for i in 0..3 {
+                ops.push(json!({"op":"anchor","name":format!("leg_{side}_o{i}"),"at":outer[i]}));
+                ops.push(json!({"op":"anchor","name":format!("leg_{side}_i{i}"),"at":inner[i]}));
+            }
+            let o0 = format!("leg_{side}_o0");
+            let o1 = format!("leg_{side}_o1");
+            let o2 = format!("leg_{side}_o2");
+            let i0 = format!("leg_{side}_i0");
+            let i1 = format!("leg_{side}_i1");
+            let i2 = format!("leg_{side}_i2");
+            ops.push(json!({
+                "op":"stroke_ref",
+                "points":[o0.as_str(),o1.as_str(),o2.as_str()],
+                "color":color,"width":width*1.0,"brush":"ink","taper":false,"smooth":true
+            }));
+            ops.push(json!({
+                "op":"stroke_ref",
+                "points":[i0.as_str(),i1.as_str(),i2.as_str()],
+                "color":color,"width":width*1.0,"brush":"ink","taper":false,"smooth":true
+            }));
+            // Ankle -> foot line + flattened foot ellipse.
+            ops.push(json!({"op":"line_ref","from":ak_name.as_str(),"to":ft_name.as_str(),"color":color,"width":width*0.9,"brush":"ink","taper":false}));
+            ops.push(json!({
+                "op":"ellipse","center":[foot[0],foot[1]+h*0.04],
+                "radius":[h*0.11,h*0.045],"rotation":0.0,
+                "color":color,"width":width*0.9,"brush":"ink"
+            }));
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
             let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
             for (name, pos) in &anchor_table {
                 doc.set_anchor(name, *pos);
@@ -1772,45 +2058,57 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             let head = args
                 .get("head")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("critique_head needs head anchor"))?;
+                .unwrap_or("hc")
+                .to_string();
             let tolerance = arg_f(args, "tolerance", 0.05);
             let table = doc.anchor_table();
+            // Resolve a landmark: try "<prefix>_<suffix>", "<head>_<suffix>",
+            // then the bare "<suffix>" so both prefixed and global landmark
+            // names work.
+            let pick = |suffix: &str| -> Option<[f32; 2]> {
+                table
+                    .get(&format!("{head}_{suffix}"))
+                    .or_else(|| table.get(&format!("head_{suffix}")))
+                    .or_else(|| table.get(suffix))
+                    .copied()
+            };
             let mut issues: Vec<String> = Vec::new();
-            let head_top = table.get(&format!("{head}_top")).or_else(|| table.get(head));
-            let chin = table.get(&format!("{head}_chin"));
-            if let (Some(pt), Some(pb)) = (head_top, chin) {
+            if let (Some(pt), Some(pb)) = (pick("head_top"), pick("chin")) {
                 let head_h = (pb[1] - pt[1]).abs();
-                // eye line should be ~52% down
-                let eye_l = table.get(&format!("{head}_eye_l"));
-                let eye_r = table.get(&format!("{head}_eye_r"));
-                if let (Some(pe_l), Some(pe_r)) = (eye_l, eye_r) {
-                    let eye_y = (pe_l[1] + pe_r[1]) / 2.0;
-                    let eye_frac = (eye_y - pt[1]) / head_h;
-                    let expected = 0.52;
-                    if (eye_frac - expected).abs() > tolerance {
-                        issues.push(format!("eye line at {:.1}% of head height (expected ~52%)", eye_frac * 100.0));
+                if head_h > 1.0 {
+                    let check = |name: &str, expected: f32, label: &str, issues: &mut Vec<String>| {
+                        if let Some(p) = pick(name) {
+                            let frac = (p[1] - pt[1]) / head_h;
+                            if (frac - expected).abs() > tolerance {
+                                issues.push(format!(
+                                    "{label} at {:.1}% of head height (expected ~{:.1}%)",
+                                    frac * 100.0,
+                                    expected * 100.0
+                                ));
+                            }
+                        }
+                    };
+                    check("eye_l", 0.52, "eye line", &mut issues);
+                    check("nose", 0.75, "nose", &mut issues);
+                    check("mouth", 0.875, "mouth", &mut issues);
+                    // Five-eye canon: the two eye centres sit ~2 eye-widths
+                    // apart, so face width / centre-span ≈ 2.5.
+                    if let (Some(el), Some(er)) = (pick("eye_l"), pick("eye_r")) {
+                        let eye_span = (er[0] - el[0]).abs();
+                        let head_w = head_h * 0.81;
+                        if eye_span > 1.0 {
+                            let ratio = head_w / eye_span;
+                            if (ratio - 2.5).abs() > 0.45 {
+                                issues.push(format!(
+                                    "eye centres {:.2} face-widths apart (canon ~2.5; five-eye rule)",
+                                    ratio
+                                ));
+                            }
+                        }
                     }
                 }
-                // nose at ~75%
-                let nose = table.get(&format!("{head}_nose"));
-                if let Some(pn) = nose {
-                    let nose_y = pn[1];
-                    let nose_frac = (nose_y - pt[1]) / head_h;
-                    let expected = 0.75;
-                    if (nose_frac - expected).abs() > tolerance {
-                        issues.push(format!("nose at {:.1}% of head height (expected ~75%)", nose_frac * 100.0));
-                    }
-                }
-                // mouth at ~87.5%
-                let mouth = table.get(&format!("{head}_mouth"));
-                if let Some(pm) = mouth {
-                    let mouth_y = pm[1];
-                    let mouth_frac = (mouth_y - pt[1]) / head_h;
-                    let expected = 0.875;
-                    if (mouth_frac - expected).abs() > tolerance {
-                        issues.push(format!("mouth at {:.1}% of head height (expected ~87.5%)", mouth_frac * 100.0));
-                    }
-                }
+            } else {
+                issues.push(format!("missing head landmarks for '{head}' (run construction_head first)"));
             }
             if issues.is_empty() {
                 Ok(json!({ "ok": true, "head": head, "issues": [], "message": "head proportions within tolerance" }))
@@ -1823,36 +2121,51 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             let skeleton = args
                 .get("skeleton")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("critique_figure needs skeleton anchor"))?;
+                .unwrap_or("fig")
+                .to_string();
             let tolerance = arg_f(args, "tolerance", 0.05);
             let table = doc.anchor_table();
+            let pick = |suffix: &str| -> Option<[f32; 2]> {
+                table
+                    .get(&format!("{skeleton}_{suffix}"))
+                    .or_else(|| table.get(suffix))
+                    .copied()
+            };
             let mut issues: Vec<String> = Vec::new();
-            let head_top = table.get(&format!("{skeleton}_head_top"));
-            let chin = table.get(&format!("{skeleton}_chin"));
-            if let (Some(pt), Some(pb)) = (head_top, chin) {
+            if let (Some(pt), Some(pb)) = (pick("head_top"), pick("chin")) {
                 let head_h = (pb[1] - pt[1]).abs();
-                let expected_total = head_h * 8.0;
-                let hips = table.get(&format!("{skeleton}_hips"));
-                if let Some(ph) = hips {
-                    let hip_y = ph[1];
-                    let hip_frac = (hip_y - pt[1]) / head_h;
-                    let expected = 4.0;
-                    if (hip_frac - expected).abs() > tolerance {
-                        issues.push(format!("hips at {:.1} heads down (expected 4.0)", hip_frac));
+                if head_h > 1.0 {
+                    let check = |name: &str, expected_heads: f32, label: &str, issues: &mut Vec<String>| {
+                        if let Some(p) = pick(name) {
+                            let heads = (p[1] - pt[1]) / head_h;
+                            if (heads - expected_heads).abs() > tolerance * expected_heads.max(1.0) {
+                                issues.push(format!(
+                                    "{label} at {:.2} heads down (expected ~{:.2})",
+                                    heads, expected_heads
+                                ));
+                            }
+                        }
+                    };
+                    check("neck_top", 1.12, "neck/shoulder line", &mut issues);
+                    check("chest", 2.02, "chest", &mut issues);
+                    check("waist", 3.02, "waist", &mut issues);
+                    check("hips", 3.92, "hips/crotch", &mut issues);
+                    check("knee_l", 5.67, "knee", &mut issues);
+                    check("ankle_l", 7.67, "ankle", &mut issues);
+                    check("foot_l", 7.85, "foot", &mut issues);
+                    // Overall stature: foot should sit at ~8 heads.
+                    if let Some(pf) = pick("foot_r") {
+                        let stature = (pf[1] - pt[1]) / head_h;
+                        if (stature - 8.0).abs() > tolerance * 8.0 {
+                            issues.push(format!("overall stature {:.2} heads (canon 8)", stature));
+                        }
                     }
                 }
-                let shoulders = table.get(&format!("{skeleton}_neck_top"));
-                if let Some(ps) = shoulders {
-                    let shoulder_y = ps[1];
-                    let shoulder_frac = (shoulder_y - pt[1]) / head_h;
-                    let expected = 1.0 + 0.12; // neck is ~0.12 heads below chin
-                    if (shoulder_frac - expected).abs() > tolerance {
-                        issues.push(format!("shoulders at {:.1} heads down (expected ~1.12)", shoulder_frac));
-                    }
-                }
+            } else {
+                issues.push(format!("missing figure landmarks for '{skeleton}' (run figure_skeleton first)"));
             }
             if issues.is_empty() {
-                Ok(json!({ "ok": true, "skeleton": skeleton, "issues": [], "message": "figure proportions within tolerance" }))
+                Ok(json!({ "ok": true, "skeleton": skeleton, "issues": [], "message": "figure proportions within the 8-head canon" }))
             } else {
                 Ok(json!({ "ok": false, "skeleton": skeleton, "issues": issues, "message": format!("{} proportion issue(s) found", issues.len()) }))
             }
@@ -2184,6 +2497,79 @@ fn arg_str(args: &Value, key: &str, default: &str) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or(default)
         .to_string()
+}
+
+/// Prepend the document's persistent anchors as absolute `anchor` ops so a
+/// primitive that references anchors created by an earlier primitive (e.g.
+/// `figure_torso` referencing `fig_neck_top` from `figure_skeleton`) resolves
+/// them correctly. Command-defined anchors later in the batch overwrite the
+/// seeded values, so this is safe for self-contained primitives too.
+fn seed_anchors(doc: &Document, mut ops: Vec<Value>) -> Vec<Value> {
+    let mut seeded: Vec<Value> = Vec::with_capacity(doc.anchors.len() + ops.len());
+    for (name, pos) in &doc.anchors {
+        seeded.push(json!({
+            "op": "anchor",
+            "name": name.as_str(),
+            "at": [pos[0], pos[1]]
+        }));
+    }
+    seeded.append(&mut ops);
+    seeded
+}
+
+/// Read the head unit (distance from `fig_head_top` to `fig_chin`) from the
+/// document's persistent anchors, falling back to a supplied default.
+fn fig_head_unit(doc: &Document, fallback: f32) -> f32 {
+    if let (Some(t), Some(c)) = (
+        doc.anchors.get("fig_head_top"),
+        doc.anchors.get("fig_chin"),
+    ) {
+        let h = (c[1] - t[1]).abs();
+        if h > 1.0 {
+            return h;
+        }
+    }
+    fallback
+}
+
+/// Compute the left/right offset polylines for a tapered limb, given the
+/// centerline points and a half-width at each point. Produces a closed-ish
+/// contour (outer and inner edge) for a rounded, solid limb.
+fn limb_contour(points: &[[f32; 2]], half_widths: &[f32]) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
+    let n = points.len();
+    let mut left = Vec::with_capacity(n);
+    let mut right = Vec::with_capacity(n);
+    for i in 0..n {
+        // Average the normals of the adjacent segments for a smooth joint.
+        let mut nx = 0.0f32;
+        let mut ny = 0.0f32;
+        if i > 0 {
+            let dx = points[i][0] - points[i - 1][0];
+            let dy = points[i][1] - points[i - 1][1];
+            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+            nx += -dy / len;
+            ny += dx / len;
+        }
+        if i + 1 < n {
+            let dx = points[i + 1][0] - points[i][0];
+            let dy = points[i + 1][1] - points[i][1];
+            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+            nx += -dy / len;
+            ny += dx / len;
+        }
+        let nlen = (nx * nx + ny * ny).sqrt().max(1e-6);
+        nx /= nlen;
+        ny /= nlen;
+        let hw = half_widths[i];
+        left.push([points[i][0] + nx * hw, points[i][1] + ny * hw]);
+        right.push([points[i][0] - nx * hw, points[i][1] - ny * hw]);
+    }
+    (left, right)
+}
+
+/// Extract an anchor position, or `None` if it is not present.
+fn anchor_at(doc: &Document, name: &str) -> Option<[f32; 2]> {
+    doc.anchors.get(name).copied()
 }
 
 /// Accept `[r,g,b,a]` as 0..1 floats or 0..255 ints. Missing alpha = 1.

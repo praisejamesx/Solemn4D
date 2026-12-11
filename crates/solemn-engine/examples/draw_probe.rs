@@ -64,7 +64,15 @@ fn main() -> Result<()> {
         let tool = c.get("tool").and_then(Value::as_str).unwrap_or("");
         let params = c.get("params").cloned().unwrap_or(Value::Null);
         match command::apply(&mut doc, tool, &params) {
-            Ok(_) => ok += 1,
+            Ok(result) => {
+                ok += 1;
+                if tool.starts_with("critique")
+                    || tool.starts_with("measure")
+                    || tool.starts_with("check")
+                {
+                    println!("[{i}] {tool} => {result}");
+                }
+            }
             Err(e) => eprintln!("[{i}] {tool} failed: {e}"),
         }
     }

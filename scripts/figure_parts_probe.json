@@ -1,0 +1,12 @@
+{
+  "page": { "width": 1080, "height": 720, "background": [0.996, 0.988, 0.972, 1] },
+  "commands": [
+    { "tool": "add_layer", "params": { "name": "CONSTRUCTION" } },
+    { "tool": "figure_skeleton", "params": { "cx": 540, "cy": 90, "height": 520, "pose": "stand", "layer": "CONSTRUCTION", "color": [0.55, 0.6, 0.66, 1], "width": 0.7 } },
+    { "tool": "figure_torso", "params": { "layer": "CONSTRUCTION", "color": [0.06, 0.08, 0.11, 1], "width": 1.4 } },
+    { "tool": "figure_arm", "params": { "side": "l", "layer": "CONSTRUCTION", "color": [0.06, 0.08, 0.11, 1], "width": 1.4 } },
+    { "tool": "figure_arm", "params": { "side": "r", "layer": "CONSTRUCTION", "color": [0.06, 0.08, 0.11, 1], "width": 1.4 } },
+    { "tool": "figure_leg", "params": { "side": "l", "layer": "CONSTRUCTION", "color": [0.06, 0.08, 0.11, 1], "width": 1.4 } },
+    { "tool": "figure_leg", "params": { "side": "r", "layer": "CONSTRUCTION", "color": [0.06, 0.08, 0.11, 1], "width": 1.4 } }
+  ]
+}

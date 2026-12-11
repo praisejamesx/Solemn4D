@@ -4,6 +4,7 @@
     { "tool": "add_layer", "params": { "name": "CONSTRUCTION" } },
     { "tool": "add_layer", "params": { "name": "FEATURES" } },
     { "tool": "construction_head", "params": { "cx": 540, "cy": 360, "scale": 140, "layer": "CONSTRUCTION", "color": [0.35, 0.45, 0.55, 1], "width": 0.8 } },
-    { "tool": "face_features", "params": { "head": "hc", "cx": 540, "cy": 360, "scale": 140, "layer": "FEATURES", "color": [0.06, 0.08, 0.11, 1], "width": 1.2 } }
+    { "tool": "face_features", "params": { "head": "hc", "cx": 540, "cy": 360, "scale": 140, "layer": "FEATURES", "color": [0.06, 0.08, 0.11, 1], "width": 1.2 } },
+    { "tool": "hair", "params": { "head": "hc", "cx": 540, "cy": 360, "scale": 140, "layer": "FEATURES", "color": [0.06, 0.08, 0.11, 1], "fill": [0.06, 0.08, 0.11, 1], "width": 1.0, "style": "short" } }
   ]
 }
