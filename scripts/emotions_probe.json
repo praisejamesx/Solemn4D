@@ -1,0 +1,31 @@
+{
+  "page": { "width": 1300, "height": 560, "background": [0.996, 0.988, 0.972, 1] },
+  "commands": [
+    { "tool": "add_layer", "params": { "name": "CONSTRUCTION" } },
+    { "tool": "add_layer", "params": { "name": "FACE" } },
+    { "tool": "construction_head", "params": { "cx": 150, "cy": 200, "scale": 92, "layer": "CONSTRUCTION", "color": [0.82, 0.84, 0.87, 1], "width": 0.6 } },
+    { "tool": "head_shape", "params": { "head": "hc", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.5 } },
+    { "tool": "face_features", "params": { "head": "hc", "base_only": true, "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.1 } },
+    { "tool": "face_expression", "params": { "head": "hc", "emotion": "neutral", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.2 } },
+
+    { "tool": "construction_head", "params": { "cx": 400, "cy": 200, "scale": 92, "layer": "CONSTRUCTION", "color": [0.82, 0.84, 0.87, 1], "width": 0.6 } },
+    { "tool": "head_shape", "params": { "head": "hc", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.5 } },
+    { "tool": "face_features", "params": { "head": "hc", "base_only": true, "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.1 } },
+    { "tool": "face_expression", "params": { "head": "hc", "emotion": "happy", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.2 } },
+
+    { "tool": "construction_head", "params": { "cx": 650, "cy": 200, "scale": 92, "layer": "CONSTRUCTION", "color": [0.82, 0.84, 0.87, 1], "width": 0.6 } },
+    { "tool": "head_shape", "params": { "head": "hc", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.5 } },
+    { "tool": "face_features", "params": { "head": "hc", "base_only": true, "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.1 } },
+    { "tool": "face_expression", "params": { "head": "hc", "emotion": "angry", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.2 } },
+
+    { "tool": "construction_head", "params": { "cx": 900, "cy": 200, "scale": 92, "layer": "CONSTRUCTION", "color": [0.82, 0.84, 0.87, 1], "width": 0.6 } },
+    { "tool": "head_shape", "params": { "head": "hc", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.5 } },
+    { "tool": "face_features", "params": { "head": "hc", "base_only": true, "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.1 } },
+    { "tool": "face_expression", "params": { "head": "hc", "emotion": "sad", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.2 } },
+
+    { "tool": "construction_head", "params": { "cx": 1150, "cy": 200, "scale": 92, "layer": "CONSTRUCTION", "color": [0.82, 0.84, 0.87, 1], "width": 0.6 } },
+    { "tool": "head_shape", "params": { "head": "hc", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.5 } },
+    { "tool": "face_features", "params": { "head": "hc", "base_only": true, "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.1 } },
+    { "tool": "face_expression", "params": { "head": "hc", "emotion": "surprised", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.2 } }
+  ]
+}
