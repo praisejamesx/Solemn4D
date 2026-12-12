@@ -14,8 +14,10 @@ use crate::comic::{
 };
 use crate::document::{AgentStroke, Document};
 use crate::font::FontContext;
+use crate::render_png::render_page_aa;
 use crate::stroke::{BrushTip, BrushType, Point, Stroke};
 use crate::{smooth, vectorize};
+use image::imageops;
 
 // ────────────────────────────────────────────────────────────────────
 // Tool catalogue
@@ -152,6 +154,17 @@ pub fn tool_definitions() -> Value {
             "swing": {"type": "string", "enum": ["left", "right"], "default": "right", "description": "Which side the door swings toward"},
             "color": {"type": "array"}, "width": {"type": "number", "default": 1.0},
             "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
+        tool("render_region", "Render a rectangular region of the page (optionally one layer) to PNG for fast sub-area iteration.", json!({
+            "rect": {"type": "array", "description": "[x, y, w, h] region in page pixels", "items": {"type": "number"}},
+            "layer": {"type": "string", "description": "Optional layer id or name to render alone"},
+            "path": {"type": "string", "default": "export/region.png", "description": "Output PNG path"},
+            "scale": {"type": "number", "default": 1.5, "description": "Render scale"},
+            "color": {"type": "array", "description": "Background RGBA 0..1"}
+        })),
+        tool("agent_replay", "Replay a JSON command script [{tool, params}] against the live document — deterministic batch work and testing.", json!({
+            "script": {"type": "array", "description": "Ordered list of {tool, params} command objects"},
+            "stop_on_error": {"type": "boolean", "default": true, "description": "Halt on first failed command"}
         })),
         tool("compile_storyboard", "Page-level drawing compiler. Author comic pages as semantic data (layout, panels, actors, poses, backgrounds, balloons, SFX); the engine generates the editable artwork and returns rendered PNGs plus a structural critique. This is the primary tool for writing comics, not for placing hand-made art.", json!({
             "spec": {"type": "object", "description": "Storyboard spec. Call storyboard_schema first for the exact shape and vocabulary."},
@@ -2112,6 +2125,90 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             } else {
                 Err(anyhow!("could not resolve target layer"))
             }
+        }
+
+        "render_region" => {
+            // Render a rectangular region of the page (optionally a single
+            // layer) to PNG — fast iteration on a sub-area without re-rendering
+            // the whole sheet.
+            let layer_opt = args.get("layer").and_then(|v| v.as_str()).map(String::from);
+            let rect = args.get("rect").and_then(|v| v.as_array()).and_then(|a| {
+                if a.len() == 4 {
+                    Some([
+                        a[0].as_f64()? as f32,
+                        a[1].as_f64()? as f32,
+                        a[2].as_f64()? as f32,
+                        a[3].as_f64()? as f32,
+                    ])
+                } else {
+                    None
+                }
+            }).ok_or_else(|| anyhow!("render_region needs `rect` [x, y, w, h]"))?;
+            let path = arg_str(args, "path", "export/region.png");
+            let scale = arg_f(args, "scale", 1.5).max(0.1);
+            let bg = arg_color(args, "color", [0.996, 0.988, 0.972, 1.0]);
+
+            let mut page = doc.page.clone();
+            if let Some(lname) = &layer_opt {
+                page.layers.retain(|l| l.id == *lname || l.name == *lname);
+            }
+            page.background = bg;
+            let font = FontContext::new();
+            let image = render_page_aa(&page, &font, scale);
+
+            let (iw, ih) = (image.width() as f32, image.height() as f32);
+            let x = rect[0].max(0.0).min(iw) as u32;
+            let y = rect[1].max(0.0).min(ih) as u32;
+            let w = rect[2].max(0.0).min(iw - x as f32) as u32;
+            let h = rect[3].max(0.0).min(ih - y as f32) as u32;
+            if w == 0 || h == 0 {
+                return Err(anyhow!("render_region rect is outside image bounds"));
+            }
+            let region = imageops::crop_imm(&image, x, y, w, h).to_image();
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            region.save(path.as_str())?;
+            Ok(json!({
+                "ok": true,
+                "path": path,
+                "rect": [x as f32, y as f32, w as f32, h as f32],
+                "size": [w as f32, h as f32],
+                "scale": scale,
+                "layer": layer_opt
+            }))
+        }
+
+        "agent_replay" => {
+            // Replay a JSON command script [{tool, params}] against the live
+            // document — the headless equivalent of the draw probe, exposed to
+            // agents for deterministic batch work and testing.
+            let script = args
+                .get("script")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("agent_replay needs `script` array of {{tool, params}} command objects"))?;
+            let stop_on_error = args.get("stop_on_error").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut results: Vec<Value> = Vec::with_capacity(script.len());
+            let mut ok = 0usize;
+            for (i, c) in script.iter().enumerate() {
+                let tool = c.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                let params = c.get("params").cloned().unwrap_or(Value::Null);
+                match apply(doc, tool, &params) {
+                    Ok(result) => {
+                        ok += 1;
+                        results.push(json!({"index": i, "tool": tool, "ok": true, "result": result}));
+                    }
+                    Err(e) => {
+                        results.push(json!({"index": i, "tool": tool, "ok": false, "error": e.to_string()}));
+                        if stop_on_error {
+                            return Err(anyhow!("agent_replay stopped at command {i} ({tool}): {e}"));
+                        }
+                    }
+                }
+            }
+            Ok(json!({"ok": true, "commands": script.len(), "ok": ok, "results": results}))
         }
 
         "compile_storyboard" => {

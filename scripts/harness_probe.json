@@ -1,0 +1,25 @@
+{
+  "page": { "width": 1200, "height": 700, "background": [0.996, 0.988, 0.972, 1] },
+  "commands": [
+    { "tool": "add_layer", "params": { "name": "CONSTRUCTION" } },
+    { "tool": "add_layer", "params": { "name": "FACE" } },
+
+    { "tool": "construction_head", "params": { "cx": 300, "cy": 320, "scale": 100, "layer": "CONSTRUCTION", "color": [0.82, 0.84, 0.87, 1], "width": 0.6 } },
+    { "tool": "head_shape", "params": { "head": "hc", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.5 } },
+    { "tool": "face_features", "params": { "head": "hc", "base_only": true, "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.1 } },
+    { "tool": "face_expression", "params": { "head": "hc", "emotion": "happy", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.2 } },
+
+    { "tool": "agent_replay", "params": {
+      "stop_on_error": true,
+      "script": [
+        { "tool": "construction_head", "params": { "cx": 760, "cy": 320, "scale": 100, "layer": "CONSTRUCTION", "color": [0.82, 0.84, 0.87, 1], "width": 0.6 } },
+        { "tool": "head_shape", "params": { "head": "hc", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.5 } },
+        { "tool": "face_features", "params": { "head": "hc", "base_only": true, "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.1 } },
+        { "tool": "face_expression", "params": { "head": "hc", "emotion": "surprised", "layer": "FACE", "color": [0.06, 0.08, 0.11, 1], "width": 1.2 } },
+        { "tool": "hair", "params": { "head": "hc", "style": "spiky", "layer": "FACE", "color": [0.12, 0.10, 0.11, 1], "width": 1.4 } }
+      ]
+    }},
+
+    { "tool": "render_region", "params": { "layer": "FACE", "rect": [700, 240, 820, 400], "path": "export/region.png", "scale": 2.0 } }
+  ]
+}
