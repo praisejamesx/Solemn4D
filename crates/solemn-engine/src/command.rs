@@ -70,6 +70,29 @@ pub fn tool_definitions() -> Value {
             "color": {"type": "array"}, "width": {"type": "number", "default": 1.2},
             "layer": {"type": "string"}, "clear": {"type": "boolean"}
         })),
+        tool("face_eyes", "Draw just the eyes for a head, in an emotion preset. Locked to the head's eye anchors.", json!({
+            "head": {"type": "string", "default": "hc", "description": "Head anchor name from construction_head"},
+            "emotion": {"type": "string", "enum": ["neutral", "happy", "angry", "sad", "surprised"], "default": "neutral"},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 1.2},
+            "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
+        tool("face_brows", "Draw just the eyebrows for a head, in an emotion preset.", json!({
+            "head": {"type": "string", "default": "hc", "description": "Head anchor name from construction_head"},
+            "emotion": {"type": "string", "enum": ["neutral", "happy", "angry", "sad", "surprised"], "default": "neutral"},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 1.5},
+            "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
+        tool("face_nose", "Draw just the nose wedge for a head, locked to its nose anchor.", json!({
+            "head": {"type": "string", "default": "hc", "description": "Head anchor name from construction_head"},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 1.1},
+            "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
+        tool("face_mouth", "Draw just the mouth for a head, in an emotion preset.", json!({
+            "head": {"type": "string", "default": "hc", "description": "Head anchor name from construction_head"},
+            "emotion": {"type": "string", "enum": ["neutral", "happy", "angry", "sad", "surprised"], "default": "neutral"},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 1.3},
+            "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
         tool("hair", "Draw a styled hair silhouette around a head (short, long, spiky, afro, ponytail, bangs). Auto-locks to the head position and scale.", json!({
             "head": {"type": "string", "default": "hc", "description": "Head anchor name"},
             "style": {"type": "string", "enum": ["short", "long", "spiky", "afro", "ponytail", "bangs"], "default": "short"},
@@ -938,6 +961,222 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                     [cx-mw/2.0, my],[cx-mw/4.0, my+scale*0.04],[cx, my+scale*0.06],
                     [cx+mw/4.0, my+scale*0.04],[cx+mw/2.0, my]
                 ],"color":color,"width":width*1.3,"brush":"ink","taper":true,"smooth":true})),
+            }
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count, "emotion": emotion}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        // ── Granular face sub-tools: an agent can compose expression part by part ──
+
+        "face_eyes" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let head = arg_str(args, "head", "hc");
+            let emotion = arg_str(args, "emotion", "neutral");
+            let color = arg_color(args, "color", [0.06, 0.08, 0.11, 1.0]);
+            let width = arg_f(args, "width", 1.2);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let (cx, cy, scale) = face_landmarks(doc, head.as_str(), args);
+            let eye_y = anchor_at(doc, "eye_l").map(|p| p[1]).unwrap_or(cy + scale * 0.20);
+            let eye_off = scale * 0.28;
+            let ew = scale * 0.17;
+            let eh = scale * 0.075;
+
+            let mut ops: Vec<Value> = Vec::new();
+            for side in [-1.0f32, 1.0f32] {
+                let ex = cx + side * eye_off;
+                let dir = -side;
+                let inner_x = ex + dir * ew / 2.0;
+                let outer_x = ex - dir * ew / 2.0;
+                match emotion.as_str() {
+                    "happy" => ops.push(json!({"op":"stroke_ref","points":[[outer_x, eye_y + eh*0.15],[ex, eye_y - eh*0.60],[inner_x, eye_y + eh*0.15]],"color":color,"width":width*2.2,"brush":"ink","taper":true,"smooth":true})),
+                    "angry" => ops.push(json!({"op":"stroke_ref","points":[[outer_x, eye_y - eh*0.15],[ex, eye_y - eh*0.02],[inner_x, eye_y + eh*0.20]],"color":color,"width":width*2.2,"brush":"ink","taper":true,"smooth":true})),
+                    "sad" => ops.push(json!({"op":"stroke_ref","points":[[inner_x, eye_y - eh*0.30],[ex, eye_y - eh*0.05],[outer_x, eye_y + eh*0.18]],"color":color,"width":width*2.2,"brush":"ink","taper":true,"smooth":true})),
+                    "surprised" => ops.push(json!({"op":"stroke_ref","points":[[outer_x, eye_y],[ex, eye_y - eh*0.85],[inner_x, eye_y]],"color":color,"width":width*2.0,"brush":"ink","taper":true,"smooth":true})),
+                    _ => ops.push(json!({"op":"stroke_ref","points":[[outer_x, eye_y],[ex - ew*0.25, eye_y - eh*0.55],[ex, eye_y - eh*0.62],[ex + ew*0.25, eye_y - eh*0.55],[inner_x, eye_y]],"color":color,"width":width*2.2,"brush":"ink","taper":true,"smooth":true})),
+                }
+                match emotion.as_str() {
+                    "angry" | "sad" => ops.push(json!({"op":"stroke_ref","points":[[outer_x, eye_y + eh*0.22],[ex, eye_y + eh*0.30],[inner_x, eye_y + eh*0.20]],"color":color,"width":width*0.6,"brush":"ink","taper":true,"smooth":true})),
+                    "surprised" => ops.push(json!({"op":"stroke_ref","points":[[outer_x, eye_y],[ex, eye_y + eh*0.55],[inner_x, eye_y]],"color":color,"width":width*0.7,"brush":"ink","taper":true,"smooth":true})),
+                    _ => ops.push(json!({"op":"stroke_ref","points":[[outer_x, eye_y],[ex - ew*0.22, eye_y + eh*0.45],[ex, eye_y + eh*0.48],[ex + ew*0.22, eye_y + eh*0.45],[inner_x, eye_y]],"color":color,"width":width*0.6,"brush":"ink","taper":true,"smooth":true})),
+                }
+                let r = match emotion.as_str() {
+                    "surprised" => eh*0.72, "angry" => eh*0.45, "sad" => eh*0.55, "happy" => 0.0, _ => eh*0.62,
+                };
+                if r > 0.0 {
+                    ops.push(json!({"op":"circle_ref","center":[ex, eye_y],"radius":r,"color":color,"width":width*1.1,"brush":"ink"}));
+                    if emotion == "surprised" {
+                        ops.push(json!({"op":"circle_ref","center":[ex, eye_y],"radius":eh*0.34,"color":[0.05,0.06,0.08,1.0],"width":width,"brush":"ink"}));
+                    } else if emotion != "happy" {
+                        ops.push(json!({"op":"circle_ref","center":[ex, eye_y],"radius":eh*0.30,"color":[0.05,0.06,0.08,1.0],"width":width*0.9,"brush":"ink"}));
+                    }
+                }
+            }
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count, "emotion": emotion}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "face_brows" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let head = arg_str(args, "head", "hc");
+            let emotion = arg_str(args, "emotion", "neutral");
+            let color = arg_color(args, "color", [0.06, 0.08, 0.11, 1.0]);
+            let width = arg_f(args, "width", 1.5);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let (cx, cy, scale) = face_landmarks(doc, head.as_str(), args);
+            let brow_y = anchor_at(doc, "brow_l").map(|p| p[1]).unwrap_or(cy + scale * 0.03);
+            let eh = scale * 0.075;
+            let eye_off = scale * 0.28;
+            let ew = scale * 0.17;
+
+            let mut ops: Vec<Value> = Vec::new();
+            for side in [-1.0f32, 1.0f32] {
+                let ex = cx + side * eye_off;
+                let dir = -side;
+                let inner_x = ex + dir * ew / 2.0;
+                let outer_x = ex - dir * ew / 2.0;
+                let pts: Vec<[f32; 2]> = match emotion.as_str() {
+                    "angry" => vec![[outer_x, brow_y - eh*0.20], [inner_x, brow_y + eh*0.40]],
+                    "sad" => vec![[outer_x, brow_y + eh*0.18], [ex, brow_y - eh*0.10], [inner_x, brow_y - eh*0.40]],
+                    "surprised" => vec![[outer_x, brow_y - eh*0.70], [inner_x, brow_y - eh*0.70]],
+                    "happy" => vec![[outer_x, brow_y - eh*0.10], [ex, brow_y - eh*0.35], [inner_x, brow_y - eh*0.15]],
+                    _ => vec![[outer_x, brow_y], [ex, brow_y - eh*0.35], [inner_x, brow_y]],
+                };
+                ops.push(json!({"op":"polyline","points":pts,"color":color,"width":width,"brush":"ink"}));
+            }
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count, "emotion": emotion}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "face_nose" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let head = arg_str(args, "head", "hc");
+            let color = arg_color(args, "color", [0.06, 0.08, 0.11, 1.0]);
+            let width = arg_f(args, "width", 1.1);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let (cx, cy, scale) = face_landmarks(doc, head.as_str(), args);
+            let nose_y = anchor_at(doc, "nose").map(|p| p[1]).unwrap_or(cy + scale * 0.61);
+
+            let mut ops: Vec<Value> = Vec::new();
+            ops.push(json!({"op":"line_ref","from":[cx - scale*0.04, nose_y],"to":[cx + scale*0.04, nose_y + scale*0.03],"color":color,"width":width*1.2,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx + scale*0.04, nose_y + scale*0.03],"to":[cx, nose_y + scale*0.09],"color":color,"width":width*1.0,"brush":"ink","taper":false}));
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "face_mouth" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let head = arg_str(args, "head", "hc");
+            let emotion = arg_str(args, "emotion", "neutral");
+            let color = arg_color(args, "color", [0.06, 0.08, 0.11, 1.0]);
+            let width = arg_f(args, "width", 1.3);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let (cx, cy, scale) = face_landmarks(doc, head.as_str(), args);
+            let my = anchor_at(doc, "mouth").map(|p| p[1]).unwrap_or(cy + scale * 0.83);
+            let mw = scale * 0.30;
+
+            let mut ops: Vec<Value> = Vec::new();
+            match emotion.as_str() {
+                "happy" => ops.push(json!({"op":"stroke_ref","points":[[cx-mw/2.0, my-scale*0.02],[cx-mw/4.0, my+scale*0.10],[cx, my+scale*0.14],[cx+mw/4.0, my+scale*0.10],[cx+mw/2.0, my-scale*0.02]],"color":color,"width":width*1.5,"brush":"ink","taper":true,"smooth":true})),
+                "sad" => ops.push(json!({"op":"stroke_ref","points":[[cx-mw/2.0, my+scale*0.10],[cx-mw/4.0, my+scale*0.02],[cx, my-scale*0.06],[cx+mw/4.0, my+scale*0.02],[cx+mw/2.0, my+scale*0.10]],"color":color,"width":width*1.4,"brush":"ink","taper":true,"smooth":true})),
+                "angry" => ops.push(json!({"op":"stroke_ref","points":[[cx-mw/2.0, my+scale*0.03],[cx-mw/4.0, my],[cx, my+scale*0.03],[cx+mw/4.0, my],[cx+mw/2.0, my+scale*0.03]],"color":color,"width":width*1.6,"brush":"ink","taper":true,"smooth":true})),
+                "surprised" => ops.push(json!({"op":"ellipse","center":[cx, my+scale*0.04],"radius":[mw*0.38, scale*0.11],"rotation":0.0,"color":color,"width":width*1.4,"brush":"ink"})),
+                _ => ops.push(json!({"op":"stroke_ref","points":[[cx-mw/2.0, my],[cx-mw/4.0, my+scale*0.04],[cx, my+scale*0.06],[cx+mw/4.0, my+scale*0.04],[cx+mw/2.0, my]],"color":color,"width":width*1.3,"brush":"ink","taper":true,"smooth":true})),
             }
 
             let ops_value = json!({"ops": seed_anchors(doc, ops)});
@@ -3126,6 +3365,27 @@ fn fig_head_unit(doc: &Document, fallback: f32) -> f32 {
         }
     }
     fallback
+}
+
+/// Resolve a head's centre + scale from its landmark anchors (head_top/chin),
+/// falling back to explicit cx/cy/scale args. Used by face_* tools so they
+/// auto-lock to whichever head anchor was placed by construction_head.
+fn face_landmarks(doc: &Document, head: &str, args: &Value) -> (f32, f32, f32) {
+    if let Some(hc) = doc.anchors.get(head) {
+        let scale = match (
+            doc.anchors.get("head_top"),
+            doc.anchors.get("chin"),
+        ) {
+            (Some(t), Some(c)) => ((c[1] - t[1]).abs() / 1.77).max(1.0),
+            _ => arg_f(args, "scale", 120.0),
+        };
+        return (hc[0], hc[1], scale);
+    }
+    (
+        arg_f(args, "cx", 540.0),
+        arg_f(args, "cy", 360.0),
+        arg_f(args, "scale", 120.0),
+    )
 }
 
 /// Compute the left/right offset polylines for a tapered limb, given the
