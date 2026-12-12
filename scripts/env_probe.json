@@ -1,0 +1,18 @@
+{
+  "page": { "width": 1200, "height": 700, "background": [0.996, 0.988, 0.972, 1] },
+  "commands": [
+    { "tool": "add_layer", "params": { "name": "ENV" } },
+
+    { "tool": "env_horizon", "params": { "layer": "ENV", "y": 440, "mountains": true, "color": [0.55, 0.58, 0.62, 1], "width": 1.2 } },
+    { "tool": "env_ground_plane", "params": { "layer": "ENV", "y": 440, "vp_x": 600, "lines": 9, "color": [0.72, 0.74, 0.78, 1], "width": 0.8 } },
+
+    { "tool": "env_wall", "params": { "layer": "ENV", "x1": 150, "y1": 440, "x2": 320, "y2": 440, "height": 320, "color": [0.18, 0.19, 0.22, 1], "width": 1.4 } },
+    { "tool": "env_wall", "params": { "layer": "ENV", "x1": 320, "y1": 440, "x2": 320, "y2": 260, "height": 320, "color": [0.18, 0.19, 0.22, 1], "width": 1.4 } },
+    { "tool": "env_window", "params": { "layer": "ENV", "cx": 240, "cy": 320, "width": 140, "height": 110, "color": [0.16, 0.17, 0.20, 1], "width": 1.0 } },
+    { "tool": "env_door", "params": { "layer": "ENV", "cx": 270, "cy": 360, "width": 100, "height": 220, "swing": "right", "color": [0.16, 0.17, 0.20, 1], "width": 1.0 } },
+
+    { "tool": "env_wall", "params": { "layer": "ENV", "x1": 880, "y1": 440, "x2": 1050, "y2": 440, "height": 280, "color": [0.18, 0.19, 0.22, 1], "width": 1.4 } },
+    { "tool": "env_window", "params": { "layer": "ENV", "cx": 950, "cy": 300, "width": 130, "height": 100, "color": [0.16, 0.17, 0.20, 1], "width": 1.0 } },
+    { "tool": "env_door", "params": { "layer": "ENV", "cx": 1000, "cy": 370, "width": 90, "height": 190, "swing": "left", "color": [0.16, 0.17, 0.20, 1], "width": 1.0 } }
+  ]
+}

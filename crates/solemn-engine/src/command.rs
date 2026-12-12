@@ -127,6 +127,32 @@ pub fn tool_definitions() -> Value {
             "color": {"type": "array"}, "width": {"type": "number", "default": 1.0},
             "layer": {"type": "string"}, "clear": {"type": "boolean"}
         })),
+        tool("env_wall", "Draw a vertical wall segment between two page points, with optional baseboard/top line.", json!({
+            "x1": {"type": "number", "description": "Wall start X in page pixels"},
+            "y1": {"type": "number", "description": "Wall start Y in page pixels"},
+            "x2": {"type": "number", "description": "Wall end X in page pixels"},
+            "y2": {"type": "number", "description": "Wall end Y in page pixels"},
+            "height": {"type": "number", "default": 240, "description": "Wall height in page pixels"},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 1.2},
+            "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
+        tool("env_window", "Draw a window set in a wall: frame, sill, head and panes.", json!({
+            "cx": {"type": "number", "description": "Window centre X in page pixels"},
+            "cy": {"type": "number", "description": "Window centre Y in page pixels"},
+            "width": {"type": "number", "default": 120, "description": "Window width in page pixels"},
+            "height": {"type": "number", "default": 100, "description": "Window height in page pixels"},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 1.0},
+            "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
+        tool("env_door", "Draw a door set in a wall: frame and an arc indicating swing direction.", json!({
+            "cx": {"type": "number", "description": "Door centre X in page pixels"},
+            "cy": {"type": "number", "description": "Door centre Y in page pixels"},
+            "width": {"type": "number", "default": 90, "description": "Door width in page pixels"},
+            "height": {"type": "number", "default": 200, "description": "Door height in page pixels"},
+            "swing": {"type": "string", "enum": ["left", "right"], "default": "right", "description": "Which side the door swings toward"},
+            "color": {"type": "array"}, "width": {"type": "number", "default": 1.0},
+            "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
         tool("compile_storyboard", "Page-level drawing compiler. Author comic pages as semantic data (layout, panels, actors, poses, backgrounds, balloons, SFX); the engine generates the editable artwork and returns rendered PNGs plus a structural critique. This is the primary tool for writing comics, not for placing hand-made art.", json!({
             "spec": {"type": "object", "description": "Storyboard spec. Call storyboard_schema first for the exact shape and vocabulary."},
             "file": {"type": "string", "description": "Path to a JSON spec file; used when `spec` is omitted"},
@@ -1904,6 +1930,171 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 ops.push(json!({"op":"line_ref","from":[0.0, gy],"to":[w, gy],
                     "color":color,"width":width*0.8,"brush":"ink","taper":false}));
             }
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "env_wall" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let x1 = arg_f(args, "x1", doc.page.width * 0.3);
+            let y1 = arg_f(args, "y1", doc.page.height * 0.62);
+            let x2 = arg_f(args, "x2", doc.page.width * 0.7);
+            let y2 = arg_f(args, "y2", doc.page.height * 0.62);
+            let height = arg_f(args, "height", 240.0);
+            let color = arg_color(args, "color", [0.18, 0.19, 0.22, 1.0]);
+            let width = arg_f(args, "width", 1.2);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let mut ops: Vec<Value> = Vec::new();
+            ops.push(json!({"op":"line_ref","from":[x1,y1],"to":[x2,y2],
+                "color":color,"width":width,"brush":"ink","taper":false}));
+            // top line of wall
+            ops.push(json!({"op":"line_ref","from":[x1,y1-height],"to":[x2,y2-height],
+                "color":color,"width":width*0.9,"brush":"ink","taper":false}));
+            // end caps
+            ops.push(json!({"op":"line_ref","from":[x1,y1-height],"to":[x1,y1],
+                "color":color,"width":width*0.9,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[x2,y2-height],"to":[x2,y2],
+                "color":color,"width":width*0.9,"brush":"ink","taper":false}));
+            // baseboard
+            ops.push(json!({"op":"line_ref","from":[x1,y1+6.0],"to":[x2,y2+6.0],
+                "color":color,"width":width*1.1,"brush":"ink","taper":false}));
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "env_window" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let cx = arg_f(args, "cx", doc.page.width * 0.5);
+            let cy = arg_f(args, "cy", doc.page.height * 0.55);
+            let wdt = arg_f(args, "width", 120.0);
+            let hgt = arg_f(args, "height", 100.0);
+            let color = arg_color(args, "color", [0.16, 0.17, 0.20, 1.0]);
+            let width = arg_f(args, "width", 1.0);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let mut ops: Vec<Value> = Vec::new();
+            // outer frame
+            ops.push(json!({"op":"line_ref","from":[cx-wdt/2.0, cy-hgt/2.0],"to":[cx+wdt/2.0, cy-hgt/2.0],
+                "color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx+wdt/2.0, cy-hgt/2.0],"to":[cx+wdt/2.0, cy+hgt/2.0],
+                "color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx+wdt/2.0, cy+hgt/2.0],"to":[cx-wdt/2.0, cy+hgt/2.0],
+                "color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx-wdt/2.0, cy+hgt/2.0],"to":[cx-wdt/2.0, cy-hgt/2.0],
+                "color":color,"width":width,"brush":"ink","taper":false}));
+            // sill below frame
+            ops.push(json!({"op":"line_ref","from":[cx-wdt/2.0, cy+hgt/2.0+6.0],"to":[cx+wdt/2.0, cy+hgt/2.0+6.0],
+                "color":color,"width":width*1.0,"brush":"ink","taper":false}));
+            // mullions + transom
+            ops.push(json!({"op":"line_ref","from":[cx, cy-hgt/2.0],"to":[cx, cy+hgt/2.0],
+                "color":color,"width":width*0.8,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx-wdt/2.0, cy],"to":[cx+wdt/2.0, cy],
+                "color":color,"width":width*0.8,"brush":"ink","taper":false}));
+
+            let ops_value = json!({"ops": seed_anchors(doc, ops)});
+            let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
+            for (name, pos) in &anchor_table {
+                doc.set_anchor(name, *pos);
+            }
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                let count = strokes.len();
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": count}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "env_door" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let cx = arg_f(args, "cx", doc.page.width * 0.5);
+            let cy = arg_f(args, "cy", doc.page.height * 0.6);
+            let wdt = arg_f(args, "width", 90.0);
+            let hgt = arg_f(args, "height", 200.0);
+            let swing = arg_str(args, "swing", "right");
+            let color = arg_color(args, "color", [0.16, 0.17, 0.20, 1.0]);
+            let width = arg_f(args, "width", 1.0);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let mut ops: Vec<Value> = Vec::new();
+            // door frame
+            ops.push(json!({"op":"line_ref","from":[cx-wdt/2.0, cy-hgt/2.0],"to":[cx+wdt/2.0, cy-hgt/2.0],
+                "color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx-wdt/2.0, cy-hgt/2.0],"to":[cx-wdt/2.0, cy+hgt/2.0],
+                "color":color,"width":width,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[cx+wdt/2.0, cy-hgt/2.0],"to":[cx+wdt/2.0, cy+hgt/2.0],
+                "color":color,"width":width,"brush":"ink","taper":false}));
+            // door slab hinged on one side
+            let hinge_x = if swing == "left" { cx + wdt/2.0 } else { cx - wdt/2.0 };
+            let open_x = if swing == "left" { cx - wdt/2.0 } else { cx + wdt/2.0 };
+            ops.push(json!({"op":"line_ref","from":[hinge_x, cy-hgt/2.0],"to":[hinge_x, cy+hgt/2.0],
+                "color":color,"width":width*1.1,"brush":"ink","taper":false}));
+            ops.push(json!({"op":"line_ref","from":[open_x, cy-hgt/2.0],"to":[open_x, cy+hgt/2.0],
+                "color":color,"width":width*0.9,"brush":"ink","taper":false}));
+            // swing arc
+            ops.push(json!({"op":"arc","center":[hinge_x, cy],"radius":wdt,
+                "start_deg": if swing == "left" { 270.0 } else { 90.0 },
+                "end_deg": if swing == "left" { 180.0 } else { 0.0 },
+                "color":color,"width":width*0.7,"brush":"ink"}));
 
             let ops_value = json!({"ops": seed_anchors(doc, ops)});
             let (strokes, anchor_table) = crate::kernel::compile_value_with_anchors(&ops_value)?;
