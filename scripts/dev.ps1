@@ -35,10 +35,17 @@ $env:CARGO_NET_OFFLINE = "true"
 Set-Location $Root
 
 $Toolchain = "+stable-x86_64-pc-windows-gnu"
-function Cargo([string[]]$a) {
+function Invoke-Cargo([string[]]$a) {
     $all = @($Toolchain) + $a
-    & cargo @all
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & cargo @all
+        $cargoExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+    if ($cargoExitCode -ne 0) { exit $cargoExitCode }
 }
 
 function ShowHelp {
@@ -53,19 +60,19 @@ function ShowHelp {
 
 switch ($Cmd) {
     "check" {
-        Cargo @("check", "-p", "solemn-engine", "-p", "solemn-app")
+        Invoke-Cargo @("check", "-p", "solemn-engine", "-p", "solemn-app")
     }
     "probe" {
         $script = if ($Arg1) { $Arg1 } else { "scripts/probe.json" }
         $out = if ($Arg2) { $Arg2 } else { "export/probe.png" }
         $scale = if ($Arg3) { $Arg3 } else { "1.5" }
-        Cargo @("run", "-q", "-p", "solemn-engine", "--example", "draw_probe", "--", $script, $out, $scale)
+        Invoke-Cargo @("run", "-q", "-p", "solemn-engine", "--example", "draw_probe", "--", $script, $out, $scale)
         Write-Host "PROBE -> $out"
     }
     "watch" {
         $script = if ($Arg1) { $Arg1 } else { "scripts/probe.json" }
         $out = if ($Arg2) { $Arg2 } else { "export/probe.png" }
-        Cargo @("build", "-q", "-p", "solemn-engine", "--example", "draw_probe")
+        Invoke-Cargo @("build", "-q", "-p", "solemn-engine", "--example", "draw_probe")
         $exe = Join-Path $Root "target\debug\examples\draw_probe.exe"
         Write-Host "Watching '$script' (Ctrl+C to stop) -> $out"
         $last = [datetime]::MinValue
@@ -89,16 +96,16 @@ switch ($Cmd) {
             Write-Host "starting MCP bridge..." -ForegroundColor Cyan
             Start-Process node -ArgumentList "bridge/server.mjs" -WorkingDirectory $Root
         }
-        Cargo @("run", "-p", "solemn-app")
+        Invoke-Cargo @("run", "-p", "solemn-app")
     }
     "app" {
-        Cargo @("build", "-p", "solemn-app")
+        Invoke-Cargo @("build", "-p", "solemn-app")
         $exe = Join-Path $Root "target\debug\solemn-app.exe"
         Start-Process -FilePath $exe -WorkingDirectory $Root
         Write-Host "app launched -> $exe"
     }
     "run" {
-        Cargo @("run", "-p", "solemn-app")
+        Invoke-Cargo @("run", "-p", "solemn-app")
     }
     "help" {
         ShowHelp

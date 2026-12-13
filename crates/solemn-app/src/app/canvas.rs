@@ -177,6 +177,29 @@ impl SolemnApp {
                     }
                 }
 
+                // Render Bezier control handles for the selected shape.
+                if !self.redraw_focus && matches!(self.selection, Selection::Bezier(_, _)) {
+                    if let Selection::Bezier(si, is_p1) = self.selection {
+                        if let Some(layer) = self.doc.page.layers.iter().find(|l| l.visible) {
+                            if let Some(shape) = layer.shapes.get(si) {
+                                if let ShapeKind::Bezier = shape.kind {
+                                    let p0 = to_screen(origin, zoom, shape.x1, shape.y1);
+                                    let p3 = to_screen(origin, zoom, shape.x2, shape.y2);
+                                    let h1 = to_screen(origin, zoom, shape.bezier_p1[0], shape.bezier_p1[1]);
+                                    let h2 = to_screen(origin, zoom, shape.bezier_p2[0], shape.bezier_p2[1]);
+                                    // Draw handles as small circles connected to endpoints.
+                                    painter.circle_filled(h1, 5.0 * zoom, theme::PRIMARY_RED);
+                                    painter.circle_stroke(h1, 6.0 * zoom, egui::Stroke::new(1.0, Color32::WHITE));
+                                    painter.line_segment([h1, p0], egui::Stroke::new(1.0, theme::red_alpha(100)));
+                                    painter.circle_filled(h2, 5.0 * zoom, theme::PRIMARY_RED);
+                                    painter.circle_stroke(h2, 6.0 * zoom, egui::Stroke::new(1.0, Color32::WHITE));
+                                    painter.line_segment([h2, p3], egui::Stroke::new(1.0, theme::red_alpha(100)));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Replay assembles committed shapes in document order with a
                 // short fade, so the page visibly constructs itself.
                 if !self.redraw_focus && replaying && !self.replay_shapes.is_empty() {
@@ -865,8 +888,20 @@ impl SolemnApp {
                                 if !matches!(hit, Selection::None) {
                                     self.doc.begin_undo();
                                     self.last_page = page;
-                                    self.drag = DragState::Move;
-                                    self.status = "MOVING".to_string();
+                                    match hit {
+                                        Selection::Bezier(si, is_p1) => {
+                                            self.drag =
+                                                DragState::BezierHandle(si, is_p1);
+                                            self.status = format!(
+                                                "BEZIER HANDLE {}",
+                                                if is_p1 { "P1" } else { "P2" }
+                                            );
+                                        }
+                                        _ => {
+                                            self.drag = DragState::Move;
+                                            self.status = "MOVING".to_string();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -951,6 +986,19 @@ impl SolemnApp {
                         let dy = page.y - self.last_page.y;
                         self.move_selection(dx, dy);
                         self.last_page = page;
+                    }
+                    DragState::BezierHandle(si, is_p1) => {
+                        if let Some(layer) = self.doc.page.layers.iter_mut().find(|l| l.visible) {
+                            if let Some(shape) = layer.shapes.get_mut(si) {
+                                if let ShapeKind::Bezier = shape.kind {
+                                    if is_p1 {
+                                        shape.bezier_p1 = [page.x, page.y];
+                                    } else {
+                                        shape.bezier_p2 = [page.x, page.y];
+                                    }
+                                }
+                            }
+                        }
                     }
                     DragState::Resize(corner) => {
                         if let Some(orig) = self.resize_orig {
@@ -1043,6 +1091,7 @@ impl SolemnApp {
                             Selection::Bubble(_) => self.right_tab = RightTab::Bubbles,
                             Selection::Sfx(_) => self.right_tab = RightTab::Sfx,
                             Selection::Text(_, _) => self.right_tab = RightTab::Text,
+                            Selection::Bezier(_, _) => self.right_tab = RightTab::Layers,
                             Selection::None => {}
                         }
                     }

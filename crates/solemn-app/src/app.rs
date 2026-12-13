@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Rounding, Stroke, Vec2};
 use image::GenericImageView;
 use solemn_engine::asset::AssetLibrary;
-use solemn_engine::comic::{Bubble, BubbleShape, Panel, ShapeItem, SoundEffect, TextItem};
+use solemn_engine::comic::{Bubble, BubbleShape, Panel, ShapeItem, ShapeKind, SoundEffect, TextItem};
 use solemn_engine::command;
 use solemn_engine::document::Document;
 use solemn_engine::server::{self, Job, ServerHandle};
@@ -154,6 +154,7 @@ pub enum Selection {
     Bubble(usize),
     Sfx(usize),
     Text(usize, usize),
+    Bezier(usize, bool), // shape index, true=p1, false=p2
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,6 +164,7 @@ pub enum DragState {
     Shape,
     Move,
     Resize(usize),
+    BezierHandle(usize, bool), // shape index, true=p1, false=p2
     Pan,
 }
 
@@ -719,6 +721,7 @@ impl SolemnApp {
                 .get(li)
                 .and_then(|l| l.texts.get(ti))
                 .map(text_rect),
+            Selection::Bezier(_, _) => None,
             Selection::None => None,
         }
     }
@@ -747,6 +750,29 @@ impl SolemnApp {
         for (i, panel) in self.doc.page.panels.iter().enumerate().rev() {
             if panel.visible && panel_rect(panel).contains(p) {
                 return Selection::Panel(i);
+            }
+        }
+        // Hit-test Bezier handles: check distance to control points.
+        // Both p and shape.bezier_p1/p2 are in page space.
+        for (li, layer) in self.doc.page.layers.iter().enumerate().rev() {
+            if !layer.visible {
+                continue;
+            }
+            for (si, shape) in layer.shapes.iter().enumerate().rev() {
+                if !shape.visible {
+                    continue;
+                }
+                if let ShapeKind::Bezier = shape.kind {
+                    let handle_dist = 10.0 / self.zoom;
+                    let hp1 = egui::pos2(shape.bezier_p1[0], shape.bezier_p1[1]);
+                    let hp2 = egui::pos2(shape.bezier_p2[0], shape.bezier_p2[1]);
+                    if (p - hp1).length() < handle_dist {
+                        return Selection::Bezier(si, true);
+                    }
+                    if (p - hp2).length() < handle_dist {
+                        return Selection::Bezier(si, false);
+                    }
+                }
             }
         }
         Selection::None
@@ -782,6 +808,22 @@ impl SolemnApp {
                     }
                 }
             }
+            Selection::Bezier(si, _) => {
+                if let Some(layer) = self.doc.page.layers.iter_mut().find(|l| l.visible) {
+                    if let Some(shape) = layer.shapes.get_mut(si) {
+                        if let ShapeKind::Bezier = shape.kind {
+                            shape.x1 += dx;
+                            shape.y1 += dy;
+                            shape.x2 += dx;
+                            shape.y2 += dy;
+                            shape.bezier_p1[0] += dx;
+                            shape.bezier_p1[1] += dy;
+                            shape.bezier_p2[0] += dx;
+                            shape.bezier_p2[1] += dy;
+                        }
+                    }
+                }
+            }
             Selection::None => {}
         }
     }
@@ -810,7 +852,22 @@ impl SolemnApp {
                     b.tail_y = min_y + height + 34.0;
                 }
             }
-            _ => {}
+            Selection::Text(li, ti) => {
+                if let Some(layer) = self.doc.page.layers.get_mut(li) {
+                    if let Some(t) = layer.texts.get_mut(ti) {
+                        t.x = min_x;
+                        t.y = min_y;
+                    }
+                }
+            }
+            Selection::Sfx(i) => {
+                if let Some(s) = self.doc.page.sound_effects.get_mut(i) {
+                    s.x = min_x;
+                    s.y = min_y;
+                }
+            }
+            Selection::Bezier(_, _) => {}
+            Selection::None => {}
         }
     }
 
@@ -841,6 +898,15 @@ impl SolemnApp {
                         if let Some(layer) = self.doc.page.layers.get_mut(li) {
                             layer.texts.remove(ti);
                         }
+                    }
+                }
+            }
+            Selection::Bezier(si, _) => {
+                let layer_idx = self.doc.page.layers.iter().position(|l| l.visible);
+                if let Some(li) = layer_idx {
+                    if si < self.doc.page.layers[li].shapes.len() {
+                        self.doc.begin_undo();
+                        self.doc.page.layers[li].shapes.remove(si);
                     }
                 }
             }
