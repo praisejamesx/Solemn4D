@@ -26,12 +26,47 @@ use image::imageops;
 pub fn tool_definitions() -> Value {
     json!([
         tool("get_scene", "Return the full page as JSON (layers, strokes, panels, bubbles, SFX, text).", json!({})),
-        tool("draw_stroke", "Draw a freehand stroke from a list of points. Points are page pixels.", json!({
-            "points": {"type": "array", "description": "Array of [x, y] pairs", "items": {"type": "array", "items": {"type": "number"}}},
-            "color": {"type": "array", "description": "RGBA 0..1 or 0..255", "items": {"type": "number"}},
+        tool("draw_stroke", "Draw a freehand stroke from a list of points. Supports per-point pressure for variable line weight. Points can be [x, y] arrays or {x, y, pressure, tilt_x, tilt_y, rotation, velocity} objects. Taper thins both stroke ends.", json!({
+            "points": {"type": "array", "description": "Array of [x, y] pairs or point objects with pressure/tilt/velocity", "items": {}},
+            "pressure": {"type": "array", "description": "Optional per-point pressure 0..1, same length as points"},
             "width": {"type": "number", "default": 3},
-            "brush": {"type": "string", "enum": ["ink", "pencil", "marker", "airbrush"]},
+            "taper": {"type": "boolean", "default": true, "description": "Thin both ends of the stroke (hairline start/end)"},
+            "brush": {"type": "string", "enum": ["ink", "pencil", "marker", "airbrush", "gpen", "mapping"]},
             "erase": {"type": "boolean"},
+            "layer": {"type": "string"}
+        })),
+        tool("draw_hatching", "Fill a rectangular region with parallel hatch lines at a given angle and spacing. Combinable cross-hatch by calling twice with different angles.", json!({
+            "x": {"type": "number", "description": "Region left X"},
+            "y": {"type": "number", "description": "Region top Y"},
+            "w": {"type": "number", "description": "Region width"},
+            "h": {"type": "number", "description": "Region height"},
+            "angle": {"type": "number", "default": 45, "description": "Hatch line angle in degrees"},
+            "spacing": {"type": "number", "default": 8, "description": "Distance between hatch lines in page pixels"},
+            "width": {"type": "number", "default": 1.0},
+            "color": {"type": "array"},
+            "layer": {"type": "string"}
+        })),
+        tool("draw_speed_lines", "Draw speed/impact lines radiating from a centre point into a rectangular region. Used for impact, impact frames, and motion emphasis in comics.", json!({
+            "cx": {"type": "number", "description": "Radiation centre X"},
+            "cy": {"type": "number", "description": "Radiation centre Y"},
+            "x": {"type": "number", "description": "Region left X"},
+            "y": {"type": "number", "description": "Region top Y"},
+            "w": {"type": "number", "description": "Region width"},
+            "h": {"type": "number", "description": "Region height"},
+            "count": {"type": "number", "default": 12, "description": "Number of radiating lines"},
+            "width": {"type": "number", "default": 1.0},
+            "color": {"type": "array"},
+            "layer": {"type": "string"}
+        })),
+        tool("draw_bezier", "Draw a cubic Bezier curve from p0 to p3 with control points p1 and p2. Produces a smooth variable-width stroke.", json!({
+            "p0": {"type": "array", "description": "Start point [x, y]", "items": {"type": "number"}},
+            "p1": {"type": "array", "description": "First control point [x, y]", "items": {"type": "number"}},
+            "p2": {"type": "array", "description": "Second control point [x, y]", "items": {"type": "number"}},
+            "p3": {"type": "array", "description": "End point [x, y]", "items": {"type": "number"}},
+            "width": {"type": "number", "default": 1.0},
+            "color": {"type": "array"},
+            "brush": {"type": "string", "enum": ["ink", "pencil", "marker", "airbrush", "gpen", "mapping"]},
+            "taper": {"type": "boolean", "default": true},
             "layer": {"type": "string"}
         })),
         tool("draw_composition", "Compile a drawing-kernel composition into pressure-tapered vector strokes. Ops include stroke, line, polyline, bezier, ellipse, arc, hatch, stipple, burst, skeleton and figure. This is the primary tool for authored figure/comic art.", json!({
@@ -469,6 +504,7 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             }
             let color = arg_color(args, "color", arg_color(args, "colour", INK));
             let width = arg_f(args, "width", 3.0).max(0.25);
+            let taper = args.get("taper").and_then(|v| v.as_bool()).unwrap_or(true);
             let brush = brush_from(args.get("brush").and_then(|v| v.as_str()));
             let tip = match args.get("tip").and_then(|v| v.as_str()) {
                 Some("round") => BrushTip::Round,
@@ -478,9 +514,21 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 _ => BrushTip::Round,
             };
             let opacity = arg_f(args, "opacity", 1.0).clamp(0.0, 1.0);
+            // Optional per-point pressure array overrides the pressure embedded
+            // in point objects; enables variable line weight from a script.
+            if let Some(pressures) = args.get("pressure").and_then(|v| v.as_array()) {
+                for (i, p) in points.iter_mut().enumerate() {
+                    if i < pressures.len() {
+                        if let Some(pr) = pressures[i].as_f64() {
+                            p.pressure = pr.clamp(0.0, 1.0) as f32;
+                        }
+                    }
+                }
+            }
             let mut stroke = Stroke::from_points(std::mem::take(&mut points), color, width, brush);
             stroke.tip = tip;
             stroke.opacity = opacity;
+            stroke.taper = if taper { 1.0 } else { 0.0 };
             stroke.erase = args.get("erase").and_then(|v| v.as_bool()).unwrap_or(false);
             if stroke.erase {
                 stroke.color = PAPER;
@@ -494,6 +542,205 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 doc.add_stroke(stroke);
             }
             Ok(json!({ "ok": true, "layer": doc.page.active_layer, "total": doc.page.total_items() }))
+        }
+
+        "draw_hatching" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let x = arg_f(args, "x", 0.0);
+            let y = arg_f(args, "y", 0.0);
+            let w = arg_f(args, "w", 100.0);
+            let h = arg_f(args, "h", 100.0);
+            let angle_deg = arg_f(args, "angle", 45.0);
+            let spacing = arg_f(args, "spacing", 8.0).max(1.0);
+            let width = arg_f(args, "width", 1.0).max(0.25);
+            let color = arg_color(args, "color", INK);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let angle = angle_deg.to_radians();
+            let dir = [angle.cos(), angle.sin()];
+            let perp = [-dir[1], dir[0]];
+            // Project region corners onto the perpendicular axis to find the
+            // range of hatch lines.
+            let corners = [
+                [x, y], [x + w, y], [x, y + h], [x + w, y + h],
+            ];
+            let mut min_p = f32::INFINITY;
+            let mut max_p = f32::NEG_INFINITY;
+            for c in &corners {
+                let p = c[0] * perp[0] + c[1] * perp[1];
+                min_p = min_p.min(p);
+                max_p = max_p.max(p);
+            }
+            let mut ops: Vec<Value> = Vec::new();
+            let mut n_lines = 0;
+            let mut t = min_p;
+            while t <= max_p {
+                // Line start = point on perpendicular axis + offset along dir
+                let start = [t * perp[0] - 1000.0 * dir[0], t * perp[1] - 1000.0 * dir[1]];
+                let end = [t * perp[0] + 1000.0 * dir[0], t * perp[1] + 1000.0 * dir[1]];
+                // Clip to region bounds: keep only the segment inside [x,x+w]x[y,y+h].
+                let mut segs = clip_segment_to_rect(start, end, x, y, x + w, y + h);
+                for (s, e) in segs {
+                    ops.push(json!({
+                        "op": "line_ref",
+                        "from": s,
+                        "to": e,
+                        "color": color,
+                        "width": width,
+                        "brush": "ink",
+                        "taper": false,
+                    }));
+                    n_lines += 1;
+                }
+                t += spacing;
+            }
+
+            let strokes = crate::kernel::compile_value(&json!({"ops": ops}))?;
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": n_lines}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "draw_speed_lines" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let cx = arg_f(args, "cx", 0.0);
+            let cy = arg_f(args, "cy", 0.0);
+            let x = arg_f(args, "x", 0.0);
+            let y = arg_f(args, "y", 0.0);
+            let w = arg_f(args, "w", 100.0);
+            let h = arg_f(args, "h", 100.0);
+            let count = arg_f(args, "count", 12.0).max(1.0) as usize;
+            let width = arg_f(args, "width", 1.0).max(0.25);
+            let color = arg_color(args, "color", INK);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let mut ops: Vec<Value> = Vec::new();
+            for i in 0..count {
+                let a = i as f32 / count as f32 * std::f32::consts::TAU;
+                let dir = [a.cos(), a.sin()];
+                // Cast a ray from centre into the region, find intersection with rect.
+                let mut best_t = f32::INFINITY;
+                // Intersect with each of 4 rect edges.
+                // Left edge x=x0: cx + t*dx = x0 -> t = (x0-cx)/dx
+                for (edge_x0, edge_y0, edge_x1, edge_y1) in [
+                    (x, y, x + w, y),       // top
+                    (x + w, y, x + w, y + h), // right
+                    (x, y + h, x + w, y + h), // bottom
+                    (x, y, x, y + h),       // left
+                ] {
+                    let ex = edge_x1 - edge_x0;
+                    let ey = edge_y1 - edge_y0;
+                    let denom = dir[0] * ey - dir[1] * ex;
+                    if denom.abs() < 1e-6 { continue; }
+                    let t_edge = ((edge_x0 - cx) * ey - (edge_y0 - cy) * ex) / denom;
+                    let u_edge = ((edge_x0 - cx) * dir[1] - (edge_y0 - cy) * dir[0]) / denom;
+                    if t_edge > 0.0 && u_edge >= 0.0 && u_edge <= 1.0 {
+                        best_t = best_t.min(t_edge);
+                    }
+                }
+                if best_t.is_infinite() || best_t <= 0.0 { continue; }
+                let end = [cx + best_t * dir[0], cy + best_t * dir[1]];
+                // Shorten slightly so lines don't touch the centre point exactly.
+                let start = [cx + dir[0] * 4.0, cy + dir[1] * 4.0];
+                ops.push(json!({
+                    "op": "line_ref",
+                    "from": start,
+                    "to": end,
+                    "color": color,
+                    "width": width,
+                    "brush": "ink",
+                    "taper": true,
+                }));
+            }
+
+            let strokes = crate::kernel::compile_value(&json!({"ops": ops}))?;
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": ops.len()}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
+        }
+
+        "draw_bezier" => {
+            let layer_id = match args.get("layer").and_then(|v| v.as_str()) {
+                Some(_) => ensure_layer(doc, args)
+                    .ok_or_else(|| anyhow!("could not resolve target layer"))?,
+                None => doc
+                    .page
+                    .active_layer
+                    .clone()
+                    .unwrap_or_else(|| doc.add_layer(None)),
+            };
+            let p0: [f32; 2] = args.get("p0").and_then(|v| v.as_array())
+                .and_then(|a| Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32]))
+                .ok_or_else(|| anyhow!("draw_bezier needs p0 [x, y]"))?;
+            let p1: [f32; 2] = args.get("p1").and_then(|v| v.as_array())
+                .and_then(|a| Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32]))
+                .ok_or_else(|| anyhow!("draw_bezier needs p1 [x, y]"))?;
+            let p2: [f32; 2] = args.get("p2").and_then(|v| v.as_array())
+                .and_then(|a| Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32]))
+                .ok_or_else(|| anyhow!("draw_bezier needs p2 [x, y]"))?;
+            let p3: [f32; 2] = args.get("p3").and_then(|v| v.as_array())
+                .and_then(|a| Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32]))
+                .ok_or_else(|| anyhow!("draw_bezier needs p3 [x, y]"))?;
+            let width = arg_f(args, "width", 1.0).max(0.25);
+            let color = arg_color(args, "color", INK);
+            let brush = brush_from(args.get("brush").and_then(|v| v.as_str()));
+            let taper = args.get("taper").and_then(|v| v.as_bool()).unwrap_or(true);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let ops = json!({
+                "ops": [{
+                    "op": "bezier",
+                    "p0": p0,
+                    "p1": p1,
+                    "p2": p2,
+                    "p3": p3,
+                    "color": color,
+                    "width": width,
+                    "brush": brush.label(),
+                    "taper": taper
+                }]
+            });
+            let strokes = crate::kernel::compile_value(&ops)?;
+            doc.begin_undo();
+            if let Some(layer) = doc.page.layers.iter_mut().find(|l| l.id == layer_id) {
+                if clear {
+                    layer.strokes.clear();
+                }
+                layer.strokes.extend(strokes);
+                Ok(json!({"ok": true, "layer": layer_id, "strokes": 1}))
+            } else {
+                Err(anyhow!("could not resolve target layer"))
+            }
         }
 
         "draw_composition" => {
@@ -3741,6 +3988,51 @@ fn arg_color(args: &Value, key: &str, default: [f32; 4]) -> [f32; 4] {
         *v = v.clamp(0.0, 1.0);
     }
     out
+}
+
+/// Clip a line segment (p0->p1) to an axis-aligned rectangle [x0,x1]x[y0,y1]
+/// using Liang-Barsky. Returns the visible sub-segment(s) — normally one,
+/// but we return a Vec for symmetry with potential multi-region clipping.
+fn clip_segment_to_rect(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> Vec<([f32; 2], [f32; 2])> {
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    for (p, q) in [
+        (-dx, p0[0] - x0),
+        (dx, x1 - p0[0]),
+        (-dy, p0[1] - y0),
+        (dy, y1 - p0[1]),
+    ] {
+        if p.abs() < 1e-9 {
+            if q < 0.0 {
+                return Vec::new(); // parallel and outside
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                t0 = t0.max(r);
+            } else {
+                t1 = t1.min(r);
+            }
+            if t0 > t1 {
+                return Vec::new();
+            }
+        }
+    }
+    if t0 > t1 {
+        return Vec::new();
+    }
+    let a = [p0[0] + t0 * dx, p0[1] + t0 * dy];
+    let b = [p0[0] + t1 * dx, p0[1] + t1 * dy];
+    vec![(a, b)]
 }
 
 fn parse_points(value: Option<&Value>) -> Result<Vec<Point>> {

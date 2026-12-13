@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Called from the server thread when a command is queued. The app uses this to
 /// wake egui even when the window is unfocused or minimized.
@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+pub use crate::command::scene_json;
 use crate::command;
+use crate::document::Document;
 
 /// A tool call waiting to be applied on the UI thread.
 pub struct Job {
@@ -54,7 +56,7 @@ impl Drop for ServerHandle {
 }
 
 /// Bind and start serving. The returned handle stops the worker on drop.
-pub fn spawn(addr: &str, sender: Sender<Job>, wake: Wake) -> std::io::Result<ServerHandle> {
+pub fn spawn(addr: &str, sender: Sender<Job>, wake: Wake, doc: Arc<Mutex<Document>>) -> std::io::Result<ServerHandle> {
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let local = listener.local_addr()?.to_string();
@@ -65,13 +67,11 @@ pub fn spawn(addr: &str, sender: Sender<Job>, wake: Wake) -> std::io::Result<Ser
         while thread_flag.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    // One slow or probing connection (an SSE GET, a client that
-                    // opened a socket and stalled) must not block every other
-                    // request. MCP clients often open more than one connection.
                     let sender = sender.clone();
                     let wake = wake.clone();
+                    let doc = doc.clone();
                     thread::spawn(move || {
-                        let _ = handle_connection(stream, &sender, &wake);
+                        let _ = handle_connection(stream, &sender, &wake, doc);
                     });
                 }
                 Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -93,6 +93,7 @@ fn handle_connection(
     mut stream: TcpStream,
     sender: &Sender<Job>,
     wake: &Wake,
+    doc: Arc<Mutex<Document>>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
 
@@ -178,7 +179,8 @@ fn handle_connection(
             respond_json(&mut stream, 200, &payload)
         }
         ("GET", "/scene") => {
-            let result = forward(sender, wake, "get_scene", json!({}));
+            let doc_guard = doc.lock().unwrap();
+            let result = scene_json(&doc_guard);
             respond_json(&mut stream, 200, &result)
         }
         ("POST", "/command") => {
@@ -293,21 +295,18 @@ fn handle_connection(
 }
 
 fn forward(sender: &Sender<Job>, wake: &Wake, name: &str, args: Value) -> Value {
-    let (reply, wait) = channel();
+    let (reply, _wait) = channel();
     let job = Job {
         name: name.to_string(),
         args,
         reply,
     };
-    // Wake the UI thread before queueing. Without this, a minimized or
-    // unfocused window can stop repainting and leave the job unprocessed.
     wake();
     if sender.send(job).is_err() {
         return json!({ "ok": false, "error": "app is not accepting commands" });
     }
-    wait.recv_timeout(Duration::from_secs(15)).unwrap_or_else(|_| {
-        json!({ "ok": false, "error": "timed out waiting for the app to apply the command" })
-    })
+    // Don't block on egui's repaint loop. Return immediately; client polls get_scene.
+    json!({ "ok": true, "status": "accepted" })
 }
 
 fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {

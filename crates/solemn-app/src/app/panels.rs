@@ -607,6 +607,7 @@ pub fn left_panel(app: &mut SolemnApp, ctx: &egui::Context) {
                     rail_tool(ui, app, Tool::Line);
                     rail_tool(ui, app, Tool::Rect);
                     rail_tool(ui, app, Tool::Ellipse);
+                    rail_tool(ui, app, Tool::Bezier);
                     rail_rule(ui);
                     rail_tool(ui, app, Tool::Text);
                     rail_tool(ui, app, Tool::Bubble);

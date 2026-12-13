@@ -332,6 +332,7 @@ impl SolemnApp {
                         Tool::Line => ShapeKind::Line,
                         Tool::Rect => ShapeKind::Rect,
                         Tool::Ellipse => ShapeKind::Ellipse,
+                        Tool::Bezier => ShapeKind::Bezier,
                         _ => ShapeKind::Line,
                     };
                     let mut preview = ShapeItem::new(
@@ -344,6 +345,10 @@ impl SolemnApp {
                         color_to_array(self.color),
                         self.brush_preset.base_width,
                     );
+                    if matches!(kind, ShapeKind::Bezier) {
+                        preview.bezier_p1 = [self.bezier_p1.x, self.bezier_p1.y];
+                        preview.bezier_p2 = [self.bezier_p2.x, self.bezier_p2.y];
+                    }
                     preview.color[3] = self.opacity;
                     render_shape(&painter, &preview, origin, zoom, 1.0);
                 }
@@ -834,10 +839,12 @@ impl SolemnApp {
                         self.current_stroke = Some(stroke);
                         self.drag = DragState::Stroke;
                     }
-                    Tool::Line | Tool::Rect | Tool::Ellipse => {
+                    Tool::Line | Tool::Rect | Tool::Ellipse | Tool::Bezier => {
                         self.doc.begin_undo();
                         self.shape_start = Some(page);
                         self.shape_end = page;
+                        self.bezier_p1 = page;
+                        self.bezier_p2 = page;
                         self.drag = DragState::Shape;
                     }
                     Tool::Select | Tool::Move => {
@@ -927,6 +934,17 @@ impl SolemnApp {
                     }
                     DragState::Shape => {
                         self.shape_end = page;
+                        if let Some(start) = self.shape_start {
+                            let d = page - start;
+                            let len = d.length().max(1.0);
+                            let dir = d / len;
+                            let perp = egui::vec2(-dir.y, dir.x);
+                            // Control points at 1/3 and 2/3 along the line,
+                            // offset perpendicular to create a natural curve.
+                            let offset = perp * (len * 0.3);
+                            self.bezier_p1 = start + dir * (len * 0.33) + offset * 0.5;
+                            self.bezier_p2 = page - dir * (len * 0.33) + offset * 0.5;
+                        }
                     }
                     DragState::Move => {
                         let dx = page.x - self.last_page.x;
@@ -983,6 +1001,7 @@ impl SolemnApp {
                                 Tool::Line => ShapeKind::Line,
                                 Tool::Rect => ShapeKind::Rect,
                                 Tool::Ellipse => ShapeKind::Ellipse,
+                                Tool::Bezier => ShapeKind::Bezier,
                                 _ => ShapeKind::Line,
                             };
                             let id = self.doc.page.next_id("shape");
@@ -998,6 +1017,10 @@ impl SolemnApp {
                                 color,
                                 self.brush_preset.base_width,
                             );
+                            if matches!(kind, ShapeKind::Bezier) {
+                                shape.bezier_p1 = [self.bezier_p1.x, self.bezier_p1.y];
+                                shape.bezier_p2 = [self.bezier_p2.x, self.bezier_p2.y];
+                            }
                             shape.filled = false;
                             self.doc.page.push_shape(shape);
                             self.status = format!("{} DRAWN", kind.label());
@@ -1382,6 +1405,27 @@ fn render_shape(
                     let b = to_screen(origin, zoom, shape.vertices[(i+1)%n][0], shape.vertices[(i+1)%n][1]);
                     painter.line_segment([a, b], stroke);
                 }
+            }
+        }
+        ShapeKind::Bezier => {
+            // Sample cubic Bezier at 32 points and draw as line segments.
+            let n_samples = 32;
+            let mut prev: Option<Pos2> = None;
+            for i in 0..=n_samples {
+                let t = i as f32 / n_samples as f32;
+                // Cubic Bezier: B(t) = (1-t)^3*P0 + 3(1-t)^2*t*P1 + 3(1-t)*t^2*P2 + t^3*P3
+                let u = 1.0 - t;
+                let u2 = u * u;
+                let u3 = u2 * u;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let x = u3 * shape.x1 + 3.0 * u2 * t * shape.bezier_p1[0] + 3.0 * u * t2 * shape.bezier_p2[0] + t3 * shape.x2;
+                let y = u3 * shape.y1 + 3.0 * u2 * t * shape.bezier_p1[1] + 3.0 * u * t2 * shape.bezier_p2[1] + t3 * shape.y2;
+                let p = to_screen(origin, zoom, x, y);
+                if let Some(a) = prev {
+                    painter.line_segment([a, p], stroke);
+                }
+                prev = Some(p);
             }
         }
     }

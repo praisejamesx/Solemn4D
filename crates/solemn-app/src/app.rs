@@ -5,6 +5,7 @@ mod panels;
 mod terminal;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Rounding, Stroke, Vec2};
@@ -35,6 +36,7 @@ pub enum Tool {
     Line,
     Rect,
     Ellipse,
+    Bezier,
     Text,
     Bubble,
     PanelCutter,
@@ -46,7 +48,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 16] = [
+    pub const ALL: [Tool; 17] = [
         Tool::Select,
         Tool::Hand,
         Tool::Move,
@@ -55,6 +57,7 @@ impl Tool {
         Tool::Line,
         Tool::Rect,
         Tool::Ellipse,
+        Tool::Bezier,
         Tool::Text,
         Tool::Bubble,
         Tool::PanelCutter,
@@ -75,6 +78,7 @@ impl Tool {
             Tool::Line => "Line",
             Tool::Rect => "Rect",
             Tool::Ellipse => "Ellipse",
+            Tool::Bezier => "Bezier",
             Tool::Text => "Text",
             Tool::Bubble => "Bubble",
             Tool::PanelCutter => "Panel",
@@ -96,6 +100,7 @@ impl Tool {
             Tool::Line => "L",
             Tool::Rect => "R",
             Tool::Ellipse => "O",
+            Tool::Bezier => "Z",
             Tool::Text => "T",
             Tool::Bubble => "Q",
             Tool::PanelCutter => "C",
@@ -118,6 +123,7 @@ impl Tool {
             Tool::Line => Icon::Line,
             Tool::Rect => Icon::Rect,
             Tool::Ellipse => Icon::Ellipse,
+            Tool::Bezier => Icon::Pen,
             Tool::Text => Icon::Text,
             Tool::Bubble => Icon::Bubble,
             Tool::PanelCutter => Icon::Panel,
@@ -166,6 +172,7 @@ pub const DEMO_KERNEL_SCRIPT: &str = solemn_engine::kernel::compiler::DEMO_SCRIP
 
 pub struct SolemnApp {
     pub doc: Document,
+    pub doc_server: Arc<Mutex<Document>>,
     pub library: AssetLibrary,
     pub tool: Tool,
     pub color: Color32,
@@ -197,6 +204,8 @@ pub struct SolemnApp {
     pub lazy_brush: LazyBrush,
     pub shape_start: Option<Pos2>,
     pub shape_end: Pos2,
+    pub bezier_p1: Pos2,
+    pub bezier_p2: Pos2,
     pub last_page: Pos2,
     pub last_paint_pos: Option<Pos2>,
     pub resize_orig: Option<Rect>,
@@ -318,9 +327,11 @@ impl SolemnApp {
         doc.library = library.clone();
         let demo_page_size = (doc.page.width, doc.page.height);
         let (job_tx, job_rx) = channel();
+        let doc_server = Arc::new(Mutex::new(doc.clone()));
 
         let mut app = Self {
             doc,
+            doc_server,
             library,
             tool: Tool::Pen,
             color: theme::INK,
@@ -357,6 +368,8 @@ impl SolemnApp {
             lazy_brush: LazyBrush::new(LazyBrushConfig::default()),
             shape_start: None,
             shape_end: Pos2::ZERO,
+            bezier_p1: Pos2::ZERO,
+            bezier_p2: Pos2::ZERO,
             last_page: Pos2::ZERO,
             last_paint_pos: None,
             resize_orig: None,
@@ -421,7 +434,7 @@ impl SolemnApp {
             let addr = format!("127.0.0.1:{port}");
             let ctx = self.ctx.clone();
             let wake: server::Wake = std::sync::Arc::new(move || ctx.request_repaint());
-            match server::spawn(&addr, self.job_tx.clone(), wake) {
+            match server::spawn(&addr, self.job_tx.clone(), wake, self.doc_server.clone()) {
                 Ok(handle) => {
                     self.server_url = handle.url();
                     self.server_port = port;
@@ -471,6 +484,8 @@ impl SolemnApp {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             }
         }
+        // Sync to server document so MCP readers don't block on egui frames.
+        *self.doc_server.lock().unwrap() = self.doc.clone();
     }
 
     pub fn push_log(&mut self, line: String) {
@@ -992,6 +1007,39 @@ impl SolemnApp {
         ui.horizontal(|ui| {
             ui.label(micro_text("FLOW"));
             ui.add(egui::Slider::new(&mut self.opacity, 0.05..=1.0).show_value(true));
+        });
+        ui.horizontal(|ui| {
+            ui.label(micro_text("PRESSURE"));
+            ui.add(
+                egui::Slider::new(&mut self.brush_preset.pressure_sensitivity, 0.0..=1.0)
+                    .show_value(true)
+                    .fixed_decimals(1),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(micro_text("MIN WIDTH"));
+            ui.add(
+                egui::Slider::new(&mut self.brush_preset.min_width_factor, 0.0..=1.0)
+                    .show_value(true)
+                    .fixed_decimals(1),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(micro_text("STABILIZE"));
+            ui.add(
+                egui::Slider::new(&mut self.brush_preset.stabilizer_radius, 0.0..=30.0)
+                    .show_value(true)
+                    .fixed_decimals(1),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(micro_text("CURVE"));
+            ui.label(match self.brush_preset.curve {
+                solemn_engine::smooth::PressureCurve::Linear => "LINEAR",
+                solemn_engine::smooth::PressureCurve::Squared => "SQUARED",
+                solemn_engine::smooth::PressureCurve::Cubed => "CUBED",
+                solemn_engine::smooth::PressureCurve::Log => "LOG",
+            });
         });
 
         ui.add_space(6.0);

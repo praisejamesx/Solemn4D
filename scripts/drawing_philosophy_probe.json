@@ -1,0 +1,63 @@
+{
+  "page": { "width": 1080, "height": 720, "background": [0.996, 0.988, 0.972, 1] },
+  "commands": [
+    { "tool": "add_layer", "params": { "name": "CONSTRUCTION" } },
+    { "tool": "add_layer", "params": { "name": "INK" } },
+    { "tool": "add_layer", "params": { "name": "EFFECTS" } },
+
+    // ── CONSTRUCTION (light, thin, desaturated — underdrawing) ──
+    { "tool": "construction_head", "params": { "cx": 400, "cy": 320, "scale": 100, "layer": "CONSTRUCTION", "color": [0.78, 0.81, 0.85, 1], "width": 0.6 } },
+
+    // ── FINISH — head shape with variable line weight ──
+    { "tool": "head_shape", "params": { "head": "hc", "layer": "INK", "color": [0.06, 0.08, 0.11, 1], "width": 1.8 } },
+    { "tool": "face_eyes", "params": { "head": "hc", "emotion": "neutral", "layer": "INK", "color": [0.06, 0.08, 0.11, 1], "width": 1.6 } },
+    { "tool": "face_brows", "params": { "head": "hc", "emotion": "neutral", "layer": "INK", "color": [0.06, 0.08, 0.11, 1], "width": 1.5 } },
+
+    // ── Variable line weight: tapered freehand stroke ──
+    { "tool": "draw_stroke", "params": {
+      "points": [[420, 500], [440, 520], [460, 500], [480, 530], [500, 510], [520, 540], [540, 520]],
+      "pressure": [0.2, 0.5, 0.8, 1.0, 0.7, 0.4, 0.2],
+      "width": 4.0,
+      "taper": true,
+      "brush": "ink",
+      "layer": "INK"
+    }},
+
+    // ── Hatching: shadow under chin ──
+    { "tool": "draw_hatching", "params": {
+      "x": 360, "y": 380, "w": 80, "h": 40,
+      "angle": 45, "spacing": 6, "width": 1.0,
+      "color": [0.06, 0.08, 0.11, 0.8],
+      "layer": "INK"
+    }},
+    // ── Cross-hatch overlay ──
+    { "tool": "draw_hatching", "params": {
+      "x": 360, "y": 380, "w": 80, "h": 40,
+      "angle": 135, "spacing": 8, "width": 0.8,
+      "color": [0.06, 0.08, 0.11, 0.5],
+      "layer": "INK"
+    }},
+
+    // ── Speed lines: impact behind head ──
+    { "tool": "draw_speed_lines", "params": {
+      "cx": 400, "cy": 200,
+      "x": 280, "y": 120, "w": 240, "h": 160,
+      "count": 16, "width": 1.2,
+      "color": [0.06, 0.08, 0.11, 0.6],
+      "layer": "EFFECTS"
+    }},
+
+    // ── Another figure at different scale, same tools ──
+    { "tool": "construction_head", "params": { "cx": 750, "cy": 340, "scale": 80, "layer": "CONSTRUCTION", "color": [0.78, 0.81, 0.85, 1], "width": 0.5 } },
+    { "tool": "head_shape", "params": { "head": "hc", "layer": "INK", "color": [0.06, 0.08, 0.11, 1], "width": 1.4 } },
+    { "tool": "face_expression", "params": { "head": "hc", "emotion": "surprised", "layer": "INK", "color": [0.06, 0.08, 0.11, 1], "width": 1.3 } },
+    { "tool": "hair", "params": { "head": "hc", "style": "spiky", "layer": "INK", "color": [0.82, 0.84, 0.88, 1], "width": 1.3 } },
+    { "tool": "draw_speed_lines", "params": {
+      "cx": 750, "cy": 240,
+      "x": 660, "y": 160, "w": 180, "h": 140,
+      "count": 12, "width": 1.0,
+      "color": [0.06, 0.08, 0.11, 0.5],
+      "layer": "EFFECTS"
+    }}
+  ]
+}

@@ -64,6 +64,26 @@ pub fn render_page(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
                         );
                     }
                 }
+                ShapeKind::Bezier => {
+                    let n_samples = 32;
+                    let mut prev: Option<[f32; 2]> = None;
+                    for i in 0..=n_samples {
+                        let t = i as f32 / n_samples as f32;
+                        let u = 1.0 - t;
+                        let u2 = u * u;
+                        let u3 = u2 * u;
+                        let t2 = t * t;
+                        let t3 = t2 * t;
+                        let px = u3 * shape.x1 + 3.0 * u2 * t * shape.bezier_p1[0] + 3.0 * u * t2 * shape.bezier_p2[0] + t3 * shape.x2;
+                        let py = u3 * shape.y1 + 3.0 * u2 * t * shape.bezier_p1[1] + 3.0 * u * t2 * shape.bezier_p2[1] + t3 * shape.y2;
+                        let p = [px, py];
+                        if let Some(pa) = prev {
+                            draw_line(&mut img, page, pa[0], pa[1], p[0], p[1],
+                                scale, shape.color, shape.width, a, layer.blend_mode);
+                        }
+                        prev = Some(p);
+                    }
+                }
             }
         }
         for text in &layer.texts {

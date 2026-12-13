@@ -4,6 +4,8 @@
 //! renders it, the in-app server exposes it to MCP agents, and future crates
 //! can drive it from a CLI or WASM.
 
+#![recursion_limit = "512"]
+
 pub mod asset;
 pub mod canvas;
 pub mod character;

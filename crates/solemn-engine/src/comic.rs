@@ -95,6 +95,7 @@ pub enum ShapeKind {
     Rect,
     Ellipse,
     Polygon,
+    Bezier,
 }
 
 impl ShapeKind {
@@ -104,6 +105,7 @@ impl ShapeKind {
             ShapeKind::Rect => "RECT",
             ShapeKind::Ellipse => "ELLIPSE",
             ShapeKind::Polygon => "POLYGON",
+            ShapeKind::Bezier => "BEZIER",
         }
     }
 }
@@ -125,6 +127,11 @@ pub struct ShapeItem {
     /// Polygon vertices in page units (used when kind == Polygon).
     #[serde(default)]
     pub vertices: Vec<[f32; 2]>,
+    /// Bezier control points p1 and p2 (used when kind == Bezier).
+    #[serde(default)]
+    pub bezier_p1: [f32; 2],
+    #[serde(default)]
+    pub bezier_p2: [f32; 2],
 }
 
 impl ShapeItem {
@@ -152,6 +159,8 @@ impl ShapeItem {
             visible: true,
             locked: false,
             vertices: Vec::new(),
+            bezier_p1: [0.0, 0.0],
+            bezier_p2: [0.0, 0.0],
         }
     }
 
@@ -988,6 +997,27 @@ impl Page {
                                 shape.width.max(0.25),
                             ));
                         }
+                    }
+                    ShapeKind::Bezier => {
+                        // Sample cubic Bezier at 32 points and render as polyline for SVG.
+                        let n_samples = 32;
+                        let mut pts: Vec<String> = Vec::new();
+                        for i in 0..=n_samples {
+                            let t = i as f32 / n_samples as f32;
+                            let u = 1.0 - t;
+                            let u2 = u * u;
+                            let u3 = u2 * u;
+                            let t2 = t * t;
+                            let t3 = t2 * t;
+                            let px = u3 * shape.x1 + 3.0 * u2 * t * shape.bezier_p1[0] + 3.0 * u * t2 * shape.bezier_p2[0] + t3 * shape.x2;
+                            let py = u3 * shape.y1 + 3.0 * u2 * t * shape.bezier_p1[1] + 3.0 * u * t2 * shape.bezier_p2[1] + t3 * shape.y2;
+                            pts.push(format!("{:.2},{:.2}", px, py));
+                        }
+                        svg.push_str(&format!(
+                            "<polyline points=\"{points}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
+                            points = pts.join(" "),
+                            sw = shape.width.max(0.25),
+                        ));
                     }
                 }
             }
