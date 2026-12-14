@@ -10,9 +10,10 @@ use serde_json::{json, Value};
 use crate::character::{CharacterColorRole, CharacterModel, CharacterPose, PoseStroke, ViewType};
 use crate::comic::{
     BlendMode, BubbleShape, EffectLines, Panel, PerspectiveKind, PerspectiveRuler, ShapeItem,
-    ShapeKind, Screentone, TextItem, Transform, INK, PAPER, RED,
+    RasterImage, ShapeKind, Screentone, TextItem, Transform, INK, PAPER, RED,
 };
 use crate::document::{AgentStroke, Document};
+use crate::form::{CameraRig, CharacterDna, FigureSpec, LightRig, PoseTargets, Proportions, Style, V3};
 use crate::font::FontContext;
 use crate::render_png::render_page_aa;
 use crate::stroke::{BrushTip, BrushType, Point, Stroke};
@@ -148,6 +149,50 @@ pub fn tool_definitions() -> Value {
             "pose": {"type": "string", "default": "stand"},
             "color": {"type": "array"}, "width": {"type": "number", "default": 1.0},
             "layer": {"type": "string"}, "clear": {"type": "boolean"}
+        })),
+        tool("render_parametric_figure", "Render a shaded camera-projected figure from pose targets, proportions, lighting, and style values into a raster layer. Pose vectors use world units; limb joints are solved by IK.", json!({
+            "layer": {"type": "string", "default": "FIGURE"},
+            "hair_length": {"type": "number", "default": 1.0, "minimum": 0.4, "maximum": 1.8},
+            "proportions": {"type": "object", "properties": {
+                "height": {"type": "number", "default": 7.6},
+                "head_units": {"type": "number", "default": 7.0},
+                "shoulder_x": {"type": "number", "default": 0.0},
+                "hip_x": {"type": "number", "default": 0.0}
+            }},
+            "pose": {"type": "object", "description": "World-space [x,y,z] targets in head-height units", "properties": {
+                "pelvis": {"type": "array", "items": {"type": "number"}},
+                "hand_r": {"type": "array", "items": {"type": "number"}},
+                "hand_l": {"type": "array", "items": {"type": "number"}},
+                "foot_r": {"type": "array", "items": {"type": "number"}},
+                "foot_l": {"type": "array", "items": {"type": "number"}},
+                "spine_lean": {"type": "array", "items": {"type": "number"}},
+                "pole_arm_r": {"type": "array", "items": {"type": "number"}},
+                "pole_arm_l": {"type": "array", "items": {"type": "number"}},
+                "pole_leg": {"type": "array", "items": {"type": "number"}},
+                "head_shift": {"type": "array", "items": {"type": "number"}}
+            }},
+            "camera": {"type": "object", "properties": {
+                "eye": {"type": "array", "items": {"type": "number"}},
+                "target": {"type": "array", "items": {"type": "number"}},
+                "focal": {"type": "number", "default": 1500.0},
+                "margin": {"type": "number", "default": 0.06}
+            }},
+            "light": {"type": "object", "properties": {
+                "direction": {"type": "array", "items": {"type": "number"}},
+                "shadow_frac": {"type": "number", "default": 0.46},
+                "core_frac": {"type": "number", "default": 0.18}
+            }},
+            "style": {"type": "object", "description": "Palette and three-value ramps; RGB values in 0..1", "properties": {
+                "paper": {"type": "array", "items": {"type": "number"}},
+                "ink": {"type": "array", "items": {"type": "number"}},
+                "suit_base": {"type": "array", "items": {"type": "number"}},
+                "suit_shadow": {"type": "array", "items": {"type": "number"}},
+                "suit_core": {"type": "array", "items": {"type": "number"}},
+                "skin_base": {"type": "array", "items": {"type": "number"}},
+                "hair_base": {"type": "array", "items": {"type": "number"}},
+                "accent_base": {"type": "array", "items": {"type": "number"}},
+                "weight": {"type": "number", "default": 1.0}
+            }}
         })),
         tool("costume_torso", "Dress the figure torso in clothing (shirt, jacket, dress, armor) locked to figure_skeleton / figure_torso anchors. Parametric, no hardcoded pixels.", json!({
             "style": {"type": "string", "enum": ["shirt", "jacket", "dress", "armor"], "default": "shirt"},
@@ -1738,6 +1783,81 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             } else {
                 Err(anyhow!("could not resolve target layer"))
             }
+        }
+
+        "render_parametric_figure" => {
+            let empty = Value::Null;
+            let proportions = args.get("proportions").unwrap_or(&empty);
+            let pose = args.get("pose").unwrap_or(&empty);
+            let camera = args.get("camera").unwrap_or(&empty);
+            let light = args.get("light").unwrap_or(&empty);
+            let style = args.get("style").unwrap_or(&empty);
+
+            let mut spec = FigureSpec::hero();
+            spec.dna.hair_len = arg_f(args, "hair_length", spec.dna.hair_len).clamp(0.4, 1.8);
+            spec.dna.proportions = Proportions {
+                height: arg_f(proportions, "height", spec.dna.proportions.height).max(1.0),
+                head_units: arg_f(proportions, "head_units", spec.dna.proportions.head_units).clamp(4.0, 10.0),
+                shoulder_x: arg_f(proportions, "shoulder_x", spec.dna.proportions.shoulder_x).max(0.0),
+                hip_x: arg_f(proportions, "hip_x", spec.dna.proportions.hip_x).max(0.0),
+            };
+
+            spec.pose.pelvis = arg_v3(pose, "pelvis", spec.pose.pelvis);
+            spec.pose.hand_r = arg_v3(pose, "hand_r", spec.pose.hand_r);
+            spec.pose.hand_l = arg_v3(pose, "hand_l", spec.pose.hand_l);
+            spec.pose.foot_r = arg_v3(pose, "foot_r", spec.pose.foot_r);
+            spec.pose.foot_l = arg_v3(pose, "foot_l", spec.pose.foot_l);
+            spec.pose.spine_lean = arg_v3(pose, "spine_lean", spec.pose.spine_lean);
+            spec.pose.pole_arm_r = arg_v3(pose, "pole_arm_r", spec.pose.pole_arm_r);
+            spec.pose.pole_arm_l = arg_v3(pose, "pole_arm_l", spec.pose.pole_arm_l);
+            spec.pose.pole_leg = arg_v3(pose, "pole_leg", spec.pose.pole_leg);
+            spec.pose.head_shift = arg_v3(pose, "head_shift", spec.pose.head_shift);
+
+            spec.camera.eye = arg_v3(camera, "eye", spec.camera.eye);
+            spec.camera.target = arg_v3(camera, "target", spec.camera.target);
+            spec.camera.focal = arg_f(camera, "focal", spec.camera.focal).clamp(300.0, 4000.0);
+            spec.camera.margin = arg_f(camera, "margin", spec.camera.margin).clamp(0.02, 0.25);
+
+            spec.light.dir = arg_v2(light, "direction", spec.light.dir);
+            spec.light.shadow_frac = arg_f(light, "shadow_frac", spec.light.shadow_frac).clamp(0.1, 0.8);
+            spec.light.core_frac = arg_f(light, "core_frac", spec.light.core_frac).clamp(0.0, 0.6);
+
+            spec.style.paper = arg_rgb(style, "paper", spec.style.paper);
+            spec.style.ink = arg_rgb(style, "ink", spec.style.ink);
+            spec.style.weight = arg_f(style, "weight", spec.style.weight).clamp(0.5, 2.5);
+            spec.style.suit.base = arg_rgb(style, "suit_base", spec.style.suit.base);
+            spec.style.suit.mid = arg_rgb(style, "suit_shadow", spec.style.suit.mid);
+            spec.style.suit.core = arg_rgb(style, "suit_core", spec.style.suit.core);
+            spec.style.skin.base = arg_rgb(style, "skin_base", spec.style.skin.base);
+            spec.style.hair.base = arg_rgb(style, "hair_base", spec.style.hair.base);
+            spec.style.accent.base = arg_rgb(style, "accent_base", spec.style.accent.base);
+
+            let width = doc.page.width.round().clamp(128.0, 2400.0) as u32;
+            let height = doc.page.height.round().clamp(128.0, 2400.0) as u32;
+            let rendered = crate::form::render_figure(&spec, width, height);
+            let layer_name = arg_str(args, "layer", "FIGURE");
+            let layer_args = json!({"layer": layer_name});
+            let layer_id = ensure_layer(doc, &layer_args)
+                .ok_or_else(|| anyhow!("could not resolve raster layer"))?;
+            doc.begin_undo();
+            let layer = doc.page.layers.iter_mut().find(|layer| layer.id == layer_id)
+                .ok_or_else(|| anyhow!("raster layer {layer_id} not found"))?;
+            layer.raster = Some(RasterImage {
+                width: rendered.width(),
+                height: rendered.height(),
+                pixels: rendered.into_raw(),
+            });
+            layer.raster_version = layer.raster_version.wrapping_add(1);
+
+            Ok(json!({
+                "ok": true,
+                "layer": layer_id,
+                "size": [width, height],
+                "head_units": spec.dna.proportions.head_units,
+                "camera_focal": spec.camera.focal,
+                "lighting_direction": spec.light.dir,
+                "render": "supersampled 2x, shaded form with weighted ink"
+            }))
         }
 
         "figure_torso" => {
@@ -4339,6 +4459,39 @@ mod scene_description_tests {
         assert_eq!(doc.characters[0].palette.hair, pink);
         assert_eq!(doc.page.layers[0].strokes[0].color, pink);
     }
+
+    #[test]
+    fn parametric_figure_tool_renders_to_a_full_page_raster_layer() {
+        let mut doc = Document::new("FORM TEST");
+        let result = apply(
+            &mut doc,
+            "render_parametric_figure",
+            &json!({
+                "layer": "FORM TEST",
+                "pose": {
+                    "pelvis": [0.0, 3.8, 0.0],
+                    "hand_r": [2.2, 6.8, -1.7],
+                    "hand_l": [-1.4, 4.1, 0.4],
+                    "foot_r": [0.8, 0.4, -1.2],
+                    "foot_l": [-1.0, 0.3, 0.9]
+                },
+                "proportions": {"head_units": 7.4},
+                "style": {
+                    "suit_base": [0.08, 0.22, 0.42],
+                    "accent_base": [0.95, 0.58, 0.16],
+                    "hair_base": [0.72, 0.79, 0.84]
+                }
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["size"], json!([1080, 720]));
+        let layer = doc.page.layers.iter().find(|layer| layer.name == "FORM TEST").unwrap();
+        let raster = layer.raster.as_ref().unwrap();
+        assert_eq!((raster.width, raster.height), (1080, 720));
+        assert_eq!(raster.pixels.len(), 1080 * 720 * 4);
+        assert!(layer.raster_version > 0);
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -4445,6 +4598,38 @@ fn arg_f(args: &Value, key: &str, default: f32) -> f32 {
         .and_then(|v| v.as_f64())
         .map(|v| v as f32)
         .unwrap_or(default)
+}
+
+fn arg_v3(args: &Value, key: &str, default: V3) -> V3 {
+    let Some(values) = args.get(key).and_then(Value::as_array) else {
+        return default;
+    };
+    if values.len() < 3 {
+        return default;
+    }
+    V3::new(
+        values[0].as_f64().map(|value| value as f32).unwrap_or(default.x),
+        values[1].as_f64().map(|value| value as f32).unwrap_or(default.y),
+        values[2].as_f64().map(|value| value as f32).unwrap_or(default.z),
+    )
+}
+
+fn arg_v2(args: &Value, key: &str, default: [f32; 2]) -> [f32; 2] {
+    let Some(values) = args.get(key).and_then(Value::as_array) else {
+        return default;
+    };
+    if values.len() < 2 {
+        return default;
+    }
+    [
+        values[0].as_f64().map(|value| value as f32).unwrap_or(default[0]),
+        values[1].as_f64().map(|value| value as f32).unwrap_or(default[1]),
+    ]
+}
+
+fn arg_rgb(args: &Value, key: &str, default: [f32; 3]) -> [f32; 3] {
+    let color = arg_color(args, key, [default[0], default[1], default[2], 1.0]);
+    [color[0], color[1], color[2]]
 }
 
 fn arg_str(args: &Value, key: &str, default: &str) -> String {
