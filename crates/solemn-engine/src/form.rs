@@ -198,6 +198,8 @@ impl Proportions {
 #[derive(Clone)]
 pub struct PoseTargets {
     pub pelvis: V3,
+    /// Sagittal rotation of the torso around the pelvis, in radians.
+    pub torso_pitch: f32,
     pub hand_r: V3,
     pub hand_l: V3,
     pub foot_r: V3,
@@ -213,6 +215,7 @@ impl PoseTargets {
     pub fn hero() -> Self {
         Self {
             pelvis: V3::new(0.0, 3.57, 0.08),
+            torso_pitch: 0.0,
             hand_r: V3::new(1.58, 7.12, -0.26),
             hand_l: V3::new(-1.20, 3.55, 0.12),
             foot_r: V3::new(0.95, 0.35, -0.85),
@@ -386,20 +389,16 @@ impl Pose {
     fn solve(p: &Proportions, t: &PoseTargets) -> Pose {
         let d = p.head_d();
         let pelvis = t.pelvis;
-        // Spine: chest rises from the pelvis with lean.
-        let chest = V3::new(
-            pelvis.x + t.spine_lean.x,
-            p.y(0.66),
-            pelvis.z + t.spine_lean.z,
-        );
-        let neck = V3::new(chest.x, p.y(0.80), chest.z);
-        let head = V3::new(neck.x + t.head_shift.x, p.y(0.90) + t.head_shift.y, neck.z + t.head_shift.z);
-        let sh_y = p.y(0.770);
-        let sh_r = V3::new(chest.x + p.shoulder_half(), sh_y, chest.z + 0.02);
-        let sh_l = V3::new(chest.x - p.shoulder_half(), sh_y, chest.z + 0.02);
-        let hip_y = p.y(0.455);
-        let hip_r = V3::new(pelvis.x + p.hip_half(), hip_y, pelvis.z);
-        let hip_l = V3::new(pelvis.x - p.hip_half(), hip_y, pelvis.z);
+        // Rotate the torso's canonical landmarks around the pelvis, then apply
+        // the independent translation used for reaching/leaning poses.
+        let chest = torso_point(p, t, 0.0, 0.66, 0.0);
+        let neck = torso_point(p, t, 0.0, 0.80, 0.0);
+        let head = torso_point(p, t, 0.0, 0.90, 0.0)
+            .add(V3::new(t.head_shift.x, t.head_shift.y, t.head_shift.z));
+        let sh_r = torso_point(p, t, p.shoulder_half(), 0.77, 0.02);
+        let sh_l = torso_point(p, t, -p.shoulder_half(), 0.77, 0.02);
+        let hip_r = torso_point(p, t, p.hip_half(), 0.455, 0.0);
+        let hip_l = torso_point(p, t, -p.hip_half(), 0.455, 0.0);
 
         let upper = 1.45 * d;
         let fore = 1.35 * d;
@@ -425,6 +424,16 @@ impl Pose {
             knee_r, ankle_r, toe_r, knee_l, ankle_l, toe_l,
         }
     }
+}
+
+fn torso_point(p: &Proportions, t: &PoseTargets, x: f32, height_fraction: f32, z: f32) -> V3 {
+    let local_y = p.y(height_fraction) - p.y(0.455);
+    let (sin_pitch, cos_pitch) = t.torso_pitch.sin_cos();
+    V3::new(
+        t.pelvis.x + t.spine_lean.x + x * cos_pitch + local_y * sin_pitch,
+        t.pelvis.y + t.spine_lean.y - x * sin_pitch + local_y * cos_pitch,
+        t.pelvis.z + t.spine_lean.z + z,
+    )
 }
 
 // ── Materials ────────────────────────────────────────────────────────────
@@ -485,47 +494,65 @@ fn stroke_closed(img: &mut RgbaImage, poly: &[P2], w: f32, col: [f32; 3]) {
     stroke_uniform(img, &pts, w, col);
 }
 
-/// Fill a polygon with parallel hatching clipped to its boundary — the
-/// pen-and-ink form shadow. Scanlines are taken in a rotated frame so any
-/// hatch angle is cheap.
-fn hatch_polygon(img: &mut RgbaImage, poly: &[P2], angle: f32, spacing: f32, w: f32, col: [f32; 3]) {
+/// Fill a polygon with hatched lines clipped to its boundary.
+/// `spacing` controls line density (smaller = darker).
+/// `angle` is in radians. `count` repeats the pass with rotated angle for cross-hatch.
+/// `w_min`/`w_max` control line width taper (wider at segment centers).
+fn hatch_polygon(img: &mut RgbaImage, poly: &[P2], angle: f32, spacing: f32, w_min: f32, w_max: f32, col: [f32; 3], count: usize) {
     if poly.len() < 3 || spacing <= 0.5 {
         return;
     }
-    let (s, c) = angle.sin_cos();
-    let rot = |p: P2| -> P2 { [p[0] * c + p[1] * s, -p[0] * s + p[1] * c] };
-    let inv = |p: P2| -> P2 { [p[0] * c - p[1] * s, p[0] * s + p[1] * c] };
-    let rp: Vec<P2> = poly.iter().map(|p| rot(*p)).collect();
-    let mut miny = f32::INFINITY;
-    let mut maxy = f32::NEG_INFINITY;
-    for p in &rp {
-        miny = miny.min(p[1]);
-        maxy = maxy.max(p[1]);
-    }
-    let mut y = miny + spacing * 0.5;
-    let mut xs: Vec<f32> = Vec::with_capacity(16);
-    while y < maxy {
-        xs.clear();
-        for i in 0..rp.len() {
-            let a = rp[i];
-            let b = rp[(i + 1) % rp.len()];
-            if (a[1] <= y) != (b[1] <= y) {
-                let t = (y - a[1]) / (b[1] - a[1]);
-                xs.push(a[0] + (b[0] - a[0]) * t);
-            }
+    let passes = count.max(1).min(4);
+    for pass in 0..passes {
+        let angle = angle + (pass as f32) * std::f32::consts::PI / passes as f32;
+        let (s, c) = angle.sin_cos();
+        let rot = |p: P2| -> P2 { [p[0] * c + p[1] * s, -p[0] * s + p[1] * c] };
+        let inv = |p: P2| -> P2 { [p[0] * c - p[1] * s, p[0] * s + p[1] * c] };
+        let rp: Vec<P2> = poly.iter().map(|p| rot(*p)).collect();
+        let mut miny = f32::INFINITY;
+        let mut maxy = f32::NEG_INFINITY;
+        for p in &rp {
+            miny = miny.min(p[1]);
+            maxy = maxy.max(p[1]);
         }
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let mut k = 0;
-        while k + 1 < xs.len() {
-            if xs[k + 1] - xs[k] > 0.6 {
-                let p0 = inv([xs[k], y]);
-                let p1 = inv([xs[k + 1], y]);
-                stroke_uniform(img, &[p0, p1], w, col);
+        let mut y = miny + spacing * 0.5;
+        let mut xs: Vec<f32> = Vec::with_capacity(16);
+        while y < maxy {
+            xs.clear();
+            for i in 0..rp.len() {
+                let a = rp[i];
+                let b = rp[(i + 1) % rp.len()];
+                if (a[1] <= y) != (b[1] <= y) {
+                    let t = (y - a[1]) / (b[1] - a[1]);
+                    xs.push(a[0] + (b[0] - a[0]) * t);
+                }
             }
-            k += 2;
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut k = 0;
+            while k + 1 < xs.len() {
+                if xs[k + 1] - xs[k] > 0.6 {
+                    let mid = (xs[k] + xs[k + 1]) * 0.5;
+                    let t = ((xs[k + 1] - xs[k]) * 0.5).min(1.0);
+                    let w = w_min + (w_max - w_min) * (1.0 - (2.0 * t - 1.0).abs());
+                    let p0 = inv([xs[k], y]);
+                    let p1 = inv([xs[k + 1], y]);
+                    stroke_uniform(img, &[p0, p1], w, col);
+                }
+                k += 2;
+            }
+            y += spacing;
         }
-        y += spacing;
     }
+}
+
+/// Fill a polygon with cross-hatch lines (two perpendicular pass sets).
+fn hatch_cross_polygon(img: &mut RgbaImage, poly: &[P2], angle: f32, spacing: f32, w_min: f32, w_max: f32, col: [f32; 3]) {
+    hatch_polygon(img, poly, angle, spacing, w_min, w_max, col, 2);
+}
+
+/// Fill a polygon with triple cross-hatch (three pass sets at 60° apart).
+fn hatch_triple_polygon(img: &mut RgbaImage, poly: &[P2], angle: f32, spacing: f32, w_min: f32, w_max: f32, col: [f32; 3]) {
+    hatch_polygon(img, poly, angle, spacing, w_min, w_max, col, 3);
 }
 
 // ── Geometry helpers ─────────────────────────────────────────────────────
@@ -926,27 +953,26 @@ fn render_figure_impl(spec: &FigureSpec, w: u32, h: u32, debug: bool) -> RgbaIma
 
     // Torso silhouette from the canon (hourglass): widths are head-d multiples.
     let hd = head_d;
-    let neck_y = prop.y(0.815);
     let torso_world = [
-        V3::new(0.21 * hd, neck_y, -0.02),
-        V3::new(0.64 * hd, prop.y(0.800), 0.0),
-        V3::new(1.13 * hd, prop.y(0.772), 0.02),
-        V3::new(0.95 * hd, prop.y(0.685), 0.0),
-        V3::new(0.80 * hd, prop.y(0.620), 0.03),
-        V3::new(0.60 * hd, prop.y(0.550), 0.05),
-        V3::new(0.68 * hd, prop.y(0.500), 0.07),
-        V3::new(0.80 * hd, prop.y(0.468), 0.08),
-        V3::new(0.42 * hd, prop.y(0.446), 0.10),
-        V3::new(0.0, prop.y(0.432), 0.12),
-        V3::new(-0.42 * hd, prop.y(0.446), 0.10),
-        V3::new(-0.80 * hd, prop.y(0.468), 0.08),
-        V3::new(-0.68 * hd, prop.y(0.500), 0.07),
-        V3::new(-0.60 * hd, prop.y(0.550), 0.05),
-        V3::new(-0.80 * hd, prop.y(0.620), 0.03),
-        V3::new(-0.95 * hd, prop.y(0.685), 0.0),
-        V3::new(-1.13 * hd, prop.y(0.772), 0.02),
-        V3::new(-0.64 * hd, prop.y(0.800), 0.0),
-        V3::new(-0.21 * hd, neck_y, -0.02),
+        torso_point(&prop, &spec.pose, 0.21 * hd, 0.815, -0.02),
+        torso_point(&prop, &spec.pose, 0.64 * hd, 0.800, 0.0),
+        torso_point(&prop, &spec.pose, 1.13 * hd, 0.772, 0.02),
+        torso_point(&prop, &spec.pose, 0.95 * hd, 0.685, 0.0),
+        torso_point(&prop, &spec.pose, 0.80 * hd, 0.620, 0.03),
+        torso_point(&prop, &spec.pose, 0.60 * hd, 0.550, 0.05),
+        torso_point(&prop, &spec.pose, 0.68 * hd, 0.500, 0.07),
+        torso_point(&prop, &spec.pose, 0.80 * hd, 0.468, 0.08),
+        torso_point(&prop, &spec.pose, 0.42 * hd, 0.446, 0.10),
+        torso_point(&prop, &spec.pose, 0.0, 0.432, 0.12),
+        torso_point(&prop, &spec.pose, -0.42 * hd, 0.446, 0.10),
+        torso_point(&prop, &spec.pose, -0.80 * hd, 0.468, 0.08),
+        torso_point(&prop, &spec.pose, -0.68 * hd, 0.500, 0.07),
+        torso_point(&prop, &spec.pose, -0.60 * hd, 0.550, 0.05),
+        torso_point(&prop, &spec.pose, -0.80 * hd, 0.620, 0.03),
+        torso_point(&prop, &spec.pose, -0.95 * hd, 0.685, 0.0),
+        torso_point(&prop, &spec.pose, -1.13 * hd, 0.772, 0.02),
+        torso_point(&prop, &spec.pose, -0.64 * hd, 0.800, 0.0),
+        torso_point(&prop, &spec.pose, -0.21 * hd, 0.815, -0.02),
     ];
     let torso2: Vec<P2> = torso_world.iter().map(|p| pj(*p).0).collect();
     let torso_poly = closed_spline(&torso2, 7);
@@ -956,13 +982,13 @@ fn render_figure_impl(spec: &FigureSpec, w: u32, h: u32, debug: bool) -> RgbaIma
     let px = |d: f32| scale_of(chest_depth) * d; // world→screen scale at chest
     // Belt: a solid band with a red buckle.
     let belt = vec![
-        pj(V3::new(0.62 * hd, prop.y(0.548), 0.06)).0,
-        pj(V3::new(-0.62 * hd, prop.y(0.548), 0.06)).0,
-        pj(V3::new(-0.68 * hd, prop.y(0.498), 0.08)).0,
-        pj(V3::new(0.68 * hd, prop.y(0.498), 0.08)).0,
+        pj(torso_point(&prop, &spec.pose, 0.62 * hd, 0.548, 0.06)).0,
+        pj(torso_point(&prop, &spec.pose, -0.62 * hd, 0.548, 0.06)).0,
+        pj(torso_point(&prop, &spec.pose, -0.68 * hd, 0.498, 0.08)).0,
+        pj(torso_point(&prop, &spec.pose, 0.68 * hd, 0.498, 0.08)).0,
     ];
     torso_post.push(Post::Fill(belt, [0.08, 0.08, 0.10], 1.0));
-    let bc = pj(V3::new(0.0, prop.y(0.523), 0.02)).0;
+    let bc = pj(torso_point(&prop, &spec.pose, 0.0, 0.523, 0.02)).0;
     let bs = px(0.075 * hd);
     torso_post.push(Post::Fill(
         vec![
@@ -976,14 +1002,14 @@ fn render_figure_impl(spec: &FigureSpec, w: u32, h: u32, debug: bool) -> RgbaIma
     ));
     // Collar band at the neck base.
     let collar = vec![
-        pj(V3::new(0.30 * hd, prop.y(0.807), 0.02)).0,
-        pj(V3::new(-0.30 * hd, prop.y(0.807), 0.02)).0,
-        pj(V3::new(-0.35 * hd, prop.y(0.772), 0.04)).0,
-        pj(V3::new(0.35 * hd, prop.y(0.772), 0.04)).0,
+        pj(torso_point(&prop, &spec.pose, 0.30 * hd, 0.807, 0.02)).0,
+        pj(torso_point(&prop, &spec.pose, -0.30 * hd, 0.807, 0.02)).0,
+        pj(torso_point(&prop, &spec.pose, -0.35 * hd, 0.772, 0.04)).0,
+        pj(torso_point(&prop, &spec.pose, 0.35 * hd, 0.772, 0.04)).0,
     ];
     torso_post.push(Post::Fill(collar, [0.20, 0.21, 0.25], 1.0));
     // Chest emblem: a red diamond.
-    let ec = pj(V3::new(0.0, prop.y(0.716), -0.05)).0;
+    let ec = pj(torso_point(&prop, &spec.pose, 0.0, 0.716, -0.05)).0;
     let es = px(0.085 * hd);
     torso_post.push(Post::Fill(
         vec![
@@ -996,8 +1022,8 @@ fn render_figure_impl(spec: &FigureSpec, w: u32, h: u32, debug: bool) -> RgbaIma
         1.0,
     ));
     // Shoulder seams.
-    let sl = pj(V3::new(-0.92 * hd, prop.y(0.762), 0.0)).0;
-    let sr = pj(V3::new(0.92 * hd, prop.y(0.762), 0.0)).0;
+    let sl = pj(torso_point(&prop, &spec.pose, -0.92 * hd, 0.762, 0.0)).0;
+    let sr = pj(torso_point(&prop, &spec.pose, 0.92 * hd, 0.762, 0.0)).0;
     torso_post.push(Post::Stroke(vec![sl, sr], 0.6, style.ink));
     parts.push(Part {
         poly: torso_poly,
@@ -1012,8 +1038,8 @@ fn render_figure_impl(spec: &FigureSpec, w: u32, h: u32, debug: bool) -> RgbaIma
     // Neck: spans from the shoulder line up under the jaw so the head is
     // seated on the body, never floating.
     let neck_pts = [
-        pj(V3::new(pose.neck.x, prop.y(0.770), pose.neck.z)).0,
-        pj(V3::new(pose.neck.x, prop.y(0.862), pose.neck.z)).0,
+        pj(torso_point(&prop, &spec.pose, 0.0, 0.770, 0.0)).0,
+        pj(torso_point(&prop, &spec.pose, 0.0, 0.862, 0.0)).0,
     ];
     let nr = 0.155 * hd * scale_of(proj[2].2);
     let neck_poly = tube_polygon(&neck_pts, &[nr, nr * 1.1]);
@@ -1202,7 +1228,7 @@ fn render_figure_impl(spec: &FigureSpec, w: u32, h: u32, debug: bool) -> RgbaIma
             };
             // Suit reads as ink hatching (hand-drawn); skin stays smooth.
             if matches!(part.mat, Mat::Suit) {
-                hatch_polygon(&mut img, &mid, -0.72, 8.5, 1.5, sh.mid);
+                hatch_polygon(&mut img, &mid, -0.72, 8.5, 1.0, 2.0, sh.mid, 2);
             } else {
                 fill(&mut img, &mid, sh.mid, 1.0);
             }
@@ -1266,47 +1292,149 @@ fn render_figure_impl(spec: &FigureSpec, w: u32, h: u32, debug: bool) -> RgbaIma
 // ── Face ─────────────────────────────────────────────────────────────────
 
 /// Face features laid out in screen space relative to the head centre, then
-/// rotated to match the head tilt. This keeps the eyes readable (correct size,
-/// spacing, and height) regardless of the 3D projection.
+/// rotated to match the head tilt. Real anatomical structure: eye sockets with
+/// iris depth, brow ridge shadow, nose bridge + wings, upper + lower lip.
 fn build_face(hc: P2, hr: f32, tilt: f32) -> Vec<Post> {
     let mut out = Vec::new();
     let ink = [0.055, 0.06, 0.075];
     let (s, co) = tilt.sin_cos();
-    // Offsets in head-radius units → rotated screen position.
     let xf = |x: f32, y: f32| -> P2 {
         let px = x * hr;
         let py = y * hr;
         [hc[0] + px * co - py * s, hc[1] + px * s + py * co]
     };
 
-    let eye_y = 0.06;
-    let eye_dx = 0.36;
+    let eye_y = 0.04;
+    let eye_dx = 0.32;
+    let eye_w = hr * 0.30;
+    let eye_h = hr * 0.18;
+
     for side in [-1.0f32, 1.0] {
         let ex = side * eye_dx;
         let ec = xf(ex, eye_y);
-        let ew = hr * 0.34;
-        let eh = hr * 0.24;
-        out.extend(eye_posts(ec, ew, eh, side));
-        // Brow: inner low, outer high → a determined set.
+        let ew = hr * 0.30;
+        let eh = hr * 0.18;
+
+        // ── Eye socket: deep shadow under brow ridge ──
+        let socket_pts = vec![
+            xf(ex - side * ew * 0.85, eye_y - eh * 0.30),
+            xf(ex - side * ew * 0.95, eye_y - eh * 0.05),
+            xf(ex - side * ew * 0.90, eye_y + eh * 0.40),
+            xf(ex + side * ew * 0.90, eye_y + eh * 0.40),
+            xf(ex + side * ew * 0.95, eye_y - 0.05),
+            xf(ex + side * ew * 0.85, eye_y - 0.30),
+        ];
+        out.push(Post::Fill(socket_pts.clone(), [0.15, 0.16, 0.20], 1.0));
+        out.push(Post::Stroke(socket_pts.clone(), (hr * 0.040).max(0.8), ink));
+
+        // ── Eyelids: upper thick, lower thin ──
+        let upper = vec![
+            xf(ex - side * ew * 0.92, eye_y - eh * 0.15),
+            xf(ex - side * ew * 0.20, eye_y - eh * 0.55),
+            xf(ex, eye_y - eh * 0.62),
+            xf(ex + side * ew * 0.20, eye_y - eh * 0.55),
+            xf(ex + side * ew * 0.92, eye_y - 0.15),
+        ];
+        out.push(Post::Stroke(upper, (hr * 0.080).max(1.3), ink));
+        let lower = vec![
+            xf(ex - side * ew * 0.88, eye_y + eh * 0.20),
+            xf(ex - side * ew * 0.20, eye_y + eh * 0.30),
+            xf(ex, eye_y + eh * 0.32),
+            xf(ex + side * ew * 0.20, eye_y + eh * 0.30),
+            xf(ex + side * ew * 0.88, eye_y + eh * 0.20),
+        ];
+        out.push(Post::Stroke(lower, (hr * 0.035).max(0.8), ink));
+
+        // ── Iris & pupil ──
+        let iris_r = eh * 0.55;
+        let pupil_r = eh * 0.28;
+        out.push(Post::Fill(
+            ellipse_poly(ec, iris_r, iris_r, 0.0, 24),
+            [0.12, 0.12, 0.15],
+            1.0,
+        ));
+        out.push(Post::Fill(
+            ellipse_poly(ec, pupil_r, pupil_r, 0.0, 16),
+            [0.03, 0.03, 0.04],
+            1.0,
+        ));
+        // Highlight: specular dot top-left of iris.
+        let hp = [ec[0] - hr * 0.08, ec[1] - hr * 0.12];
+        out.push(Post::Fill(
+            ellipse_poly(hp, iris_r * 0.30, iris_r * 0.30, 0.0, 8),
+            [0.95, 0.96, 0.98],
+            1.0,
+        ));
+    }
+
+    // ── Brow ridge: thick curved bone above eyes ──
+    for side in [-1.0f32, 1.0] {
+        let ex = side * eye_dx;
+        let ec = xf(ex, eye_y);
+        let ew = hr * 0.30;
         out.push(Post::Stroke(
             vec![
-                xf(ex - side * 0.22, eye_y - 0.12),
-                xf(ex + side * 0.24, eye_y - 0.24),
+                xf(ex - side * ew * 0.90, eye_y - 0.10),
+                xf(ex - side * ew * 0.10, eye_y - 0.22),
+                xf(ex + side * ew * 0.10, eye_y - 0.24),
+                xf(ex + side * ew * 0.90, eye_y - 0.10),
             ],
-            (hr * 0.070).max(2.0),
+            (hr * 0.10).max(1.4),
             ink,
         ));
     }
-    // Nose: a compact angular hook just off centre.
+
+    // ── Nose: bridge from brow to tip, flared wings ──
+    let nose_top = xf(0.0, 0.06);
+    let nose_tip = xf(0.0, 0.32);
+    let nose_w = hr * 0.22;
     out.push(Post::Stroke(
-        vec![xf(0.03, 0.14), xf(0.075, 0.27), xf(-0.01, 0.25)],
-        (hr * 0.045).max(1.1),
+        vec![xf(0.0, 0.08), xf(0.0, 0.26)],
+        (hr * 0.050).max(1.0),
         ink,
     ));
-    // Mouth: a slight smirk.
+    // Nostril wings flanking the nose bottom.
     out.push(Post::Stroke(
-        vec![xf(-0.15, 0.47), xf(0.0, 0.505), xf(0.16, 0.465)],
-        (hr * 0.048).max(1.1),
+        vec![xf(-0.030, 0.28), xf(0.0, 0.30), xf(0.030, 0.28)],
+        (hr * 0.035).max(1.0),
+        ink,
+    ));
+    // Nostril shadows.
+    out.push(Post::Fill(
+        ellipse_poly(xf(-0.015, 0.27), hr * 0.07, hr * 0.12, -15.0f32.to_radians(), 10),
+        [0.10, 0.11, 0.13],
+        1.0,
+    ));
+    out.push(Post::Fill(
+        ellipse_poly(xf(0.015, 0.27), hr * 0.07, hr * 0.12, -15.0f32.to_radians(), 10),
+        [0.10, 0.11, 0.13],
+        1.0,
+    ));
+
+    // ── Mouth: upper + lower lip as separate volumes ──
+    let mw = hr * 0.30;
+    let mouth_y = 0.44;
+    let my = mouth_y;
+    out.push(Post::Stroke(
+        vec![
+            xf(-mw / 2.0, my),
+            xf(-mw / 3.0, my + hr * 0.03),
+            xf(0.0, my + hr * 0.05),
+            xf(mw / 3.0, my + hr * 0.03),
+            xf(mw / 2.0, my),
+        ],
+        (hr * 0.040).max(1.0),
+        ink,
+    ));
+    out.push(Post::Stroke(
+        vec![
+            xf(-mw / 2.0, my),
+            xf(-mw / 3.0, my - hr * 0.02),
+            xf(0.0, my - hr * 0.03),
+            xf(mw / 3.0, my - hr * 0.02),
+            xf(mw / 2.0, my),
+        ],
+        (hr * 0.030).max(0.8),
         ink,
     ));
     out
@@ -1465,4 +1593,37 @@ pub fn senses_report(img: &RgbaImage) -> String {
         s.push('\n');
     }
     s
+}
+
+#[cfg(test)]
+mod pose_tests {
+    use super::*;
+
+    #[test]
+    fn torso_pitch_rotates_upper_body_around_fixed_pelvis() {
+        let proportions = Proportions::heroic();
+        let upright_targets = PoseTargets::hero();
+        let upright = Pose::solve(&proportions, &upright_targets);
+
+        let mut pitched_targets = upright_targets;
+        pitched_targets.torso_pitch = 35.0_f32.to_radians();
+        let pitched = Pose::solve(&proportions, &pitched_targets);
+
+        assert_eq!(pitched.pelvis.x, upright.pelvis.x);
+        assert_eq!(pitched.pelvis.y, upright.pelvis.y);
+        assert!((pitched.chest.x - upright.chest.x).abs() > 0.1);
+        assert!((pitched.chest.y - upright.chest.y).abs() > 0.1);
+        assert!((pitched.head.x - upright.head.x).abs() > 0.1);
+    }
+
+    #[test]
+    fn torso_pitch_changes_rendered_figure_pixels() {
+        let upright = FigureSpec::hero();
+        let mut pitched = upright.clone();
+        pitched.pose.torso_pitch = 28.0_f32.to_radians();
+
+        let upright_image = render_figure(&upright, 360, 480);
+        let pitched_image = render_figure(&pitched, 360, 480);
+        assert_ne!(upright_image.as_raw(), pitched_image.as_raw());
+    }
 }

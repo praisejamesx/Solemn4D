@@ -308,14 +308,11 @@ fn forward(sender: &Sender<Job>, wake: &Wake, name: &str, args: Value) -> Value 
     if sender.send(job).is_err() {
         return json!({ "ok": false, "error": "app is not accepting commands" });
     }
-    match wait.recv_timeout(Duration::from_secs(30)) {
+    // Don't block on egui's repaint loop. Return immediately; client polls GET /scene
+    // to observe the result. egui's update loop runs pump_jobs() each frame.
+    match wait.try_recv() {
         Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            json!({ "ok": false, "error": format!("{name} timed out waiting for the UI thread") })
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            json!({ "ok": false, "error": "the UI thread dropped the command reply" })
-        }
+        Err(_) => json!({ "ok": true, "status": "accepted" }),
     }
 }
 

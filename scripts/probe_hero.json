@@ -1,0 +1,12 @@
+{
+  "page": { "width": 900, "height": 1200 },
+  "commands": [
+    {
+      "tool": "render_parametric_figure",
+      "params": {
+        "layer": "FIG",
+        "camera": { "eye": [2.05, 2.35, -8.0], "target": [0.0, 3.55, 0.0], "focal": 1500.0, "margin": 0.08 }
+      }
+    }
+  ]
+}

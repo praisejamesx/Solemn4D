@@ -161,6 +161,7 @@ pub fn tool_definitions() -> Value {
             }},
             "pose": {"type": "object", "description": "World-space [x,y,z] targets in head-height units", "properties": {
                 "pelvis": {"type": "array", "items": {"type": "number"}},
+                "torso_pitch_degrees": {"type": "number", "default": 0.0, "minimum": -65, "maximum": 65, "description": "Rotate ribcage, shoulders, neck, and attached costume around pelvis; positive leans toward page-right"},
                 "hand_r": {"type": "array", "items": {"type": "number"}},
                 "hand_l": {"type": "array", "items": {"type": "number"}},
                 "foot_r": {"type": "array", "items": {"type": "number"}},
@@ -1803,6 +1804,9 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             };
 
             spec.pose.pelvis = arg_v3(pose, "pelvis", spec.pose.pelvis);
+            spec.pose.torso_pitch = arg_f(pose, "torso_pitch_degrees", spec.pose.torso_pitch.to_degrees())
+                .clamp(-65.0, 65.0)
+                .to_radians();
             spec.pose.hand_r = arg_v3(pose, "hand_r", spec.pose.hand_r);
             spec.pose.hand_l = arg_v3(pose, "hand_l", spec.pose.hand_l);
             spec.pose.foot_r = arg_v3(pose, "foot_r", spec.pose.foot_r);
@@ -1854,6 +1858,7 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 "layer": layer_id,
                 "size": [width, height],
                 "head_units": spec.dna.proportions.head_units,
+                "torso_pitch_degrees": spec.pose.torso_pitch.to_degrees(),
                 "camera_focal": spec.camera.focal,
                 "lighting_direction": spec.light.dir,
                 "render": "supersampled 2x, shaded form with weighted ink"
@@ -4470,6 +4475,7 @@ mod scene_description_tests {
                 "layer": "FORM TEST",
                 "pose": {
                     "pelvis": [0.0, 3.8, 0.0],
+                    "torso_pitch_degrees": 32.0,
                     "hand_r": [2.2, 6.8, -1.7],
                     "hand_l": [-1.4, 4.1, 0.4],
                     "foot_r": [0.8, 0.4, -1.2],
@@ -4486,6 +4492,7 @@ mod scene_description_tests {
         .unwrap();
 
         assert_eq!(result["size"], json!([1080, 720]));
+        assert_eq!(result["torso_pitch_degrees"], json!(32.0));
         let layer = doc.page.layers.iter().find(|layer| layer.name == "FORM TEST").unwrap();
         let raster = layer.raster.as_ref().unwrap();
         assert_eq!((raster.width, raster.height), (1080, 720));
