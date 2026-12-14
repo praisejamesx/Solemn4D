@@ -192,6 +192,135 @@ impl Path {
         }
     }
 
+    /// Closed ellipse approximated by four cubic Bézier segments (kappa).
+    pub fn ellipse(center: V2, rx: f32, ry: f32) -> Self {
+        let k = 0.552_284_75;
+        let (cx, cy) = (center.x, center.y);
+        let (ox, oy) = (rx * k, ry * k);
+        let mut p = Self::new();
+        p.push(Segment::Cubic {
+            p0: V2::new(cx + rx, cy),
+            p1: V2::new(cx + rx, cy + oy),
+            p2: V2::new(cx + ox, cy + ry),
+            p3: V2::new(cx, cy + ry),
+        });
+        p.push(Segment::Cubic {
+            p0: V2::new(cx, cy + ry),
+            p1: V2::new(cx - ox, cy + ry),
+            p2: V2::new(cx - rx, cy + oy),
+            p3: V2::new(cx - rx, cy),
+        });
+        p.push(Segment::Cubic {
+            p0: V2::new(cx - rx, cy),
+            p1: V2::new(cx - rx, cy - oy),
+            p2: V2::new(cx - ox, cy - ry),
+            p3: V2::new(cx, cy - ry),
+        });
+        p.push(Segment::Cubic {
+            p0: V2::new(cx, cy - ry),
+            p1: V2::new(cx + ox, cy - ry),
+            p2: V2::new(cx + rx, cy - oy),
+            p3: V2::new(cx + rx, cy),
+        });
+        p
+    }
+
+    /// Open circular arc from `start` to `end` radians, approximated by cubic
+    /// segments (max 90° each).
+    pub fn arc(center: V2, r: f32, start: f32, end: f32) -> Self {
+        use std::f32::consts::PI;
+        let mut p = Self::new();
+        let sweep = end - start;
+        let n = ((sweep.abs() / (PI / 2.0)).ceil() as usize).max(1);
+        let step = sweep / n as f32;
+        let k = (4.0 / 3.0) * (step / 4.0).tan();
+        let mut a0 = start;
+        for _ in 0..n {
+            let a1 = a0 + step;
+            let p0 = V2::new(center.x + r * a0.cos(), center.y + r * a0.sin());
+            let p3 = V2::new(center.x + r * a1.cos(), center.y + r * a1.sin());
+            let p1 = V2::new(p0.x - k * r * a0.sin(), p0.y + k * r * a0.cos());
+            let p2 = V2::new(p3.x + k * r * a1.sin(), p3.y - k * r * a1.cos());
+            p.push(Segment::Cubic { p0, p1, p2, p3 });
+            a0 = a1;
+        }
+        p
+    }
+
+    /// Closed polyline through the given points (no smoothing).
+    pub fn polygon(points: &[V2]) -> Self {
+        let n = points.len();
+        let mut p = Self::new();
+        if n < 2 {
+            return p;
+        }
+        for i in 0..n {
+            p.push(Segment::Line {
+                from: points[i],
+                to: points[(i + 1) % n],
+            });
+        }
+        p
+    }
+
+    /// Closed Catmull-Rom spline through the given points.
+    pub fn closed_spline(points: &[V2]) -> Self {
+        let n = points.len();
+        let mut p = Self::new();
+        if n < 3 {
+            return p;
+        }
+        for i in 0..n {
+            let p0 = points[(i + n - 1) % n];
+            let p1 = points[i];
+            let p2 = points[(i + 1) % n];
+            let p3 = points[(i + 2) % n];
+            let b1 = p1.add(p2.sub(p0).mul(1.0 / 6.0));
+            let b2 = p2.sub(p3.sub(p1).mul(1.0 / 6.0));
+            p.push(Segment::Cubic { p0: p1, p1: b1, p2: b2, p3: p2 });
+        }
+        p
+    }
+
+    /// Open Catmull-Rom spline through the given points.
+    pub fn open_spline(points: &[V2]) -> Self {
+        let n = points.len();
+        let mut p = Self::new();
+        if n < 2 {
+            return p;
+        }
+        if n == 2 {
+            p.push(Segment::Line { from: points[0], to: points[1] });
+            return p;
+        }
+        for i in 0..n - 1 {
+            let p0 = if i == 0 { points[0] } else { points[i - 1] };
+            let p1 = points[i];
+            let p2 = points[i + 1];
+            let p3 = if i + 2 < n { points[i + 2] } else { points[n - 1] };
+            let b1 = p1.add(p2.sub(p0).mul(1.0 / 6.0));
+            let b2 = p2.sub(p3.sub(p1).mul(1.0 / 6.0));
+            p.push(Segment::Cubic { p0: p1, p1: b1, p2: b2, p3: p2 });
+        }
+        p
+    }
+
+    /// Apply an affine point transform to every control point.
+    pub fn transform<F: Fn(V2) -> V2>(&self, f: F) -> Path {        let mut out = Path::new();
+        for seg in &self.segments {
+            match seg {
+                Segment::Line { from, to } => out.push(Segment::Line { from: f(*from), to: f(*to) }),
+                Segment::Cubic { p0, p1, p2, p3 } => out.push(Segment::Cubic {
+                    p0: f(*p0),
+                    p1: f(*p1),
+                    p2: f(*p2),
+                    p3: f(*p3),
+                }),
+            }
+        }
+        out
+    }
+
     pub fn push(&mut self, seg: Segment) {
         self.segments.push(seg);
     }
@@ -298,6 +427,67 @@ impl WidthProfile {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// Brush — stroke dynamics (taper, pressure, chisel nib)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// A brush stroke's dynamics. Width is a function of the path parameter,
+/// tapering at the ends and bulging under pressure. A fixed `nib` direction
+/// turns the stroke into a calligraphic chisel: thin when travelling along the
+/// nib, thick across it.
+#[derive(Clone, Copy, Debug)]
+pub struct Brush {
+    pub width: f32,
+    pub taper_in: f32,
+    pub taper_out: f32,
+    pub pressure: f32,
+    pub nib: Option<V2>,
+}
+
+impl Brush {
+    pub fn round(width: f32) -> Self {
+        Self { width, taper_in: 0.12, taper_out: 0.18, pressure: 1.0, nib: None }
+    }
+
+    pub fn chisel(width: f32, angle: f32) -> Self {
+        Self {
+            width,
+            taper_in: 0.12,
+            taper_out: 0.18,
+            pressure: 1.0,
+            nib: Some(V2::new(angle.cos(), angle.sin())),
+        }
+    }
+
+    pub fn with_taper(mut self, taper_in: f32, taper_out: f32) -> Self {
+        self.taper_in = taper_in;
+        self.taper_out = taper_out;
+        self
+    }
+
+    pub fn with_pressure(mut self, pressure: f32) -> Self {
+        self.pressure = pressure;
+        self
+    }
+
+    /// Stroke width at parameter t ∈ [0,1].
+    pub fn eval(&self, t: f32) -> f32 {
+        let ti = if self.taper_in > 1e-4 {
+            (t / self.taper_in).min(1.0)
+        } else {
+            1.0
+        };
+        let to = if self.taper_out > 1e-4 {
+            ((1.0 - t) / self.taper_out).min(1.0)
+        } else {
+            1.0
+        };
+        let taper = ti.min(to).max(0.0);
+        let bump = 1.0 + (self.pressure - 1.0) * (std::f32::consts::PI * t).sin();
+        self.width * taper * bump
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // Color and Role
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -315,6 +505,8 @@ pub fn color_paper() -> Color {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
+    /// Opaque base fill (skin, hair mass, costume flats).
+    Flat,
     /// Outer silhouette / defining edge (thick).
     Contour,
     /// Internal form line (thin, subordinate).
@@ -338,6 +530,10 @@ pub struct Mark {
     pub color: Color,
     pub role: Role,
     pub tau: f32, // time/order parameter
+    /// If true, fill the closed path; if false, stroke the path.
+    pub fill: bool,
+    /// Optional brush dynamics (overrides `width` when present).
+    pub brush: Option<Brush>,
 }
 
 impl Mark {
@@ -348,6 +544,8 @@ impl Mark {
             color,
             role: Role::Contour,
             tau: 0.0,
+            fill: false,
+            brush: None,
         }
     }
 
@@ -358,11 +556,54 @@ impl Mark {
             color,
             role: Role::Interior,
             tau: 0.0,
+            fill: false,
+            brush: None,
+        }
+    }
+
+    /// A filled region (eye socket, hair mass, costume panel).
+    pub fn fill(path: Path, color: Color) -> Self {
+        Self {
+            path,
+            width: WidthProfile::constant(0.0),
+            color,
+            role: Role::Flat,
+            tau: 0.0,
+            fill: true,
+            brush: None,
+        }
+    }
+
+    /// A stroked mark with brush dynamics.
+    pub fn brush(path: Path, brush: Brush, color: Color) -> Self {
+        Self {
+            path,
+            width: WidthProfile::constant(brush.width),
+            color,
+            role: Role::Contour,
+            tau: 0.0,
+            fill: false,
+            brush: Some(brush),
         }
     }
 
     pub fn with_tau(mut self, tau: f32) -> Self {
         self.tau = tau;
+        self
+    }
+
+    pub fn with_role(mut self, role: Role) -> Self {
+        self.role = role;
+        self
+    }
+
+    pub fn with_width(mut self, width: WidthProfile) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub fn with_brush(mut self, brush: Brush) -> Self {
+        self.brush = Some(brush);
         self
     }
 }
@@ -495,6 +736,9 @@ impl Camera {
 
 pub mod raster;
 pub mod constraint;
+pub mod head;
+pub mod shade;
+pub mod relief;
 
 pub use raster::{composite, rasterize_mark};
 pub use constraint::{ResolvedMark, Solver};
