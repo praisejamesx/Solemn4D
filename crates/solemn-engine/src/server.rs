@@ -174,7 +174,10 @@ fn handle_connection(
                 "mcp": "/mcp",
                 "command": "/command",
                 "scene": "/scene",
-                "tools": 26
+                "tools": command::tool_definitions()
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0)
             });
             respond_json(&mut stream, 200, &payload)
         }
@@ -295,7 +298,7 @@ fn handle_connection(
 }
 
 fn forward(sender: &Sender<Job>, wake: &Wake, name: &str, args: Value) -> Value {
-    let (reply, _wait) = channel();
+    let (reply, wait) = channel();
     let job = Job {
         name: name.to_string(),
         args,
@@ -305,8 +308,37 @@ fn forward(sender: &Sender<Job>, wake: &Wake, name: &str, args: Value) -> Value 
     if sender.send(job).is_err() {
         return json!({ "ok": false, "error": "app is not accepting commands" });
     }
-    // Don't block on egui's repaint loop. Return immediately; client polls get_scene.
-    json!({ "ok": true, "status": "accepted" })
+    match wait.recv_timeout(Duration::from_secs(30)) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            json!({ "ok": false, "error": format!("{name} timed out waiting for the UI thread") })
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            json!({ "ok": false, "error": "the UI thread dropped the command reply" })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_returns_the_ui_thread_result() {
+        let (sender, receiver) = channel::<Job>();
+        let wake: Wake = Arc::new(|| {});
+        let responder = thread::spawn(move || {
+            let job = receiver.recv().unwrap();
+            job.reply
+                .send(json!({ "ok": true, "result": { "answer": 42 } }))
+                .unwrap();
+        });
+
+        let result = forward(&sender, &wake, "describe_scene", json!({}));
+        responder.join().unwrap();
+
+        assert_eq!(result["result"]["answer"], 42);
+    }
 }
 
 fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {

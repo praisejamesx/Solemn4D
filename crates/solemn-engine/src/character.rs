@@ -9,6 +9,41 @@ use serde::{Deserialize, Serialize};
 
 use crate::comic::Transform;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CharacterColorRole {
+    Skin,
+    Hair,
+    Eyes,
+    CostumePrimary,
+    CostumeSecondary,
+    CostumeAccent,
+}
+
+impl CharacterColorRole {
+    pub fn color(self, palette: &CharacterPalette) -> [f32; 4] {
+        match self {
+            Self::Skin => palette.skin,
+            Self::Hair => palette.hair,
+            Self::Eyes => palette.eyes,
+            Self::CostumePrimary => palette.costume_primary,
+            Self::CostumeSecondary => palette.costume_secondary,
+            Self::CostumeAccent => palette.costume_accent,
+        }
+    }
+
+    pub fn set_color(self, palette: &mut CharacterPalette, color: [f32; 4]) {
+        match self {
+            Self::Skin => palette.skin = color,
+            Self::Hair => palette.hair = color,
+            Self::Eyes => palette.eyes = color,
+            Self::CostumePrimary => palette.costume_primary = color,
+            Self::CostumeSecondary => palette.costume_secondary = color,
+            Self::CostumeAccent => palette.costume_accent = color,
+        }
+    }
+}
+
 /// A complete character model sheet: proportions, views, and pose library.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CharacterModel {
@@ -118,6 +153,8 @@ pub struct PoseStroke {
     pub points: Vec<(f32, f32)>,
     pub color: [f32; 4],
     pub width: f32,
+    #[serde(default)]
+    pub color_role: Option<CharacterColorRole>,
 }
 
 /// Character color palette for consistent coloring across panels.

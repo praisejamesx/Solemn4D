@@ -40,13 +40,14 @@ pub fn render_page(page: &Page, font: &FontContext, scale: f32) -> RgbaImage {
             if !shape.visible { continue; }
             let a = ((shape.color[3] * layer.opacity) * 255.0) as u8;
             let alpha = (a as f32 / 255.0).clamp(0.0, 1.0);
+            let fill = if shape.filled { shape.fill_color } else { [0.0; 4] };
             match shape.kind {
                 ShapeKind::Rect => draw_rect(&mut img, page, shape.x1, shape.y1,
                     (shape.x2 - shape.x1).abs(), (shape.y2 - shape.y1).abs(), scale,
-                    shape.fill_color, shape.color, shape.width, layer.blend_mode, alpha),
+                    fill, shape.color, shape.width, layer.blend_mode, alpha),
                 ShapeKind::Ellipse => draw_ellipse(&mut img, page, shape.x1, shape.y1,
                     (shape.x2 - shape.x1).abs(), (shape.y2 - shape.y1).abs(), scale,
-                    shape.fill_color, shape.color, shape.width, layer.blend_mode, alpha),
+                    fill, shape.color, shape.width, layer.blend_mode, alpha),
                 ShapeKind::Line => draw_line(&mut img, page, shape.x1, shape.y1, shape.x2, shape.y2,
                     scale, shape.color, shape.width, a, layer.blend_mode),
                 ShapeKind::Polygon => {
@@ -611,5 +612,48 @@ impl Page {
         let font = crate::font::FontContext::new();
         let img = render_page_aa(self, &font, scale);
         img.save(path).map_err(|e| anyhow::anyhow!("png save {path}: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::comic::{Page, ShapeItem, ShapeKind};
+
+    #[test]
+    fn unfilled_rectangles_and_ellipses_preserve_the_page_background() {
+        let mut page = Page::new(32.0, 32.0);
+        page.background = [0.02, 0.04, 0.08, 1.0];
+
+        let mut rect = ShapeItem::new(
+            "rect",
+            ShapeKind::Rect,
+            3.0,
+            3.0,
+            14.0,
+            14.0,
+            [1.0, 0.0, 0.0, 1.0],
+            1.0,
+        );
+        rect.fill_color = [1.0, 1.0, 1.0, 1.0];
+        page.layers[0].shapes.push(rect);
+
+        let mut ellipse = ShapeItem::new(
+            "ellipse",
+            ShapeKind::Ellipse,
+            18.0,
+            18.0,
+            29.0,
+            29.0,
+            [0.0, 1.0, 0.0, 1.0],
+            1.0,
+        );
+        ellipse.fill_color = [1.0, 1.0, 1.0, 1.0];
+        page.layers[0].shapes.push(ellipse);
+
+        let image = render_page(&page, &FontContext::new(), 1.0);
+        let background = rgba(page.background);
+        assert_eq!(*image.get_pixel(8, 8), background);
+        assert_eq!(*image.get_pixel(23, 23), background);
     }
 }

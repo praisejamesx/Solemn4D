@@ -7,7 +7,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-use crate::character::{CharacterModel, CharacterPose, ViewType};
+use crate::character::{CharacterColorRole, CharacterModel, CharacterPose, PoseStroke, ViewType};
 use crate::comic::{
     BlendMode, BubbleShape, EffectLines, Panel, PerspectiveKind, PerspectiveRuler, ShapeItem,
     ShapeKind, Screentone, TextItem, Transform, INK, PAPER, RED,
@@ -26,6 +26,10 @@ use image::imageops;
 pub fn tool_definitions() -> Value {
     json!([
         tool("get_scene", "Return the full page as JSON (layers, strokes, panels, bubbles, SFX, text).", json!({})),
+        tool("describe_scene", "Return a compact, vision-free description of visible marks, their page-coordinate bounds, layer order, and bounding-box overlaps.", json!({
+            "max_elements": {"type": "integer", "default": 120, "minimum": 1, "maximum": 400},
+            "include_hidden": {"type": "boolean", "default": false}
+        })),
         tool("draw_stroke", "Draw a freehand stroke from a list of points. Supports per-point pressure for variable line weight. Points can be [x, y] arrays or {x, y, pressure, tilt_x, tilt_y, rotation, velocity} objects. Taper thins both stroke ends.", json!({
             "points": {"type": "array", "description": "Array of [x, y] pairs or point objects with pressure/tilt/velocity", "items": {}},
             "pressure": {"type": "array", "description": "Optional per-point pressure 0..1, same length as points"},
@@ -362,7 +366,13 @@ pub fn tool_definitions() -> Value {
             "pose_name": {"type": "string", "description": "Display name"},
             "x": {"type": "number", "default": 100},
             "y": {"type": "number", "default": 100},
-            "scale": {"type": "number", "default": 1.0}
+            "scale": {"type": "number", "default": 1.0},
+            "strokes": {"type": "array", "description": "Local pose marks with stable palette roles", "items": {"type": "object"}}
+        })),
+        tool("set_character_color", "Change one semantic palette role and recolor every placed stroke assigned to that role.", json!({
+            "character_id": {"type": "string"},
+            "role": {"type": "string", "enum": ["skin", "hair", "eyes", "costume_primary", "costume_secondary", "costume_accent"]},
+            "color": {"type": "array", "description": "RGBA components in 0..1", "items": {"type": "number"}}
         })),
         tool("place_character", "Place a character from its model sheet onto the page at a given position and scale.", json!({
             "character_id": {"type": "string", "description": "Character ID"},
@@ -496,6 +506,18 @@ pub fn dispatch(doc: &mut Document, name: &str, args: &Value) -> Value {
 pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
     match name {
         "get_scene" => Ok(scene_json(doc)),
+        "describe_scene" => {
+            let max_elements = args
+                .get("max_elements")
+                .and_then(Value::as_u64)
+                .unwrap_or(120)
+                .clamp(1, 400) as usize;
+            let include_hidden = args
+                .get("include_hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(describe_scene(doc, max_elements, include_hidden))
+        }
 
         "draw_stroke" => {
             let mut points = parse_points(args.get("points"))?;
@@ -3238,6 +3260,7 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             if doc.characters.iter().any(|c| c.id == id) {
                 return Err(anyhow!("character {id} already exists"));
             }
+            doc.begin_undo();
             doc.characters.push(CharacterModel::new(&id, &name, height));
             Ok(json!({ "ok": true, "id": id, "name": name, "height": height }))
         }
@@ -3260,19 +3283,89 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
             let x = arg_f(args, "x", 100.0);
             let y = arg_f(args, "y", 100.0);
             let scale = arg_f(args, "scale", 1.0).max(0.1);
-            let character = doc
+            let strokes = args
+                .get("strokes")
+                .and_then(Value::as_array)
+                .map(|strokes| {
+                    strokes
+                        .iter()
+                        .enumerate()
+                        .map(|(index, stroke)| {
+                            let points = parse_points(stroke.get("points"))?;
+                            if points.len() < 2 {
+                                return Err(anyhow!("pose stroke {index} needs at least two points"));
+                            }
+                            let color_role = match stroke.get("color_role").and_then(Value::as_str) {
+                                Some(role) => Some(serde_json::from_value::<CharacterColorRole>(json!(role))
+                                    .map_err(|_| anyhow!("unknown character color role {role}"))?),
+                                None => None,
+                            };
+                            Ok(PoseStroke {
+                                id: stroke.get("id").and_then(Value::as_str)
+                                    .map(str::to_string).unwrap_or_else(|| format!("{pose_id}-{index}")),
+                                points: points.into_iter().map(|point| (point.x, point.y)).collect(),
+                                color: arg_color(stroke, "color", INK),
+                                width: arg_f(stroke, "width", 2.0).max(0.25),
+                                color_role,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let character_index = doc
                 .characters
-                .iter_mut()
-                .find(|c| c.id == character_id)
+                .iter()
+                .position(|character| character.id == character_id)
                 .ok_or_else(|| anyhow!("character {character_id} not found"))?;
-            character.add_pose(CharacterPose {
+            doc.begin_undo();
+            doc.characters[character_index].add_pose(CharacterPose {
                 id: pose_id.clone(),
                 name: pose_name.clone(),
                 view_type: ViewType::Front,
                 transform: Transform::new(x, y).with_scale(scale),
-                strokes: Vec::new(),
+                strokes,
             });
             Ok(json!({ "ok": true, "character_id": character_id, "pose_id": pose_id, "name": pose_name }))
+        }
+        "set_character_color" => {
+            let character_id = args
+                .get("character_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("set_character_color needs a character_id"))?
+                .to_string();
+            let role_name = args
+                .get("role")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("set_character_color needs a role"))?;
+            let role = serde_json::from_value::<CharacterColorRole>(json!(role_name))
+                .map_err(|_| anyhow!("unknown character color role {role_name}"))?;
+            let color = arg_color(args, "color", INK);
+            let character_index = doc
+                .characters
+                .iter()
+                .position(|character| character.id == character_id)
+                .ok_or_else(|| anyhow!("character {character_id} not found"))?;
+            doc.begin_undo();
+            role.set_color(&mut doc.characters[character_index].palette, color);
+            let mut recolored = 0usize;
+            for layer in &mut doc.page.layers {
+                for stroke in &mut layer.strokes {
+                    if stroke.character_id.as_deref() == Some(character_id.as_str())
+                        && stroke.character_color_role == Some(role)
+                    {
+                        stroke.color = color;
+                        recolored += 1;
+                    }
+                }
+            }
+            Ok(json!({
+                "ok": true,
+                "character_id": character_id,
+                "role": role_name,
+                "color": color,
+                "recolored_strokes": recolored
+            }))
         }
         "place_character" => {
             let character_id = args
@@ -3289,6 +3382,7 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                 .characters
                 .iter()
                 .find(|c| c.id == character_id)
+                .cloned()
                 .ok_or_else(|| anyhow!("character {character_id} not found"))?;
             let pose = if let Some(pid) = pose_id {
                 character.poses.iter().find(|p| p.id == pid).cloned()
@@ -3308,12 +3402,18 @@ pub fn apply(doc: &mut Document, name: &str, args: &Value) -> Result<Value> {
                     .iter()
                     .map(|(px, py)| Point::with_pressure(x + px * scale, y + py * scale, 1.0))
                     .collect();
-                doc.add_stroke(crate::stroke::Stroke::from_points(
+                let color = stroke.color_role
+                    .map(|role| role.color(&character.palette))
+                    .unwrap_or(stroke.color);
+                let mut placed_stroke = crate::stroke::Stroke::from_points(
                     points,
-                    stroke.color,
+                    color,
                     stroke.width * scale,
                     crate::stroke::BrushType::Ink,
-                ));
+                );
+                placed_stroke.character_id = Some(character_id.clone());
+                placed_stroke.character_color_role = stroke.color_role;
+                doc.add_stroke(placed_stroke);
                 placed += 1;
             }
             Ok(json!({ "ok": true, "character_id": character_id, "pose_id": pose.id, "layer": layer_id, "strokes": placed }))
@@ -3754,6 +3854,491 @@ pub fn scene_json(doc: &Document) -> Value {
         "agent_strokes": doc.agent_strokes.len(),
         "agent_phase": doc.agent_phase,
     })
+}
+
+struct DescribedElement {
+    id: String,
+    layer_index: usize,
+    layer_name: String,
+    kind: &'static str,
+    bounds: [f32; 4],
+    visible: bool,
+    draw_order: usize,
+    details: Value,
+}
+
+fn describe_scene(doc: &Document, max_elements: usize, include_hidden: bool) -> Value {
+    let mut elements = Vec::new();
+    let mut total_elements = 0usize;
+    let mut layer_bounds = vec![None; doc.page.layers.len()];
+    let mut draw_order = 0usize;
+
+    for (layer_index, layer) in doc.page.layers.iter().enumerate() {
+        if !layer.visible && !include_hidden {
+            continue;
+        }
+
+        if let Some(raster) = &layer.raster {
+            let bounds = [0.0, 0.0, doc.page.width, doc.page.height];
+            push_described_element(
+                &mut elements,
+                &mut total_elements,
+                &mut layer_bounds,
+                DescribedElement {
+                    id: format!("{}:raster", layer.id),
+                    layer_index,
+                    layer_name: layer.name.clone(),
+                    kind: "raster_layer",
+                    bounds,
+                    visible: layer.visible,
+                    draw_order,
+                    details: json!({
+                        "pixel_width": raster.width,
+                        "pixel_height": raster.height
+                    }),
+                },
+            );
+            draw_order += 1;
+        }
+
+        for (index, stroke) in layer.strokes.iter().enumerate() {
+            let points = stroke.points.iter().map(|point| [point.x, point.y]);
+            let Some(bounds) = bounds_of(points, stroke.width * 0.5) else {
+                continue;
+            };
+            push_described_element(
+                &mut elements,
+                &mut total_elements,
+                &mut layer_bounds,
+                DescribedElement {
+                    id: format!("{}:stroke:{index}", layer.id),
+                    layer_index,
+                    layer_name: layer.name.clone(),
+                    kind: "stroke",
+                    bounds,
+                    visible: layer.visible,
+                    draw_order,
+                    details: json!({
+                        "point_count": stroke.points.len(),
+                        "brush": stroke.brush.label(),
+                        "width": stroke.width,
+                        "color": stroke.color,
+                        "character_id": stroke.character_id,
+                        "color_role": stroke.character_color_role
+                    }),
+                },
+            );
+            draw_order += 1;
+        }
+
+        for shape in &layer.shapes {
+            if !shape.visible && !include_hidden {
+                continue;
+            }
+            let points: Vec<[f32; 2]> = if shape.vertices.len() >= 3 {
+                shape.vertices.clone()
+            } else if shape.kind == ShapeKind::Bezier {
+                vec![
+                    [shape.x1, shape.y1],
+                    shape.bezier_p1,
+                    shape.bezier_p2,
+                    [shape.x2, shape.y2],
+                ]
+            } else {
+                vec![[shape.x1, shape.y1], [shape.x2, shape.y2]]
+            };
+            let Some(bounds) = bounds_of(points, shape.width * 0.5) else {
+                continue;
+            };
+            push_described_element(
+                &mut elements,
+                &mut total_elements,
+                &mut layer_bounds,
+                DescribedElement {
+                    id: shape.id.clone(),
+                    layer_index,
+                    layer_name: layer.name.clone(),
+                    kind: shape.kind.label(),
+                    bounds,
+                    visible: layer.visible && shape.visible,
+                    draw_order,
+                    details: json!({
+                        "filled": shape.filled,
+                        "stroke_width": shape.width,
+                        "color": shape.color
+                    }),
+                },
+            );
+            draw_order += 1;
+        }
+
+        for text in &layer.texts {
+            if !text.visible && !include_hidden {
+                continue;
+            }
+            let estimated_width = (text.text.chars().count() as f32 * text.size * 0.58)
+                .max(text.size * 0.5);
+            let bounds = [text.x, text.y - text.size, estimated_width, text.size * 1.25];
+            push_described_element(
+                &mut elements,
+                &mut total_elements,
+                &mut layer_bounds,
+                DescribedElement {
+                    id: text.id.clone(),
+                    layer_index,
+                    layer_name: layer.name.clone(),
+                    kind: "text",
+                    bounds,
+                    visible: layer.visible && text.visible,
+                    draw_order,
+                    details: json!({
+                        "text": text.text,
+                        "size": text.size,
+                        "extent_is_estimated": true
+                    }),
+                },
+            );
+            draw_order += 1;
+        }
+
+    }
+
+    let mut elements_per_layer = vec![0usize; doc.page.layers.len()];
+    for element in &elements {
+        elements_per_layer[element.layer_index] += 1;
+    }
+    let populated_layers = elements_per_layer.iter().filter(|count| **count > 0).count();
+    let mut slots = max_elements.min(elements.len());
+    let mut layers_left = populated_layers;
+    let mut selected = Vec::with_capacity(slots);
+    for (layer_index, count) in elements_per_layer.iter().enumerate() {
+        if *count == 0 {
+            continue;
+        }
+        let quota = slots.div_ceil(layers_left).min(*count);
+        let candidates: Vec<&DescribedElement> = elements
+            .iter()
+            .filter(|element| element.layer_index == layer_index)
+            .collect();
+        for sample in 0..quota {
+            let index = if quota == 1 {
+                candidates.len() / 2
+            } else {
+                sample * (candidates.len() - 1) / (quota - 1)
+            };
+            selected.push(candidates[index]);
+        }
+        slots -= quota;
+        layers_left -= 1;
+    }
+    selected.sort_by_key(|element| element.draw_order);
+
+    let described: Vec<Value> = selected
+        .iter()
+        .map(|element| {
+            json!({
+                "id": element.id,
+                "layer": element.layer_name,
+                "kind": element.kind,
+                "bounds": element.bounds,
+                "center": [
+                    element.bounds[0] + element.bounds[2] * 0.5,
+                    element.bounds[1] + element.bounds[3] * 0.5
+                ],
+                "visible": element.visible,
+                "draw_order": element.draw_order,
+                "details": element.details
+            })
+        })
+        .collect();
+
+    let mut overlaps = Vec::new();
+    for left in 0..selected.len() {
+        for right in (left + 1)..selected.len() {
+            let a = selected[left].bounds;
+            let b = selected[right].bounds;
+            let x0 = a[0].max(b[0]);
+            let y0 = a[1].max(b[1]);
+            let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+            let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+            if x1 > x0 && y1 > y0 {
+                overlaps.push(json!({
+                    "kind": "bounds_overlap",
+                    "a": selected[left].id,
+                    "b": selected[right].id,
+                    "intersection": [x0, y0, x1 - x0, y1 - y0],
+                    "front_to_back": [selected[right].id, selected[left].id]
+                }));
+                if overlaps.len() == 128 {
+                    break;
+                }
+            }
+        }
+        if overlaps.len() == 128 {
+            break;
+        }
+    }
+
+    let layers: Vec<Value> = doc
+        .page
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| {
+            json!({
+                "id": layer.id,
+                "name": layer.name,
+                "visible": layer.visible,
+                "opacity": layer.opacity,
+                "blend_mode": layer.blend_mode.label(),
+                "counts": {
+                    "strokes": layer.strokes.len(),
+                    "shapes": layer.shapes.len(),
+                    "texts": layer.texts.len(),
+                    "raster": layer.raster.is_some()
+                },
+                "bounds": layer_bounds[index]
+            })
+        })
+        .collect();
+
+    let page_bounds = layer_bounds
+        .iter()
+        .flatten()
+        .copied()
+        .reduce(union_bounds);
+
+    json!({
+        "schema": "solemn.scene-description.v1",
+        "coordinate_system": {
+            "origin": "top_left",
+            "x_axis": "right",
+            "y_axis": "down",
+            "units": "page_pixels",
+            "bounds_format": "[x, y, width, height]",
+            "overlap_semantics": "axis-aligned bounding boxes; not pixel-level occlusion"
+        },
+        "page": {
+            "name": doc.name,
+            "width": doc.page.width,
+            "height": doc.page.height,
+            "bounds": page_bounds
+        },
+        "summary": {
+            "total_elements": total_elements,
+            "returned_elements": described.len(),
+            "truncated": total_elements > described.len(),
+            "sampling": "evenly distributed across populated layers",
+            "panels": doc.page.panels.len(),
+            "bubbles": doc.page.bubbles.len(),
+            "sound_effects": doc.page.sound_effects.len(),
+            "screentones": doc.page.screentones.len()
+        },
+        "layers": layers,
+        "elements": described,
+        "bounds_overlaps": overlaps
+    })
+}
+
+fn push_described_element(
+    elements: &mut Vec<DescribedElement>,
+    total_elements: &mut usize,
+    layer_bounds: &mut [Option<[f32; 4]>],
+    element: DescribedElement,
+) {
+    *total_elements += 1;
+    let layer_bound = &mut layer_bounds[element.layer_index];
+    *layer_bound = Some(match *layer_bound {
+        Some(bounds) => union_bounds(bounds, element.bounds),
+        None => element.bounds,
+    });
+    elements.push(element);
+}
+
+fn bounds_of(points: impl IntoIterator<Item = [f32; 2]>, padding: f32) -> Option<[f32; 4]> {
+    let mut points = points.into_iter();
+    let first = points.next()?;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (first[0], first[1], first[0], first[1]);
+    for point in points {
+        min_x = min_x.min(point[0]);
+        min_y = min_y.min(point[1]);
+        max_x = max_x.max(point[0]);
+        max_y = max_y.max(point[1]);
+    }
+    let padding = padding.max(0.0);
+    Some([
+        min_x - padding,
+        min_y - padding,
+        (max_x - min_x + padding * 2.0).max(1.0),
+        (max_y - min_y + padding * 2.0).max(1.0),
+    ])
+}
+
+fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x = a[0].min(b[0]);
+    let y = a[1].min(b[1]);
+    let right = (a[0] + a[2]).max(b[0] + b[2]);
+    let bottom = (a[1] + a[3]).max(b[1] + b[3]);
+    [x, y, right - x, bottom - y]
+}
+
+#[cfg(test)]
+mod scene_description_tests {
+    use super::*;
+    use crate::comic::{ShapeItem, ShapeKind};
+    use crate::stroke::{BrushType, Point, Stroke};
+
+    #[test]
+    fn description_reports_bounds_and_intersections_in_page_coordinates() {
+        let mut doc = Document::new("SCENE TEST");
+        let layer = &mut doc.page.layers[0];
+        layer.shapes.push(ShapeItem::new(
+            "rect-a",
+            ShapeKind::Rect,
+            10.0,
+            12.0,
+            40.0,
+            52.0,
+            INK,
+            2.0,
+        ));
+        layer.shapes.push(ShapeItem::new(
+            "ellipse-b",
+            ShapeKind::Ellipse,
+            30.0,
+            20.0,
+            50.0,
+            40.0,
+            INK,
+            2.0,
+        ));
+        layer.strokes.push(Stroke::from_points(
+            vec![Point::new(1.0, 2.0), Point::new(5.0, 6.0)],
+            INK,
+            2.0,
+            BrushType::Ink,
+        ));
+
+        let description = describe_scene(&doc, 20, false);
+        assert_eq!(description["summary"]["total_elements"], 3);
+        assert_eq!(description["bounds_overlaps"].as_array().unwrap().len(), 1);
+        assert_eq!(description["elements"][0]["bounds"], json!([0.0, 1.0, 6.0, 6.0]));
+        assert_eq!(description["bounds_overlaps"][0]["kind"], "bounds_overlap");
+        assert_eq!(description["coordinate_system"]["y_axis"], "down");
+    }
+
+    #[test]
+    fn description_limits_returned_elements_but_keeps_total_count() {
+        let mut doc = Document::new("SCENE TEST");
+        for index in 0..3 {
+            doc.page.layers[0].shapes.push(ShapeItem::new(
+                format!("shape-{index}"),
+                ShapeKind::Rect,
+                index as f32 * 20.0,
+                0.0,
+                index as f32 * 20.0 + 10.0,
+                10.0,
+                INK,
+                1.0,
+            ));
+        }
+
+        let description = describe_scene(&doc, 2, false);
+        assert_eq!(description["summary"]["total_elements"], 3);
+        assert_eq!(description["summary"]["returned_elements"], 2);
+        assert_eq!(description["summary"]["truncated"], true);
+    }
+
+    #[test]
+    fn limited_descriptions_sample_across_populated_layers() {
+        let mut doc = Document::new("SCENE TEST");
+        for index in 0..4 {
+            doc.page.layers[0].shapes.push(ShapeItem::new(
+                format!("base-{index}"),
+                ShapeKind::Rect,
+                index as f32 * 20.0,
+                0.0,
+                index as f32 * 20.0 + 10.0,
+                10.0,
+                INK,
+                1.0,
+            ));
+        }
+        let mut detail = crate::comic::Layer::new("layer-detail", "DETAIL");
+        for index in 0..4 {
+            detail.shapes.push(ShapeItem::new(
+                format!("detail-{index}"),
+                ShapeKind::Rect,
+                index as f32 * 20.0,
+                30.0,
+                index as f32 * 20.0 + 10.0,
+                40.0,
+                INK,
+                1.0,
+            ));
+        }
+        doc.page.layers.push(detail);
+
+        let description = describe_scene(&doc, 2, false);
+        let layers: std::collections::HashSet<&str> = description["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|element| element["layer"].as_str().unwrap())
+            .collect();
+        assert_eq!(layers.len(), 2);
+    }
+
+    #[test]
+    fn character_palette_edit_recolors_only_matching_placed_marks() {
+        let mut doc = Document::new("CHARACTER TEST");
+        apply(
+            &mut doc,
+            "create_character",
+            &json!({"id":"scout","name":"Field Scout","height":180}),
+        )
+        .unwrap();
+        apply(
+            &mut doc,
+            "add_character_pose",
+            &json!({
+                "character_id":"scout",
+                "pose_id":"three_quarter",
+                "strokes":[
+                    {"id":"hair-contour","points":[[0,0],[12,3],[20,12]],"color_role":"hair","width":2.0},
+                    {"id":"coat-contour","points":[[4,20],[10,32],[18,40]],"color_role":"costume_primary","width":3.0}
+                ]
+            }),
+        )
+        .unwrap();
+        apply(
+            &mut doc,
+            "place_character",
+            &json!({"character_id":"scout","pose_id":"three_quarter","x":100,"y":80,"scale":2}),
+        )
+        .unwrap();
+
+        let pink = [1.0, 0.1, 0.55, 1.0];
+        let result = apply(
+            &mut doc,
+            "set_character_color",
+            &json!({"character_id":"scout","role":"hair","color":pink}),
+        )
+        .unwrap();
+
+        assert_eq!(result["recolored_strokes"], 1);
+        assert_eq!(doc.page.layers[0].strokes[0].color, pink);
+        assert_eq!(doc.page.layers[0].strokes[0].character_color_role, Some(CharacterColorRole::Hair));
+        assert_eq!(doc.page.layers[0].strokes[1].color, doc.characters[0].palette.costume_primary);
+        assert_eq!(doc.characters[0].palette.hair, pink);
+
+        assert!(doc.undo());
+        assert_eq!(doc.characters[0].palette.hair, CharacterModel::new("scout", "Scout", 180.0).palette.hair);
+        assert_eq!(doc.page.layers[0].strokes[0].color, doc.characters[0].palette.hair);
+        assert!(doc.redo());
+        assert_eq!(doc.characters[0].palette.hair, pink);
+        assert_eq!(doc.page.layers[0].strokes[0].color, pink);
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────

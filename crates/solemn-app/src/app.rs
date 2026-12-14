@@ -475,9 +475,9 @@ impl SolemnApp {
                         };
                         self.push_log(format!("{name} {}", if ok { "ok" } else { "failed" }));
                     }
-                    if ok && name == "compile_storyboard" {
-                        // An agent-authored page lands on the board and draws
-                        // itself instead of snapping in fully formed.
+                    if ok && matches!(name.as_str(), "compile_storyboard" | "agent_replay") {
+                        // Agent-authored work lands on the board and replays
+                        // its real marks instead of snapping in fully formed.
                         self.start_replay();
                     }
                     let _ = job.reply.send(result);

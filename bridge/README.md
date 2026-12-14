@@ -68,14 +68,14 @@ node bridge/server.mjs
 
 ## What the agent can do
 
-The server exposes 26 native drawing tools. Highlights:
+The server exposes native drawing tools. Call `tools/list` for the live registry and exact schemas. Highlights:
 
 - `layout_panels` / `add_panel` — page structure.
 - `draw_stroke`, `draw_line`, `draw_rect`, `draw_ellipse` — vector art.
 - `add_bubble`, `add_sfx`, `add_text` — lettering.
 - `add_layer`, `set_layer`, `move_element`, `set_element`, `delete_element` —
   layer and element editing.
-- `get_scene`, `export_svg`, `save_project`, `load_project` — inspect and ship.
+- `get_scene`, `describe_scene`, `export_svg`, `save_project`, `load_project` — inspect and ship.
 - `undo`, `redo`, `clear_layer`, `select_layer` — editing control.
 
 Call `tools/list` for the exact schemas. Coordinates are page pixels on a

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::character::CharacterColorRole;
+
 /// A single sampled point on a drawing stroke.
 ///
 /// Pressure, tilt, rotation and velocity are the inputs a real brush engine
@@ -199,6 +201,10 @@ pub struct Stroke {
     /// 0..1 opacity multiplier applied on top of color alpha.
     #[serde(default = "one")]
     pub opacity: f32,
+    #[serde(default)]
+    pub character_id: Option<String>,
+    #[serde(default)]
+    pub character_color_role: Option<CharacterColorRole>,
 }
 
 fn one() -> f32 {
@@ -216,6 +222,8 @@ impl Stroke {
             erase: false,
             taper: 1.0,
             opacity: 1.0,
+            character_id: None,
+            character_color_role: None,
         }
     }
 
@@ -229,6 +237,8 @@ impl Stroke {
             erase: true,
             taper: 1.0,
             opacity: 1.0,
+            character_id: None,
+            character_color_role: None,
         }
     }
 
@@ -242,6 +252,8 @@ impl Stroke {
             erase: false,
             taper: 1.0,
             opacity: 1.0,
+            character_id: None,
+            character_color_role: None,
         }
     }
 

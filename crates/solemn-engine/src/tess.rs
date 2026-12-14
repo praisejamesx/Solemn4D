@@ -307,6 +307,8 @@ mod tests {
             erase: false,
             taper: 1.0,
             opacity: 1.0,
+            character_id: None,
+            character_color_role: None,
         }
     }
 
@@ -379,6 +381,8 @@ mod tests {
             erase: false,
             taper: 0.0,
             opacity: 1.0,
+            character_id: None,
+            character_color_role: None,
         };
         let m = tessellate_stroke(&flat);
         assert_eq!(m.vtx.len(), 4);

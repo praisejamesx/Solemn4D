@@ -31,9 +31,9 @@ pub struct Document {
     #[serde(default)]
     pub snapshots: HashMap<String, Value>,
     #[serde(skip)]
-    undo_stack: Vec<Page>,
+    undo_stack: Vec<DocumentState>,
     #[serde(skip)]
-    redo_stack: Vec<Page>,
+    redo_stack: Vec<DocumentState>,
     // ── live agent drawing ─────────────────────────────────────────
     #[serde(skip)]
     pub agent_session: Option<String>,
@@ -51,6 +51,12 @@ pub struct AgentStroke {
     pub width: f32,
     pub session: String,
     pub t: f32, // 0..1 completion along the stroke
+}
+
+#[derive(Clone, Debug)]
+struct DocumentState {
+    page: Page,
+    characters: Vec<crate::character::CharacterModel>,
 }
 
 impl Default for Document {
@@ -98,10 +104,13 @@ impl Document {
 
     // ── history ─────────────────────────────────────────────────────
 
-    /// Snapshot the current page before a logical edit. Call once per edit,
+    /// Snapshot the editable document state before a logical edit. Call once per edit,
     /// not once per pointer sample.
     pub fn begin_undo(&mut self) {
-        self.undo_stack.push(self.page.clone());
+        self.undo_stack.push(DocumentState {
+            page: self.page.clone(),
+            characters: self.characters.clone(),
+        });
         if self.undo_stack.len() > 200 {
             self.undo_stack.remove(0);
         }
@@ -110,8 +119,12 @@ impl Document {
 
     pub fn undo(&mut self) -> bool {
         if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.page.clone());
-            self.page = prev;
+            self.redo_stack.push(DocumentState {
+                page: self.page.clone(),
+                characters: self.characters.clone(),
+            });
+            self.page = prev.page;
+            self.characters = prev.characters;
             true
         } else {
             false
@@ -120,8 +133,12 @@ impl Document {
 
     pub fn redo(&mut self) -> bool {
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.page.clone());
-            self.page = next;
+            self.undo_stack.push(DocumentState {
+                page: self.page.clone(),
+                characters: self.characters.clone(),
+            });
+            self.page = next.page;
+            self.characters = next.characters;
             true
         } else {
             false
