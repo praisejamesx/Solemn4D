@@ -11,6 +11,7 @@ pub mod canvas;
 pub mod character;
 pub mod comic;
 pub mod command;
+pub mod construct;
 pub mod document;
 pub mod font;
 pub mod form;
