@@ -16,6 +16,7 @@ pub mod document;
 pub mod font;
 pub mod form;
 pub mod kernel;
+pub mod lang;
 pub mod project;
 pub mod raster;
 pub mod render_png;
