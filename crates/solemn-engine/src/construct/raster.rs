@@ -249,16 +249,29 @@ fn role_alpha(role: Role) -> f32 {
     }
 }
 
+/// Flatten a fill path to its exact polygon vertices (sampling cubics lightly).
+fn flatten_polygon(path: &Path) -> Vec<V2> {
+    let mut out = Vec::with_capacity(path.segments.len());
+    for seg in &path.segments {
+        match seg {
+            crate::construct::Segment::Line { from, .. } => out.push(*from),
+            crate::construct::Segment::Cubic { .. } => {
+                let n = 10usize;
+                for k in 0..n {
+                    out.push(seg.eval(k as f32 / n as f32));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Rasterize a single mark into an existing image.
 pub fn rasterize_mark_into(mark: &Mark, img: &mut RgbaImage) {
     let alpha = role_alpha(mark.role);
 
     let poly = if mark.fill {
-        mark.path
-            .sample_uniform(72)
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect()
+        flatten_polygon(&mark.path)
     } else {
         let pts = sample_stroke(&mark.path, &mark.width, mark.brush, 48);
         stroke_outline(&pts, mark.brush.and_then(|b| b.nib))

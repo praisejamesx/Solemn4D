@@ -334,44 +334,33 @@ impl Path {
     /// Returns (point, t_global, width_param) where t_global is the
     /// normalized position along the whole path.
     pub fn sample_uniform(&self, n: usize) -> Vec<(V2, f32)> {
+        let n = n.max(1);
         let total = self.length();
-        if total < 1e-6 {
-            return vec![(V2::ZERO, 0.0)];
+        if total < 1e-6 || self.segments.is_empty() {
+            let p = self.segments.first().map(|s| s.eval(0.0)).unwrap_or(V2::ZERO);
+            return vec![(p, 0.0)];
+        }
+        // Cumulative arc length at the end of each segment.
+        let mut cum = Vec::with_capacity(self.segments.len());
+        let mut acc = 0.0f32;
+        for seg in &self.segments {
+            acc += seg.length();
+            cum.push(acc);
         }
         let mut out = Vec::with_capacity(n + 1);
-        let mut remaining = n;
-        let mut acc_len = 0.0;
-
-        for seg in &self.segments {
-            let seg_len = seg.length();
-            let seg_n = if seg_len < 1e-6 {
-                0
-            } else {
-                ((seg_len / total) * n as f32).round() as usize
-            };
-            if seg_n == 0 {
-                continue;
+        let mut si = 0usize;
+        let mut prev = 0.0f32;
+        for k in 0..=n {
+            let target = total * k as f32 / n as f32;
+            while si + 1 < self.segments.len() && cum[si] < target {
+                prev = cum[si];
+                si += 1;
             }
-            let seg_samples = seg.sample(seg_n);
-            let seg_len_seg = seg.length();
-            for (pt, t_seg) in seg_samples {
-                let t_global = (acc_len + t_seg * seg_len_seg) / total;
-                out.push((pt, t_global));
-            }
-            acc_len += seg_len_seg;
-            remaining = remaining.saturating_sub(seg_n);
+            let seg = &self.segments[si];
+            let seg_len = (cum[si] - prev).max(1e-6);
+            let local = ((target - prev) / seg_len).clamp(0.0, 1.0);
+            out.push((seg.eval(local), (target / total).clamp(0.0, 1.0)));
         }
-
-        // Ensure endpoints present.
-        if let Some(first_seg) = self.segments.first() {
-            let start = first_seg.eval(0.0);
-            out.insert(0, (start, 0.0));
-        }
-        if let Some(last_seg) = self.segments.last() {
-            let end = last_seg.eval(1.0);
-            out.push((end, 1.0));
-        }
-
         out
     }
 }
@@ -737,6 +726,8 @@ impl Camera {
 pub mod raster;
 pub mod constraint;
 pub mod field;
+pub mod fieldlang;
+pub mod inklang;
 pub mod figure;
 pub mod head;
 pub mod shade;

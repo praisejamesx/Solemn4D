@@ -192,3 +192,54 @@ The bet is that the representation class of drawing is **not** a dense pixel dis
 - Marr, D. & Hildreth, E. (1980). Theory of edge detection. *Proc. R. Soc. B*.
 - Olshausen, B. & Field, D. (1996). Emergence of simple-cell receptive field properties by learning a sparse code for natural images. *Nature* 381.
 - Song, Y., Sohl-Dickstein, J., Kingma, D., Kumar, A., Ermon, S. & Poole, B. (2021). Score-based generative modeling through stochastic differential equations. *ICLR*.
+
+## 8. Addendum: realized engine and first cover (No. 01 - The Sentinel)
+
+The finite-means core is now implemented as engine modules, and the first
+original cover is produced by an Ink program evaluated by that engine. No
+picture-specific Rust types exist: the Rust library knows only fields,
+distinction-to-ink operators, and the Ink term interpreter.
+
+- `construct::fieldlang` - scalar field algebra (`F`: circle, ellipse, capsule,
+  taper, polygon, union, smooth-min, sub, inter, shift, scale), Catmull-Rom
+  curves/ribbons, marching-squares zero-contour extraction, and ink operators:
+  `fill_field` (iso-contour fills), `rim_strokes` (quantized normal-facing
+  silhouette runs), `radial_hatch` (field-clipped pleat/ray hatch),
+  `halftone_sphere` (Ben-Day dots from Lambert shading of a sphere normal),
+  stroke/dot/glint builders, and a continuous `Backdrop` color field.
+- `construct::inklang` - Ink, an S-expression term language whose atoms are
+  numbers, colors, fields and lists; forms include `def/defn/fn/let/if/do`,
+  `map/range/nth`, field constructors and operators, and ink quantizers. Every
+  mark carries a draw-on time `tau`, so the same program is both a still and a
+  process animation.
+- `examples/field_cover` + `ink/cover.ink` - a 16.6 KB Ink program (543 forms)
+  composing backdrop gradient/halos, 190 deterministic stars, moon disc +
+  craters + halftone quantizer, cloud bands, city skyline with pagoda and
+  lit windows, brick rooftop ledge, the sentinel silhouette field (cloak, coat,
+  limbs, conical hat, crimson scarf ribbons, katana) and its extracted rim
+  lights, folds, radial hat/pleat hatch, glints and wind flecks.
+
+Measured on the release build (Windows, x86_64 GNU toolchain):
+
+- Ink evaluation (fields -> distinctions -> marks): ~0.84 s
+- Marks emitted: 2145 (1910 fills, 235 strokes); roles: 1740 flat, 153 interior,
+  40 contour, 212 accent
+- Raster 2000x3000 (2x SSAA): ~0.72 s; reduce to 1000x1500: ~0.15 s;
+  1x raster 1000x1500: ~0.20 s
+- Process animation (84 frames at 500x750, GIF): ~9.2 s, dominated by GIF
+  encoding
+- Determinism: two independent runs produce bit-identical images
+  (FNV-1a big `4a8df94c2ed19ba0`, final `f2fda8211192234b`,
+  1x `4bba7da5c739cd59`)
+
+Two rasterizer-layer defects were found and fixed while realizing the cover:
+`Path::sample_uniform` previously dropped segments shorter than total/n; it now
+resamples by cumulative arc length, and fill rasterization flattens path
+vertices directly rather than resampling.
+
+Honest status: the operator set and determinism/locality guarantees are now
+real, and the program draws the cover from fields through distinctions. The
+aesthetic codebook itself (which composition, which distinctions, which
+quantization) is still authored by hand in Ink; closing the pro-artist gap in
+the sense of the benchmark protocol in Section 5 remains the open empirical
+program, not a solved result.

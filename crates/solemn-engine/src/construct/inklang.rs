@@ -1,0 +1,911 @@
+//! Ink — the surface term language of the finite-means drawing engine.
+//!
+//! Programs are S-expressions. Atoms are numbers, colors, and field carriers;
+//! operators compose fields (`union`, `smooth`, `sub`, ...), extract
+//! distinctions (`fill`, `rim`, `radial-hatch`, `halftone-sphere`) and quantize
+//! them into Marks with a draw-on time `tau`. Evaluation yields an ordered
+//! mark program plus an optional continuous `Backdrop` field.
+//!
+//! Nothing in this module knows about any particular picture.
+
+use crate::construct::fieldlang::*;
+use crate::construct::{Color, Mark, Role, V2};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+// ── AST ─────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Num(f32),
+    Col(Color),
+    Sym(String),
+    List(Vec<Expr>),
+}
+
+// ── Values ──────────────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+pub enum Value {
+    Num(f32),
+    Vec(V2),
+    Col(Color),
+    Sym(String),
+    List(Vec<Value>),
+    Field(Rc<F>),
+    Fn(Rc<Lambda>),
+    Nil,
+}
+
+impl Value {
+    fn kind(&self) -> &'static str {
+        match self {
+            Value::Num(_) => "number",
+            Value::Vec(_) => "vector",
+            Value::Col(_) => "color",
+            Value::Sym(_) => "symbol",
+            Value::List(_) => "list",
+            Value::Field(_) => "field",
+            Value::Fn(_) => "function",
+            Value::Nil => "nil",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Lambda {
+    params: Vec<String>,
+    body: Vec<Expr>,
+    env: Rc<RefCell<Env>>,
+}
+
+pub struct Env {
+    vars: HashMap<String, Value>,
+    parent: Option<Rc<RefCell<Env>>>,
+}
+
+impl Env {
+    fn new(parent: Option<Rc<RefCell<Env>>>) -> Rc<RefCell<Env>> {
+        Rc::new(RefCell::new(Env { vars: HashMap::new(), parent }))
+    }
+    fn get(env: &Rc<RefCell<Env>>, name: &str) -> Option<Value> {
+        let (found, parent) = {
+            let e = env.borrow();
+            (e.vars.get(name).cloned(), e.parent.clone())
+        };
+        if found.is_some() {
+            found
+        } else {
+            parent.and_then(|p| Env::get(&p, name))
+        }
+    }
+    fn set(env: &Rc<RefCell<Env>>, name: &str, v: Value) {
+        env.borrow_mut().vars.insert(name.to_string(), v);
+    }
+}
+
+// ── Parser ──────────────────────────────────────────────────────────────────
+
+pub fn parse_all(src: &str) -> Result<Vec<Expr>, String> {
+    let cleaned: Vec<String> = src
+        .lines()
+        .map(|l| match l.find(';') {
+            Some(i) => l[..i].to_string(),
+            None => l.to_string(),
+        })
+        .collect();
+    let cleaned = cleaned.join("\n");
+    let toks = tokenize(&cleaned);
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < toks.len() {
+        out.push(parse_expr(&toks, &mut i)?);
+    }
+    Ok(out)
+}
+
+fn tokenize(src: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in src.chars() {
+        match ch {
+            '(' | ')' => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                out.push(ch.to_string());
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_color(h: &str) -> Result<Color, String> {
+    let byte = |i: usize| -> Result<f32, String> {
+        if i + 2 > h.len() {
+            return Err(format!("bad hex color #{h}"));
+        }
+        u8::from_str_radix(&h[i..i + 2], 16)
+            .map(|v| v as f32 / 255.0)
+            .map_err(|_| format!("bad hex color #{h}"))
+    };
+    if h.len() >= 6 {
+        let a = if h.len() >= 8 { byte(6)? } else { 1.0 };
+        Ok([byte(0)?, byte(2)?, byte(4)?, a])
+    } else {
+        Err(format!("bad color #{h}"))
+    }
+}
+
+fn parse_expr(toks: &[String], i: &mut usize) -> Result<Expr, String> {
+    if *i >= toks.len() {
+        return Err("unexpected end of input".into());
+    }
+    let t = toks[*i].clone();
+    *i += 1;
+    if t == "(" {
+        let mut list = Vec::new();
+        while *i < toks.len() && toks[*i] != ")" {
+            list.push(parse_expr(toks, i)?);
+        }
+        if *i >= toks.len() {
+            return Err("missing `)`".into());
+        }
+        *i += 1;
+        Ok(Expr::List(list))
+    } else if t == ")" {
+        Err("unexpected `)`".into())
+    } else if let Some(hex) = t.strip_prefix('#') {
+        Ok(Expr::Col(parse_color(hex)?))
+    } else if let Ok(n) = t.parse::<f32>() {
+        Ok(Expr::Num(n))
+    } else {
+        Ok(Expr::Sym(t))
+    }
+}
+
+// ── Evaluation context / result ─────────────────────────────────────────────
+
+pub struct InkCtx {
+    pub marks: Vec<Mark>,
+    pub backdrop: Backdrop,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub struct InkProgram {
+    pub marks: Vec<Mark>,
+    pub backdrop: Backdrop,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Evaluate an Ink program at design size (w, h).
+pub fn run_ink(src: &str, w: f32, h: f32) -> Result<InkProgram, String> {
+    let forms = parse_all(src)?;
+    let root = Env::new(None);
+    Env::set(&root, "W", Value::Num(w));
+    Env::set(&root, "H", Value::Num(h));
+    Env::set(&root, "nil", Value::Nil);
+    for role in ["flat", "contour", "interior", "hatch", "accent", "construction"] {
+        Env::set(&root, role, Value::Sym(role.to_string()));
+    }
+    let mut ctx = InkCtx { marks: Vec::new(), backdrop: Backdrop::default(), w, h };
+    for form in &forms {
+        eval(form, &root, &mut ctx)?;
+    }
+    Ok(InkProgram { marks: ctx.marks, backdrop: ctx.backdrop, w, h })
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Num(n) => *n != 0.0,
+        Value::Nil => false,
+        Value::List(l) => !l.is_empty(),
+        _ => true,
+    }
+}
+
+fn quote_value(e: &Expr) -> Value {
+    match e {
+        Expr::Num(n) => Value::Num(*n),
+        Expr::Col(c) => Value::Col(*c),
+        Expr::Sym(s) => Value::Sym(s.clone()),
+        Expr::List(l) => Value::List(l.iter().map(quote_value).collect()),
+    }
+}
+
+fn eval(e: &Expr, env: &Rc<RefCell<Env>>, ctx: &mut InkCtx) -> Result<Value, String> {
+    match e {
+        Expr::Num(n) => Ok(Value::Num(*n)),
+        Expr::Col(c) => Ok(Value::Col(*c)),
+        Expr::Sym(s) => Env::get(env, s).ok_or_else(|| format!("unbound symbol `{s}`")),
+        Expr::List(list) => {
+            if list.is_empty() {
+                return Ok(Value::List(Vec::new()));
+            }
+            if let Expr::Sym(op) = &list[0] {
+                match op.as_str() {
+                    "quote" => {
+                        let arg = list.get(1).ok_or("`quote` needs an argument")?;
+                        return Ok(quote_value(arg));
+                    }
+                    "def" => {
+                        let name = match list.get(1) {
+                            Some(Expr::Sym(s)) => s.clone(),
+                            _ => return Err("`def` expects a symbol name".into()),
+                        };
+                        let v = eval(list.get(2).ok_or("`def` needs a value")?, env, ctx)?;
+                        Env::set(env, &name, v);
+                        return Ok(Value::Nil);
+                    }
+                    "defn" => {
+                        let name = match list.get(1) {
+                            Some(Expr::Sym(s)) => s.clone(),
+                            _ => return Err("`defn` expects a symbol name".into()),
+                        };
+                        let params = param_list(list.get(2).ok_or("`defn` needs a parameter list")?)?;
+                        let lam = Lambda { params, body: list[3..].to_vec(), env: env.clone() };
+                        Env::set(env, &name, Value::Fn(Rc::new(lam)));
+                        return Ok(Value::Nil);
+                    }
+                    "fn" => {
+                        let params = param_list(list.get(1).ok_or("`fn` needs a parameter list")?)?;
+                        let lam = Lambda { params, body: list[2..].to_vec(), env: env.clone() };
+                        return Ok(Value::Fn(Rc::new(lam)));
+                    }
+                    "let" => {
+                        let child = Env::new(Some(env.clone()));
+                        let binds = match list.get(1) {
+                            Some(Expr::List(b)) => b,
+                            _ => return Err("`let` expects a binding list".into()),
+                        };
+                        for b in binds {
+                            let pair = match b {
+                                Expr::List(p) if p.len() == 2 => p,
+                                _ => return Err("`let` binding must be (name value)".into()),
+                            };
+                            let name = match &pair[0] {
+                                Expr::Sym(s) => s.clone(),
+                                _ => return Err("`let` binding name must be a symbol".into()),
+                            };
+                            let v = eval(&pair[1], &child, ctx)?;
+                            Env::set(&child, &name, v);
+                        }
+                        let mut last = Value::Nil;
+                        for body in list.iter().skip(2) {
+                            last = eval(body, &child, ctx)?;
+                        }
+                        return Ok(last);
+                    }
+                    "if" => {
+                        let cond = eval(list.get(1).ok_or("`if` needs a condition")?, env, ctx)?;
+                        if truthy(&cond) {
+                            if let Some(then_e) = list.get(2) {
+                                return eval(then_e, env, ctx);
+                            }
+                            return Ok(Value::Nil);
+                        } else if let Some(else_e) = list.get(3) {
+                            return eval(else_e, env, ctx);
+                        }
+                        return Ok(Value::Nil);
+                    }
+                    "do" => {
+                        let mut last = Value::Nil;
+                        for body in list.iter().skip(1) {
+                            last = eval(body, env, ctx)?;
+                        }
+                        return Ok(last);
+                    }
+                    _ => {}
+                }
+            }
+            let head = match &list[0] {
+                Expr::Sym(s) => match Env::get(env, s) {
+                    Some(v) => v,
+                    None => Value::Sym(s.clone()),
+                },
+                other => eval(other, env, ctx)?,
+            };
+            let mut args = Vec::with_capacity(list.len() - 1);
+            for a in &list[1..] {
+                args.push(eval(a, env, ctx)?);
+            }
+            match head {
+                Value::Fn(lam) => call_lambda(&lam, &args, ctx),
+                Value::Sym(name) => builtin(&name, &args, ctx),
+                other => Err(format!("cannot call a {}", other.kind())),
+            }
+        }
+    }
+}
+
+fn param_list(e: &Expr) -> Result<Vec<String>, String> {
+    match e {
+        Expr::List(items) => {
+            let mut out = Vec::new();
+            for it in items {
+                match it {
+                    Expr::Sym(s) => out.push(s.clone()),
+                    _ => return Err("parameter must be a symbol".into()),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("expected a parameter list".into()),
+    }
+}
+
+fn call_lambda(lam: &Lambda, args: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
+    if args.len() != lam.params.len() {
+        return Err(format!("function expects {} args, got {}", lam.params.len(), args.len()));
+    }
+    let child = Env::new(Some(lam.env.clone()));
+    for (p, a) in lam.params.iter().zip(args) {
+        Env::set(&child, p, a.clone());
+    }
+    let mut last = Value::Nil;
+    for b in &lam.body {
+        last = eval(b, &child, ctx)?;
+    }
+    Ok(last)
+}
+
+// ── Argument helpers ────────────────────────────────────────────────────────
+
+fn need(args: &[Value], n: usize, name: &str) -> Result<(), String> {
+    if args.len() < n {
+        Err(format!("`{name}` needs at least {n} args, got {}", args.len()))
+    } else {
+        Ok(())
+    }
+}
+
+fn as_num(v: &Value) -> Result<f32, String> {
+    match v {
+        Value::Num(n) => Ok(*n),
+        _ => Err(format!("expected number, got {}", v.kind())),
+    }
+}
+
+fn as_col(v: &Value) -> Result<Color, String> {
+    match v {
+        Value::Col(c) => Ok(*c),
+        _ => Err(format!("expected color, got {}", v.kind())),
+    }
+}
+
+fn as_field(v: &Value) -> Result<F, String> {
+    match v {
+        Value::Field(f) => Ok((**f).clone()),
+        _ => Err(format!("expected field, got {}", v.kind())),
+    }
+}
+
+fn as_vec(v: &Value) -> Result<V2, String> {
+    match v {
+        Value::Vec(p) => Ok(*p),
+        _ => Err(format!("expected vector, got {}", v.kind())),
+    }
+}
+
+fn as_role(v: &Value) -> Result<Role, String> {
+    let s = match v {
+        Value::Sym(s) => s.clone(),
+        _ => return Err(format!("expected role symbol, got {}", v.kind())),
+    };
+    match s.as_str() {
+        "flat" => Ok(Role::Flat),
+        "contour" => Ok(Role::Contour),
+        "interior" => Ok(Role::Interior),
+        "hatch" => Ok(Role::Hatch),
+        "accent" => Ok(Role::Accent),
+        "construction" => Ok(Role::Construction),
+        _ => Err(format!("unknown role `{s}`")),
+    }
+}
+
+fn nums_from(args: &[Value]) -> Result<Vec<f32>, String> {
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        out.push(as_num(a)?);
+    }
+    Ok(out)
+}
+
+fn collect_fields(args: &[Value]) -> Result<Vec<F>, String> {
+    let mut out = Vec::new();
+    for a in args {
+        match a {
+            Value::Field(f) => out.push((**f).clone()),
+            Value::List(items) => {
+                for it in items {
+                    out.push(as_field(it)?);
+                }
+            }
+            _ => return Err(format!("expected field or list of fields, got {}", a.kind())),
+        }
+    }
+    Ok(out)
+}
+
+fn points_from(args: &[Value]) -> Result<Vec<V2>, String> {
+    if args.is_empty() {
+        return Ok(Vec::new());
+    }
+    if args.len() == 1 {
+        if let Value::List(items) = &args[0] {
+            if !items.is_empty() && items.iter().all(|v| matches!(v, Value::Num(_))) {
+                let nums = nums_from(items)?;
+                if nums.len() % 2 != 0 {
+                    return Err("point list needs an even number of coordinates".into());
+                }
+                return Ok(nums.chunks(2).map(|c| V2::new(c[0], c[1])).collect());
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(as_vec(it)?);
+            }
+            return Ok(out);
+        }
+    }
+    if args.iter().all(|a| matches!(a, Value::Vec(_))) {
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            out.push(as_vec(a)?);
+        }
+        return Ok(out);
+    }
+    let nums = nums_from(args)?;
+    if nums.len() % 2 != 0 {
+        return Err("point list needs an even number of coordinates".into());
+    }
+    Ok(nums.chunks(2).map(|c| V2::new(c[0], c[1])).collect())
+}
+
+fn ctl3_from(nums: &[f32]) -> Result<Vec<(f32, f32, f32)>, String> {
+    if nums.len() % 3 != 0 {
+        return Err("ribbon controls need (x y r) triples".into());
+    }
+    Ok(nums.chunks(3).map(|c| (c[0], c[1], c[2])).collect())
+}
+
+// ── Builtins ────────────────────────────────────────────────────────────────
+
+fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
+    let fnum = |i: usize| -> Result<f32, String> {
+        a.get(i).ok_or_else(|| format!("`{name}` missing arg {i}")).and_then(as_num)
+    };
+    let fcol = |i: usize| -> Result<Color, String> {
+        a.get(i).ok_or_else(|| format!("`{name}` missing arg {i}")).and_then(as_col)
+    };
+    let ffield = |i: usize| -> Result<F, String> {
+        a.get(i).ok_or_else(|| format!("`{name}` missing arg {i}")).and_then(as_field)
+    };
+
+    match name {
+        // ---- arithmetic & logic -------------------------------------------
+        "+" => {
+            let mut s = 0.0f32;
+            for v in a {
+                s += as_num(v)?;
+            }
+            Ok(Value::Num(s))
+        }
+        "-" => {
+            need(a, 1, name)?;
+            if a.len() == 1 {
+                Ok(Value::Num(-as_num(&a[0])?))
+            } else {
+                let mut s = as_num(&a[0])?;
+                for v in &a[1..] {
+                    s -= as_num(v)?;
+                }
+                Ok(Value::Num(s))
+            }
+        }
+        "*" => {
+            let mut s = 1.0f32;
+            for v in a {
+                s *= as_num(v)?;
+            }
+            Ok(Value::Num(s))
+        }
+        "/" => {
+            need(a, 1, name)?;
+            let mut s = as_num(&a[0])?;
+            for v in &a[1..] {
+                s /= as_num(v)?;
+            }
+            Ok(Value::Num(s))
+        }
+        "min" => {
+            need(a, 2, name)?;
+            let mut s = as_num(&a[0])?;
+            for v in &a[1..] {
+                s = s.min(as_num(v)?);
+            }
+            Ok(Value::Num(s))
+        }
+        "max" => {
+            need(a, 2, name)?;
+            let mut s = as_num(&a[0])?;
+            for v in &a[1..] {
+                s = s.max(as_num(v)?);
+            }
+            Ok(Value::Num(s))
+        }
+        "abs" => Ok(Value::Num(fnum(0)?.abs())),
+        "floor" => Ok(Value::Num(fnum(0)?.floor())),
+        "ceil" => Ok(Value::Num(fnum(0)?.ceil())),
+        "sqrt" => Ok(Value::Num(fnum(0)?.max(0.0).sqrt())),
+        "sin" => Ok(Value::Num(fnum(0)?.sin())),
+        "cos" => Ok(Value::Num(fnum(0)?.cos())),
+        "atan2" => {
+            need(a, 2, name)?;
+            Ok(Value::Num(fnum(0)?.atan2(fnum(1)?)))
+        }
+        "pow" => {
+            need(a, 2, name)?;
+            Ok(Value::Num(fnum(0)?.powf(fnum(1)?)))
+        }
+        "lerp" => {
+            need(a, 3, name)?;
+            let (x, y, t) = (fnum(0)?, fnum(1)?, fnum(2)?);
+            Ok(Value::Num(x + (y - x) * t))
+        }
+        "clamp" => {
+            need(a, 3, name)?;
+            Ok(Value::Num(fnum(0)?.clamp(fnum(1)?, fnum(2)?)))
+        }
+        "frac" => {
+            let x = fnum(0)?;
+            Ok(Value::Num(x - x.floor()))
+        }
+        "hash" => {
+            need(a, 2, name)?;
+            Ok(Value::Num(ihash(fnum(0)? as u32, fnum(1)? as u32)))
+        }
+        "<" => { need(a, 2, name)?; Ok(Value::Num(if fnum(0)? < fnum(1)? { 1.0 } else { 0.0 })) }
+        ">" => { need(a, 2, name)?; Ok(Value::Num(if fnum(0)? > fnum(1)? { 1.0 } else { 0.0 })) }
+        "<=" => { need(a, 2, name)?; Ok(Value::Num(if fnum(0)? <= fnum(1)? { 1.0 } else { 0.0 })) }
+        ">=" => { need(a, 2, name)?; Ok(Value::Num(if fnum(0)? >= fnum(1)? { 1.0 } else { 0.0 })) }
+        "=" => { need(a, 2, name)?; Ok(Value::Num(if (fnum(0)? - fnum(1)?).abs() < 1e-6 { 1.0 } else { 0.0 })) }
+        "not" => Ok(Value::Num(if truthy(a.get(0).unwrap_or(&Value::Nil)) { 0.0 } else { 1.0 })),
+
+        // ---- colors ---------------------------------------------------------
+        "rgb" => {
+            need(a, 3, name)?;
+            Ok(Value::Col([fnum(0)?, fnum(1)?, fnum(2)?, 1.0]))
+        }
+        "rgba" => {
+            need(a, 4, name)?;
+            Ok(Value::Col([fnum(0)?, fnum(1)?, fnum(2)?, fnum(3)?]))
+        }
+        "alpha" => {
+            need(a, 2, name)?;
+            let c = fcol(0)?;
+            Ok(Value::Col([c[0], c[1], c[2], fnum(1)?]))
+        }
+
+        // ---- vectors & lists -------------------------------------------------
+        "vec" | "pt" => {
+            need(a, 2, name)?;
+            Ok(Value::Vec(V2::new(fnum(0)?, fnum(1)?)))
+        }
+        "vx" => Ok(Value::Num(as_vec(a.get(0).ok_or("`vx` missing arg")?)?.x)),
+        "vy" => Ok(Value::Num(as_vec(a.get(0).ok_or("`vy` missing arg")?)?.y)),
+        "list" => Ok(Value::List(a.to_vec())),
+        "len" => match a.get(0) {
+            Some(Value::List(l)) => Ok(Value::Num(l.len() as f32)),
+            _ => Err("`len` expects a list".into()),
+        },
+        "nth" => {
+            need(a, 2, name)?;
+            let i = fnum(0)? as usize;
+            match a.get(1) {
+                Some(Value::List(l)) => l.get(i).cloned().ok_or_else(|| format!("`nth` index {i} out of range")),
+                _ => Err("`nth` expects a list".into()),
+            }
+        }
+        "concat" => {
+            let mut out = Vec::new();
+            for v in a {
+                match v {
+                    Value::List(l) => out.extend(l.iter().cloned()),
+                    other => out.push(other.clone()),
+                }
+            }
+            Ok(Value::List(out))
+        }
+        "range" => {
+            need(a, 2, name)?;
+            let start = fnum(0)?;
+            let end = fnum(1)?;
+            let step = if a.len() >= 3 { fnum(2)? } else { 1.0 };
+            if step == 0.0 {
+                return Err("`range` step cannot be 0".into());
+            }
+            let mut out = Vec::new();
+            let mut x = start;
+            let mut guard = 0;
+            while (step > 0.0 && x < end - 1e-6) || (step < 0.0 && x > end + 1e-6) {
+                out.push(Value::Num(x));
+                x += step;
+                guard += 1;
+                if guard > 200_000 {
+                    break;
+                }
+            }
+            Ok(Value::List(out))
+        }
+        "map" => {
+            need(a, 2, name)?;
+            let lam = match &a[0] {
+                Value::Fn(l) => l.clone(),
+                _ => return Err("`map` expects a function as first argument".into()),
+            };
+            let items = match &a[1] {
+                Value::List(l) => l.clone(),
+                _ => return Err("`map` expects a list as second argument".into()),
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(call_lambda(&lam, &[it], ctx)?);
+            }
+            Ok(Value::List(out))
+        }
+
+        // ---- field carriers & operators --------------------------------------
+        "circle" => {
+            need(a, 3, name)?;
+            Ok(Value::Field(Rc::new(F::circle(V2::new(fnum(0)?, fnum(1)?), fnum(2)?))))
+        }
+        "ellipse" => {
+            need(a, 5, name)?;
+            Ok(Value::Field(Rc::new(F::ellipse(
+                V2::new(fnum(0)?, fnum(1)?), fnum(2)?, fnum(3)?, fnum(4)?.to_radians(),
+            ))))
+        }
+        "capsule" => {
+            need(a, 5, name)?;
+            Ok(Value::Field(Rc::new(F::capsule(
+                V2::new(fnum(0)?, fnum(1)?), V2::new(fnum(2)?, fnum(3)?), fnum(4)?,
+            ))))
+        }
+        "taper" => {
+            need(a, 6, name)?;
+            Ok(Value::Field(Rc::new(F::taper(
+                V2::new(fnum(0)?, fnum(1)?), V2::new(fnum(2)?, fnum(3)?), fnum(4)?, fnum(5)?,
+            ))))
+        }
+        "rect" => {
+            need(a, 4, name)?;
+            Ok(Value::Field(Rc::new(F::rect(fnum(0)?, fnum(1)?, fnum(2)?, fnum(3)?))))
+        }
+        "poly" => {
+            let nums = nums_from(a)?;
+            if nums.len() % 2 != 0 {
+                return Err("`poly` needs an even number of coordinates".into());
+            }
+            let pts: Vec<V2> = nums.chunks(2).map(|c| V2::new(c[0], c[1])).collect();
+            Ok(Value::Field(Rc::new(F::poly(pts))))
+        }
+        "blob" => {
+            need(a, 1, name)?;
+            let per = fnum(0)?.max(1.0) as usize;
+            let nums = nums_from(&a[1..])?;
+            if nums.len() % 2 != 0 {
+                return Err("`blob` needs an even number of coordinates".into());
+            }
+            let ctrl: Vec<V2> = nums.chunks(2).map(|c| V2::new(c[0], c[1])).collect();
+            Ok(Value::Field(Rc::new(F::poly(cr_points(&ctrl, per, true)))))
+        }
+        "ribbon" => {
+            need(a, 2, name)?;
+            let per = fnum(0)?.max(1.0) as usize;
+            let k = fnum(1)?;
+            let nums = nums_from(&a[2..])?;
+            let ctrl = ctl3_from(&nums)?;
+            Ok(Value::Field(Rc::new(ribbon(&ctrl, per, k))))
+        }
+        "curve" => {
+            need(a, 1, name)?;
+            let per = fnum(0)?.max(1.0) as usize;
+            let nums = nums_from(&a[1..])?;
+            if nums.len() % 2 != 0 {
+                return Err("`curve` needs an even number of coordinates".into());
+            }
+            let ctrl: Vec<V2> = nums.chunks(2).map(|c| V2::new(c[0], c[1])).collect();
+            Ok(Value::List(cr_points(&ctrl, per, false).into_iter().map(Value::Vec).collect()))
+        }
+        "union" => {
+            let fs = collect_fields(a)?;
+            if fs.is_empty() {
+                return Err("`union` needs at least one field".into());
+            }
+            Ok(Value::Field(Rc::new(F::union(fs))))
+        }
+        "smooth" => {
+            need(a, 2, name)?;
+            let k = fnum(0)?;
+            let fs = collect_fields(&a[1..])?;
+            Ok(Value::Field(Rc::new(F::smooth(k, fs))))
+        }
+        "sub" => {
+            need(a, 2, name)?;
+            Ok(Value::Field(Rc::new(F::sub(ffield(0)?, ffield(1)?))))
+        }
+        "inter" => {
+            need(a, 2, name)?;
+            Ok(Value::Field(Rc::new(F::inter(ffield(0)?, ffield(1)?))))
+        }
+        "shift" => {
+            need(a, 3, name)?;
+            Ok(Value::Field(Rc::new(F::shift(ffield(0)?, V2::new(fnum(1)?, fnum(2)?)))))
+        }
+        "scale" => {
+            need(a, 2, name)?;
+            Ok(Value::Field(Rc::new(F::scale(ffield(0)?, fnum(1)?))))
+        }
+
+        // ---- ink: fills from zero contours ------------------------------------
+        "fill" => {
+            need(a, 8, name)?;
+            let f = ffield(0)?;
+            let color = fcol(1)?;
+            let step = fnum(2)?;
+            let tau = fnum(3)?;
+            let b = (fnum(4)?, fnum(5)?, fnum(6)?, fnum(7)?);
+            let ms = fill_field(&f, b, step, color, Role::Flat, tau);
+            ctx.marks.extend(ms);
+            Ok(Value::Nil)
+        }
+        "fill-role" => {
+            need(a, 9, name)?;
+            let role = as_role(a.get(0).ok_or("`fill-role` missing role")?)?;
+            let f = ffield(1)?;
+            let color = fcol(2)?;
+            let step = fnum(3)?;
+            let tau = fnum(4)?;
+            let b = (fnum(5)?, fnum(6)?, fnum(7)?, fnum(8)?);
+            let ms = fill_field(&f, b, step, color, role, tau);
+            ctx.marks.extend(ms);
+            Ok(Value::Nil)
+        }
+
+        // ---- ink: strokes -----------------------------------------------------
+        "stroke" => {
+            need(a, 6, name)?;
+            let color = fcol(0)?;
+            let width = fnum(1)?;
+            let ti = fnum(2)?;
+            let to = fnum(3)?;
+            let tau = fnum(4)?;
+            let pts = points_from(&a[5..])?;
+            if let Some(m) = stroke(&pts, width, color, ti, to, Role::Contour, tau) {
+                ctx.marks.push(m);
+            }
+            Ok(Value::Nil)
+        }
+        "stroke-role" => {
+            need(a, 7, name)?;
+            let role = as_role(a.get(0).ok_or("`stroke-role` missing role")?)?;
+            let color = fcol(1)?;
+            let width = fnum(2)?;
+            let ti = fnum(3)?;
+            let to = fnum(4)?;
+            let tau = fnum(5)?;
+            let pts = points_from(&a[6..])?;
+            if let Some(m) = stroke(&pts, width, color, ti, to, role, tau) {
+                ctx.marks.push(m);
+            }
+            Ok(Value::Nil)
+        }
+        "stroke-closed" => {
+            need(a, 3, name)?;
+            let color = fcol(0)?;
+            let width = fnum(1)?;
+            let tau = fnum(2)?;
+            let pts = points_from(&a[3..])?;
+            if let Some(m) = stroke_closed(&pts, width, color, Role::Contour, tau) {
+                ctx.marks.push(m);
+            }
+            Ok(Value::Nil)
+        }
+
+        // ---- ink: dots, glints --------------------------------------------------
+        "dot" => {
+            need(a, 5, name)?;
+            let c = V2::new(fnum(0)?, fnum(1)?);
+            let m = disc(c, fnum(2)?, fcol(3)?, Role::Accent, fnum(4)?);
+            ctx.marks.push(m);
+            Ok(Value::Nil)
+        }
+        "glint" => {
+            need(a, 6, name)?;
+            let c = V2::new(fnum(0)?, fnum(1)?);
+            let ms = glint(c, fnum(2)?, fnum(3)?, fcol(4)?, fnum(5)?);
+            ctx.marks.extend(ms);
+            Ok(Value::Nil)
+        }
+
+        // ---- ink: rim-light extraction -------------------------------------------
+        "rim" => {
+            need(a, 11, name)?;
+            let f = ffield(0)?;
+            let light = V2::new(fnum(1)?, fnum(2)?);
+            let inset = fnum(3)?;
+            let tau0 = fnum(4)?;
+            let tauspan = fnum(5)?;
+            let step = fnum(6)?;
+            let b = (fnum(7)?, fnum(8)?, fnum(9)?, fnum(10)?);
+            let rest = &a[11..];
+            if rest.len() % 3 != 0 || rest.is_empty() {
+                return Err("`rim` levels must be (min color width) triples".into());
+            }
+            let mut levels: Vec<(f32, Color, f32)> = Vec::new();
+            for c in rest.chunks(3) {
+                levels.push((as_num(&c[0])?, as_col(&c[1])?, as_num(&c[2])?));
+            }
+            let ms = rim_strokes(&f, b, step, light, &levels, inset, tau0, tauspan);
+            ctx.marks.extend(ms);
+            Ok(Value::Nil)
+        }
+
+        // ---- ink: quantizers -------------------------------------------------------
+        "halftone-sphere" => {
+            need(a, 13, name)?;
+            let ms = halftone_sphere(
+                fnum(0)?, fnum(1)?, fnum(2)?, fnum(3)?, fnum(4)?, fnum(5)?,
+                fnum(6)?, fnum(7)?, fnum(8)?, fnum(9)?, fcol(10)?, fnum(11)?, fnum(12)?,
+            );
+            ctx.marks.extend(ms);
+            Ok(Value::Nil)
+        }
+        "radial-hatch" => {
+            need(a, 15, name)?;
+            let f = ffield(0)?;
+            let role = as_role(a.get(14).ok_or("`radial-hatch` missing role")?)?;
+            let ms = radial_hatch(
+                &f, fnum(1)?, fnum(2)?, fnum(3)?, fnum(4)?, fnum(5)?.max(0.0) as usize,
+                fnum(6)?, fnum(7)?, fnum(8)?, fcol(9)?, fnum(10)?, fnum(11)?,
+                fnum(12)?, fnum(13)?, role,
+            );
+            ctx.marks.extend(ms);
+            Ok(Value::Nil)
+        }
+
+        // ---- backdrop field ----------------------------------------------------------
+        "vgrad" => {
+            if a.len() % 2 != 0 || a.is_empty() {
+                return Err("`vgrad` needs (y color) pairs".into());
+            }
+            for c in a.chunks(2) {
+                let y = as_num(&c[0])?;
+                let col = as_col(&c[1])?;
+                ctx.backdrop.vstops.push((y, [col[0], col[1], col[2]]));
+            }
+            Ok(Value::Nil)
+        }
+        "halo" => {
+            need(a, 5, name)?;
+            let col = fcol(3)?;
+            ctx.backdrop.halos.push((fnum(0)?, fnum(1)?, fnum(2)?, [col[0], col[1], col[2]], fnum(4)?));
+            Ok(Value::Nil)
+        }
+
+        _ => Err(format!("unknown operator `{name}`")),
+    }
+}
+
