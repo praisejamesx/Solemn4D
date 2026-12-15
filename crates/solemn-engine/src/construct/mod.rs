@@ -736,6 +736,7 @@ impl Camera {
 
 pub mod raster;
 pub mod constraint;
+pub mod figure;
 pub mod head;
 pub mod shade;
 pub mod relief;
