@@ -4,7 +4,7 @@
 //! Pose angles are applied as forward kinematics around each joint's parent,
 //! then bone rest-length constraints refine the result.
 
-use crate::construct::{Distinction, V2};
+use crate::construct::{Distinction, Path, V2};
 
 pub const JOINTS: usize = 14;
 
@@ -177,4 +177,49 @@ impl Figure {
     pub fn joint(&self, j: Joint) -> V2 {
         self.joints[j as usize]
     }
+}
+
+/// Tapered capsule tube between two joints (limb).
+pub fn limb_tube(a: V2, b: V2, ra: f32, rb: f32) -> Path {
+    let d = b.sub(a);
+    let len = d.len().max(1e-3);
+    let dir = d.mul(1.0 / len);
+    let n = dir.perp();
+    let cap = 14;
+    let mut pts: Vec<V2> = Vec::new();
+    for k in 0..=cap {
+        let ang = std::f32::consts::PI * (k as f32 / cap as f32);
+        pts.push(a.add(n.mul(ra * ang.cos())).sub(dir.mul(ra * ang.sin())));
+    }
+    pts.push(b.sub(n.mul(rb)));
+    for k in 0..=cap {
+        let ang = std::f32::consts::PI * (k as f32 / cap as f32);
+        pts.push(b.add(n.mul(-rb * ang.cos())).add(dir.mul(rb * ang.sin())));
+    }
+    Path::polygon(&pts)
+}
+
+/// Torso mass: shoulders → hips quad, closed spline.
+pub fn torso_path(f: &Figure, width_scale: f32) -> Path {
+    let ls = f.joint(Joint::LShoulder);
+    let rs = f.joint(Joint::RShoulder);
+    let lh = f.joint(Joint::LHip);
+    let rh = f.joint(Joint::RHip);
+    let mid_sh = ls.add(rs).mul(0.5);
+    let mid_hp = lh.add(rh).mul(0.5);
+    let to_hip = mid_hp.sub(mid_sh).norm();
+    let to_side = to_hip.perp();
+    let sh_w = ls.sub(rs).len() * 0.5 * width_scale;
+    let hp_w = lh.sub(rh).len() * 0.5 * width_scale;
+    Path::closed_spline(&[
+        mid_sh.sub(to_side.mul(sh_w)),
+        mid_sh.add(to_side.mul(sh_w)),
+        mid_hp.add(to_side.mul(hp_w)),
+        mid_hp.sub(to_side.mul(hp_w)),
+    ])
+}
+
+/// Head mass: circle centered on the head joint.
+pub fn head_path(f: &Figure, radius: f32) -> Path {
+    Path::ellipse(f.joint(Joint::Head), radius, radius)
 }

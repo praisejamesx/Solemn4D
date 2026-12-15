@@ -6,7 +6,10 @@
 
 use image::{Rgba, RgbaImage};
 use solemn_engine::construct::shade::{lattice, radial_web};
-use solemn_engine::construct::{raster, Brush, Color, Mark, Path, Role, V2};
+use solemn_engine::construct::{
+    constraint::Solver, figure::{Figure, Joint, JOINTS, head_path, limb_tube, torso_path},
+    raster, Brush, Color, Distinction, Mark, Path, Role, V2,
+};
 
 const INK: Color = [0.03, 0.03, 0.05, 1.0];
 const RED: Color = [0.80, 0.11, 0.13, 1.0];
@@ -159,163 +162,188 @@ fn main() {
         }
     }
 
-    // ── Figure geometry ─────────────────────────────────────────────────
-    let hc = V2::new(420.0, 330.0);
-    let mrx = 126.0;
-    let mry = 150.0;
-    // Tilt the whole head toward the raised hand for a bit of life.
-    let head_pivot = V2::new(420.0, 540.0);
-    let tilt = -0.10f32;
-    let (ts, tc) = tilt.sin_cos();
-    let rot = move |p: V2| {
-        let d = p.sub(head_pivot);
-        V2::new(
-            head_pivot.x + d.x * tc - d.y * ts,
-            head_pivot.y + d.x * ts + d.y * tc,
-        )
-    };
-    let mp = move |u: f32, v: f32| rot(V2::new(hc.x + u * mrx, hc.y + v * mry));
+    // ── Figure via solved skeleton ──
+    let height = 900.0;
+    let offset = V2::new(0.0, 240.0);
+    // Pose: right arm raised thwip, left arm slightly out.
+    let mut pose = [0.0f32; JOINTS];
+    pose[Joint::RShoulder as usize] = -0.85;
+    pose[Joint::RElbow as usize] = 0.55;
+    pose[Joint::LShoulder as usize] = 0.15;
+    let fig = Figure::with_pose(height, &pose);
 
-    let torso = Path::closed_spline(&[
-        V2::new(200.0, 622.0),
-        V2::new(320.0, 578.0),
-        V2::new(420.0, 568.0),
-        V2::new(520.0, 578.0),
-        V2::new(640.0, 616.0),
-        V2::new(660.0, 810.0),
-        V2::new(566.0, 1000.0),
-        V2::new(500.0, 1110.0),
-        V2::new(340.0, 1110.0),
-        V2::new(274.0, 1000.0),
-        V2::new(180.0, 810.0),
-    ]);
+    let mut solver = Solver::new();
+    let mut ids = [0usize; JOINTS];
+    for j in 0..JOINTS {
+        let p = fig.joints[j].add(offset);
+        ids[j] = solver.add_point_var(p.x, p.y);
+    }
+    let mut dists: Vec<Distinction> = Vec::new();
+    for bone in &fig.bones {
+        dists.push(Distinction::Equidistant {
+            a: ids[bone.a as usize],
+            b: ids[bone.b as usize],
+            distance: bone.rest_len,
+        });
+    }
+    let _ = solver.solve(&dists, 50, 1e-4);
+    let p = |j: Joint| solver.point(ids[j as usize]);
 
-    // The left arm is tucked at the side — only the deltoid cap reads.
-    let l_shoulder = capsule(V2::new(252.0, 648.0), V2::new(196.0, 792.0), 56.0, 50.0);
-    let r_upper = capsule(V2::new(622.0, 612.0), V2::new(758.0, 504.0), 48.0, 40.0);
-    let r_fore = capsule(V2::new(746.0, 512.0), V2::new(802.0, 320.0), 42.0, 30.0);
-    let r_hand = capsule(V2::new(802.0, 320.0), V2::new(816.0, 272.0), 32.0, 26.0);
-    let f1 = capsule(V2::new(816.0, 272.0), V2::new(844.0, 206.0), 11.0, 6.0);
-    let f2 = capsule(V2::new(816.0, 272.0), V2::new(862.0, 238.0), 11.0, 6.0);
-
-    // ── Left shoulder cap ──
-    marks.push(Mark::fill(l_shoulder.clone(), BLUE_SH));
-    marks.push(Mark::brush(l_shoulder.clone(), Brush::round(5.0).with_taper(0.08, 0.08), INK));
-
-    // ── Right arm ──
-    marks.push(Mark::fill(r_upper.clone(), BLUE));
-    marks.push(Mark::brush(r_upper.clone(), Brush::round(5.0).with_taper(0.06, 0.06), INK));
-    marks.push(Mark::fill(r_fore.clone(), RED));
-    marks.push(Mark::brush(r_fore.clone(), Brush::round(5.0).with_taper(0.06, 0.06), INK));
-    marks.push(Mark::fill(r_hand.clone(), RED));
-    marks.push(Mark::brush(r_hand.clone(), Brush::round(5.0).with_taper(0.06, 0.06), INK));
+    // Limbs: blue upper arms, red forearms/hands.
+    marks.push(Mark::fill(
+        limb_tube(p(Joint::LShoulder), p(Joint::LElbow), 45.0, 36.0),
+        BLUE_SH,
+    ));
+    marks.push(Mark::brush(
+        limb_tube(p(Joint::LShoulder), p(Joint::LElbow), 45.0, 36.0),
+        Brush::round(6.5).with_taper(0.06, 0.06),
+        INK,
+    ));
+    marks.push(Mark::fill(
+        limb_tube(p(Joint::RShoulder), p(Joint::RElbow), 45.0, 36.0),
+        BLUE,
+    ));
+    marks.push(Mark::brush(
+        limb_tube(p(Joint::RShoulder), p(Joint::RElbow), 45.0, 36.0),
+        Brush::round(6.5).with_taper(0.06, 0.06),
+        INK,
+    ));
+    marks.push(Mark::fill(
+        limb_tube(p(Joint::LElbow), p(Joint::LHand), 36.0, 30.0),
+        RED_SH,
+    ));
+    marks.push(Mark::brush(
+        limb_tube(p(Joint::LElbow), p(Joint::LHand), 36.0, 30.0),
+        Brush::round(6.5).with_taper(0.06, 0.06),
+        INK,
+    ));
+    marks.push(Mark::fill(
+        limb_tube(p(Joint::RElbow), p(Joint::RHand), 36.0, 30.0),
+        RED,
+    ));
+    marks.push(Mark::brush(
+        limb_tube(p(Joint::RElbow), p(Joint::RHand), 36.0, 30.0),
+        Brush::round(6.5).with_taper(0.06, 0.06),
+        INK,
+    ));
+    // Fingers (thwip).
+    let f1 = capsule(p(Joint::RHand), p(Joint::RHand).add(V2::new(54.0, -93.0)), 16.0, 9.0);
+    let f2 = capsule(p(Joint::RHand), p(Joint::RHand).add(V2::new(84.0, -45.0)), 16.0, 9.0);
     marks.push(Mark::fill(f1.clone(), RED));
-    marks.push(Mark::brush(f1.clone(), Brush::round(4.0).with_taper(0.2, 0.1), INK));
+    marks.push(Mark::brush(f1.clone(), Brush::round(5.5).with_taper(0.2, 0.1), INK));
     marks.push(Mark::fill(f2.clone(), RED));
-    marks.push(Mark::brush(f2.clone(), Brush::round(4.0).with_taper(0.2, 0.1), INK));
+    marks.push(Mark::brush(f2.clone(), Brush::round(5.5).with_taper(0.2, 0.1), INK));
 
-    marks.extend(lattice(&r_fore, 0.55, -0.55, 20.0, 1.6, WEB, Role::Interior));
+    marks.extend(lattice(
+        &limb_tube(p(Joint::LElbow), p(Joint::LHand), 36.0, 30.0),
+        0.55, -0.55, 30.0, 2.4, WEB, Role::Interior,
+    ));
+    marks.extend(lattice(
+        &limb_tube(p(Joint::RElbow), p(Joint::RHand), 36.0, 30.0),
+        0.55, -0.55, 30.0, 2.4, WEB, Role::Interior,
+    ));
 
     // ── Torso ──
-    marks.push(Mark::fill(torso.clone(), RED));
-    // Hard shadow on the light-away (left) side, following the torso.
+    marks.push(Mark::fill(torso_path(&fig, 1.0), RED));
     let torso_shade = Path::closed_spline(&[
-        V2::new(200.0, 622.0),
-        V2::new(310.0, 640.0),
-        V2::new(360.0, 900.0),
-        V2::new(340.0, 1110.0),
-        V2::new(274.0, 1000.0),
-        V2::new(180.0, 810.0),
+        p(Joint::LShoulder).add(V2::new(15.0, 21.0)),
+        p(Joint::LShoulder).add(V2::new(72.0, 45.0)),
+        p(Joint::LShoulder).add(V2::new(105.0, 300.0)),
+        p(Joint::LShoulder).add(V2::new(90.0, 420.0)),
+        p(Joint::LShoulder).add(V2::new(36.0, 420.0)),
+        p(Joint::LShoulder).add(V2::new(-45.0, 240.0)),
+        p(Joint::LShoulder).add(V2::new(-90.0, 90.0)),
     ]);
     marks.push(Mark::fill(torso_shade, RED_SH));
-    // Sternum + pec underline (thin ink).
+    // Sternum + pec underline.
+    let sternum = Path::open_spline(&[
+        p(Joint::Neck).add(V2::new(0.0, 12.0)),
+        p(Joint::Neck).add(V2::new(0.0, 225.0)),
+        p(Joint::Neck).add(V2::new(0.0, 405.0)),
+    ]);
     marks.push(Mark::brush(
-        Path::open_spline(&[V2::new(420.0, 620.0), V2::new(420.0, 760.0), V2::new(420.0, 900.0)]),
+        sternum,
         Brush::round(2.6).with_taper(0.25, 0.5),
         WEB,
     ));
-    marks.push(Mark::brush(
-        Path::open_spline(&[V2::new(300.0, 700.0), V2::new(360.0, 726.0), V2::new(410.0, 720.0)]),
-        Brush::round(2.4).with_taper(0.2, 0.4),
-        WEB,
-    ));
-    marks.push(Mark::brush(
-        Path::open_spline(&[V2::new(540.0, 700.0), V2::new(482.0, 726.0), V2::new(430.0, 720.0)]),
-        Brush::round(2.4).with_taper(0.2, 0.4),
-        WEB,
-    ));
-    // Web lattice on the chest (blue strips drawn after cover the sides).
-    marks.extend(lattice(&torso, 0.52, -0.52, 30.0, 1.9, WEB, Role::Interior));
+    // Web lattice on the chest.
+    marks.extend(lattice(&torso_path(&fig, 1.0), 0.52, -0.52, 30.0, 1.9, WEB, Role::Interior));
 
-    // Blue side strips.
+    // Blue side strips (follow torso sides).
+    let ls = p(Joint::LShoulder);
+    let rs = p(Joint::RShoulder);
+    let lh = p(Joint::LHip);
+    let rh = p(Joint::RHip);
+    let side_w = ls.sub(rs).len() * 0.12;
     let blue_l = Path::closed_spline(&[
-        V2::new(200.0, 622.0),
-        V2::new(240.0, 648.0),
-        V2::new(252.0, 860.0),
-        V2::new(262.0, 990.0),
-        V2::new(232.0, 960.0),
-        V2::new(200.0, 820.0),
+        ls.sub(V2::new(side_w, 0.0)),
+        ls.add(V2::new(side_w * 0.6, 21.0)),
+        lh.sub(V2::new(side_w * 0.9, 30.0)),
+        lh.add(V2::new(side_w * 0.3, -30.0)),
     ]);
     let blue_r = Path::closed_spline(&[
-        V2::new(640.0, 616.0),
-        V2::new(600.0, 648.0),
-        V2::new(590.0, 860.0),
-        V2::new(578.0, 990.0),
-        V2::new(608.0, 960.0),
-        V2::new(640.0, 820.0),
+        rs.add(V2::new(side_w, 0.0)),
+        rs.sub(V2::new(side_w * 0.6, 21.0)),
+        rh.add(V2::new(side_w * 0.9, 30.0)),
+        rh.sub(V2::new(side_w * 0.3, -30.0)),
     ]);
     marks.push(Mark::fill(blue_l, BLUE_SH));
     marks.push(Mark::fill(blue_r, BLUE));
-    marks.push(Mark::brush(torso, Brush::round(6.5).with_taper(0.04, 0.04), INK));
+    marks.push(Mark::brush(
+        torso_path(&fig, 1.0),
+        Brush::round(6.5).with_taper(0.03, 0.03),
+        INK,
+    ));
 
     // ── Neck ──
-    let neck = capsule(V2::new(420.0, 452.0), V2::new(420.0, 574.0), 48.0, 64.0);
+    let neck = capsule(p(Joint::Neck), p(Joint::Neck).add(V2::new(0.0, 120.0)), 72.0, 96.0);
     marks.push(Mark::fill(neck.clone(), RED));
-    // Jaw shadow cast onto the neck.
     marks.push(Mark::fill(
         Path::closed_spline(&[
-            V2::new(372.0, 476.0),
-            V2::new(420.0, 492.0),
-            V2::new(468.0, 476.0),
-            V2::new(464.0, 512.0),
-            V2::new(420.0, 526.0),
-            V2::new(376.0, 512.0),
+            p(Joint::Neck).add(V2::new(-63.0, 12.0)),
+            p(Joint::Neck).add(V2::new(0.0, 36.0)),
+            p(Joint::Neck).add(V2::new(63.0, 12.0)),
+            p(Joint::Neck).add(V2::new(57.0, 60.0)),
+            p(Joint::Neck).add(V2::new(0.0, 78.0)),
+            p(Joint::Neck).add(V2::new(-57.0, 60.0)),
         ]),
         RED_SH,
     ));
-    marks.push(Mark::brush(neck, Brush::round(5.0).with_taper(0.1, 0.1), INK));
+    marks.push(Mark::brush(neck, Brush::round(7.0).with_taper(0.1, 0.1), INK));
 
     // ── Head / mask ──
+    let head_r = height * 0.085;
+    let hj = p(Joint::Head);
     let mask = Path::closed_spline(&[
-        mp(0.0, -1.02),
-        mp(0.42, -0.94),
-        mp(0.80, -0.58),
-        mp(0.94, -0.05),
-        mp(0.82, 0.44),
-        mp(0.50, 0.78),
-        mp(0.0, 0.92),
-        mp(-0.50, 0.78),
-        mp(-0.82, 0.44),
-        mp(-0.94, -0.05),
-        mp(-0.80, -0.58),
-        mp(-0.42, -0.94),
+        V2::new(hj.x + 0.0, hj.y - head_r * 1.02),
+        V2::new(hj.x + head_r * 0.42, hj.y - head_r * 0.94),
+        V2::new(hj.x + head_r * 0.80, hj.y - head_r * 0.58),
+        V2::new(hj.x + head_r * 0.94, hj.y - head_r * 0.05),
+        V2::new(hj.x + head_r * 0.82, hj.y + head_r * 0.44),
+        V2::new(hj.x + head_r * 0.50, hj.y + head_r * 0.78),
+        V2::new(hj.x + 0.0, hj.y + head_r * 0.92),
+        V2::new(hj.x - head_r * 0.50, hj.y + head_r * 0.78),
+        V2::new(hj.x - head_r * 0.82, hj.y + head_r * 0.44),
+        V2::new(hj.x - head_r * 0.94, hj.y - head_r * 0.05),
+        V2::new(hj.x - head_r * 0.80, hj.y - head_r * 0.58),
+        V2::new(hj.x - head_r * 0.42, hj.y - head_r * 0.94),
     ]);
     marks.push(Mark::fill(mask.clone(), RED));
     let mask_shade = Path::closed_spline(&[
-        mp(-0.02, -1.02),
-        mp(-0.92, -0.10),
-        mp(-0.80, 0.44),
-        mp(-0.30, 0.84),
-        mp(0.0, 0.72),
-        mp(-0.10, 0.10),
+        V2::new(hj.x - head_r * 0.02, hj.y - head_r * 1.02),
+        V2::new(hj.x - head_r * 0.92, hj.y - head_r * 0.10),
+        V2::new(hj.x - head_r * 0.80, hj.y + head_r * 0.44),
+        V2::new(hj.x - head_r * 0.30, hj.y + head_r * 0.84),
+        V2::new(hj.x + 0.0, hj.y + head_r * 0.72),
+        V2::new(hj.x - head_r * 0.10, hj.y + head_r * 0.10),
     ]);
     marks.push(Mark::fill(mask_shade, RED_SH));
     marks.extend(radial_web(
         &mask,
-        mp(0.0, -0.60),
+        V2::new(hj.x, hj.y - head_r * 0.60),
         16,
         5,
-        mry * 1.7,
+        head_r * 1.7,
         1.8,
         WEB,
         Role::Interior,
@@ -323,11 +351,11 @@ fn main() {
 
     // Eyes: large angled teardrop lenses with thick black rims.
     for side in [-1.0f32, 1.0] {
-        let ec0 = V2::new(hc.x + side * 0.37 * mrx, hc.y - 0.02 * mry);
-        let lw = 0.30 * mrx;
-        let lh = 0.24 * mry;
+        let ec = V2::new(hj.x + side * 0.37 * head_r, hj.y - 0.02 * head_r);
+        let lw = 0.30 * head_r;
+        let lh = 0.24 * head_r;
         let lens = |u: f32, v: f32| {
-            rot(V2::new(ec0.x + side * u * lw, ec0.y + v * lh - u * 0.22 * lh))
+            V2::new(ec.x + side * u * lw, ec.y + v * lh - u * 0.22 * lh)
         };
         let shape = |k: f32| {
             Path::closed_spline(&[
@@ -345,39 +373,40 @@ fn main() {
 
     marks.push(Mark::brush(mask, Brush::round(6.5).with_taper(0.03, 0.03), INK));
 
-    // ── Spider emblem ──
-    let ec = V2::new(420.0, 690.0);
-    marks.push(Mark::fill(Path::ellipse(V2::new(ec.x, ec.y + 24.0), 16.0, 28.0), INK));
-    marks.push(Mark::fill(Path::ellipse(V2::new(ec.x, ec.y - 14.0), 13.0, 15.0), INK));
+    // ── Spider emblem (centered on chest) ──
+    let ls = p(Joint::LShoulder);
+    let rs = p(Joint::RShoulder);
+    let ec = ls.add(rs).mul(0.5).add(V2::new(0.0, 240.0));
+    marks.push(Mark::fill(Path::ellipse(V2::new(ec.x, ec.y + 36.0), 24.0, 42.0), INK));
+    marks.push(Mark::fill(Path::ellipse(V2::new(ec.x, ec.y - 21.0), 20.0, 22.0), INK));
     for (sx, sy, ex, ey) in [
-        (-9.0, -18.0, -42.0, -40.0),
-        (-11.0, -8.0, -50.0, -12.0),
-        (-11.0, 2.0, -48.0, 20.0),
-        (-8.0, 10.0, -40.0, 42.0),
-        (9.0, -18.0, 42.0, -40.0),
-        (11.0, -8.0, 50.0, -12.0),
-        (11.0, 2.0, 48.0, 20.0),
-        (8.0, 10.0, 40.0, 42.0),
+        (-14.0, -27.0, -63.0, -60.0),
+        (-17.0, -12.0, -75.0, -18.0),
+        (-17.0, 3.0, -72.0, 30.0),
+        (-12.0, 15.0, -60.0, 63.0),
+        (14.0, -27.0, 63.0, -60.0),
+        (17.0, -12.0, 75.0, -18.0),
+        (17.0, 3.0, 72.0, 30.0),
+        (12.0, 15.0, 60.0, 63.0),
     ] {
         marks.push(Mark::brush(
             Path::line(V2::new(ec.x + sx, ec.y + sy), V2::new(ec.x + ex, ec.y + ey)),
-            Brush::round(5.0).with_taper(0.1, 0.3),
+            Brush::round(7.0).with_taper(0.1, 0.3),
             INK,
         ));
     }
 
-    // ── Rim light ──
+    // ── Rim light (moon-facing right edge of head) ──
     marks.push(Mark::brush(
         Path::open_spline(&[
-            mp(0.34, -0.98),
-            mp(0.80, -0.58),
-            mp(0.94, -0.05),
-            mp(0.84, 0.42),
+            V2::new(hj.x + head_r * 0.34, hj.y - head_r * 0.98),
+            V2::new(hj.x + head_r * 0.80, hj.y - head_r * 0.58),
+            V2::new(hj.x + head_r * 0.94, hj.y - head_r * 0.05),
+            V2::new(hj.x + head_r * 0.84, hj.y + head_r * 0.42),
         ]),
         Brush::round(5.0).with_taper(0.25, 0.25),
         RIM,
     ));
-    // Moon-facing rim on the head only (a torso rim read as a stray wire).
 
     // ── Parapet (in front, crops the waist) ─────────────────────────────
     let parapet_top = 1090.0;
