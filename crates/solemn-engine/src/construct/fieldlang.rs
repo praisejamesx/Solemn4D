@@ -7,6 +7,7 @@
 //! in Ink source (see `construct::inklang`).
 
 use crate::construct::{Brush, Color, Mark, Path, Role, Segment, V2, WidthProfile};
+use crate::construct::field::thin;
 use image::RgbaImage;
 use std::collections::BTreeMap;
 
@@ -126,6 +127,17 @@ impl F {
 
     pub fn inside(&self, p: V2) -> bool {
         self.eval(p) < 0.0
+    }
+
+    /// Level-set curvature: divergence of the unit normal field.
+    /// Positive = convex (surface bends toward viewer), negative = concave.
+    pub fn curvature(&self, p: V2) -> f32 {
+        let e = 1.0f32;
+        let nx_p = self.normal(V2::new(p.x + e, p.y)).x;
+        let nx_m = self.normal(V2::new(p.x - e, p.y)).x;
+        let ny_p = self.normal(V2::new(p.x, p.y + e)).y;
+        let ny_m = self.normal(V2::new(p.x, p.y - e)).y;
+        (nx_p - nx_m + ny_p - ny_m) / (2.0 * e)
     }
 }
 
@@ -771,4 +783,302 @@ pub fn partial_stroke(m: &Mark, frac: f32) -> Option<Mark> {
     let mut out = m.clone();
     out.path = path;
     Some(out)
+}
+
+// ── Tone field + structure tensor (iso-tone stroke direction) ───────────────
+
+/// A smooth form field derived from `F` by medial-axis inflation.
+/// The tone is the true 3D normal of an inflated height field dotted with light;
+/// the structure tensor's minor eigenvector follows iso-tone lines.
+#[derive(Clone)]
+pub struct ToneField {
+    pub w: usize,
+    pub h: usize,
+    pub tone: Vec<f32>,
+    pub dir: Vec<V2>,
+}
+
+fn box_blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    if r == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let win = (2 * r + 1) as f32;
+    let mut tmp = vec![0.0f32; w * h];
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        let mut sum = 0.0f32;
+        for x in 0..=r.min(w - 1) { sum += src[row + x]; }
+        for x in 0..w {
+            tmp[row + x] = sum / win;
+            if x >= r { sum -= src[row + x - r]; }
+            if x + r + 1 < w { sum += src[row + x + r + 1]; }
+        }
+    }
+    for x in 0..w {
+        let mut sum = 0.0f32;
+        for y in 0..=r.min(h - 1) { sum += tmp[y * w + x]; }
+        for y in 0..h {
+            out[y * w + x] = sum / win;
+            if y >= r { sum -= tmp[(y - r) * w + x]; }
+            if y + r + 1 < h { sum += tmp[(y + r + 1) * w + x]; }
+        }
+    }
+    out
+}
+
+fn skeleton_distance(skel: &[bool], w: usize, h: usize) -> Vec<f32> {
+    let n = w * h;
+    let mut dist = vec![f32::INFINITY; n];
+    for i in 0..n { if skel[i] { dist[i] = 0.0; } }
+    let big = 1.0e9f32;
+    let diag = std::f32::consts::SQRT_2;
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let mut d = dist[i];
+            if d == 0.0 { continue; }
+            if x > 0 { d = d.min(dist[i - 1] + 1.0); }
+            if y > 0 { d = d.min(dist[i - w] + 1.0); }
+            if x > 0 && y > 0 { d = d.min(dist[i - w - 1] + diag); }
+            if x + 1 < w && y > 0 { d = d.min(dist[i - w + 1] + diag); }
+            dist[i] = d.min(big);
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = y * w + x;
+            let mut d = dist[i];
+            if d == 0.0 { continue; }
+            if x + 1 < w { d = d.min(dist[i + 1] + 1.0); }
+            if y + 1 < h { d = d.min(dist[i + w] + 1.0); }
+            if x + 1 < w && y + 1 < h { d = d.min(dist[i + w + 1] + diag); }
+            if x > 0 && y + 1 < h { d = d.min(dist[i + w - 1] + diag); }
+            dist[i] = d.min(big);
+        }
+    }
+    dist
+}
+
+impl ToneField {
+    pub fn build(f: &F, w: usize, h: usize, light: V2, blur: usize) -> Self {
+        let n = w * h;
+        let mask = mask_of_f(f, w, h);
+        let skel = thin(&mask, w, h);
+        let dsk = skeleton_distance(&skel, w, h);
+
+        let mut height = vec![0.0f32; n];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if !mask[i] { continue; }
+                let p = V2::new(x as f32, y as f32);
+                let depth = (-f.eval(p)).max(0.0);
+                let r = (depth + dsk[i]).max(1.0);
+                let z = (r - depth).clamp(0.0, r);
+                height[i] = (r * r - z * z).max(0.0).sqrt();
+            }
+        }
+        let height = box_blur(&height, w, h, 3);
+
+        let l3 = (light.x * light.x + light.y * light.y + 0.25).sqrt();
+        let lx = light.x / l3;
+        let ly = light.y / l3;
+        let lz = 0.5 / l3;
+        let mut tone = vec![0.0f32; n];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if !mask[i] { continue; }
+                let hx = if x > 0 && x + 1 < w { 0.5 * (height[i + 1] - height[i - 1]) } else { 0.0 };
+                let hy = if y > 0 && y + 1 < h { 0.5 * (height[i + w] - height[i - w]) } else { 0.0 };
+                let inv = 1.0 / (hx * hx + hy * hy + 1.0).sqrt();
+                let nx = -hx * inv;
+                let ny = -hy * inv;
+                let nz = inv;
+                tone[i] = (0.5 + 0.5 * (nx * lx + ny * ly + nz * lz)).clamp(0.0, 1.0);
+            }
+        }
+
+        let mut jxx = vec![0.0f32; n];
+        let mut jxy = vec![0.0f32; n];
+        let mut jyy = vec![0.0f32; n];
+        if w >= 3 && h >= 3 {
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let i = y * w + x;
+                    let tx = 0.5 * (tone[i + 1] - tone[i - 1]);
+                    let ty = 0.5 * (tone[i + w] - tone[i - w]);
+                    jxx[i] = tx * tx;
+                    jxy[i] = tx * ty;
+                    jyy[i] = ty * ty;
+                }
+            }
+        }
+        let jxx = box_blur(&jxx, w, h, blur);
+        let jxy = box_blur(&jxy, w, h, blur);
+        let jyy = box_blur(&jyy, w, h, blur);
+
+        let mut dir = vec![V2::new(1.0, 0.0); n];
+        for i in 0..n {
+            let a = jxx[i]; let b = jxy[i]; let c = jyy[i];
+            let disc = (((a - c) * 0.5) * ((a - c) * 0.5) + b * b).sqrt();
+            let lmin = (a + c) * 0.5 - disc;
+            let vx = b;
+            let vy = lmin - a;
+            let len = (vx * vx + vy * vy).sqrt();
+            dir[i] = if len > 1e-6 {
+                V2::new(vx / len, vy / len)
+            } else if a <= c {
+                V2::new(1.0, 0.0)
+            } else {
+                V2::new(0.0, 1.0)
+            };
+        }
+
+        Self { w, h, tone, dir }
+    }
+
+    pub fn tone_at(&self, p: V2) -> f32 {
+        let x = p.x.round() as i32; let y = p.y.round() as i32;
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 { return 1.0; }
+        self.tone[y as usize * self.w + x as usize]
+    }
+
+    pub fn dir_at(&self, p: V2) -> V2 {
+        let x = p.x.round() as i32; let y = p.y.round() as i32;
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 { return V2::new(1.0, 0.0); }
+        self.dir[y as usize * self.w + x as usize]
+    }
+}
+
+fn mask_of_f(f: &F, w: usize, h: usize) -> Vec<bool> {
+    let mut mask = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if f.eval(V2::new(x as f32, y as f32)) < 0.0 {
+                mask[y * w + x] = true;
+            }
+        }
+    }
+    mask
+}
+
+fn tone_dir_at(tf: &ToneField, p: V2, perpendicular: bool) -> V2 {
+    let d = tf.dir_at(p);
+    if perpendicular { d.perp() } else { d }
+}
+
+fn trace_streamline(
+    f: &F,
+    tf: &ToneField,
+    seed: V2,
+    perpendicular: bool,
+    tone_min: f32,
+    tone_max: f32,
+    step: f32,
+    max_steps: usize,
+) -> Vec<V2> {
+    let w = tf.w; let h = tf.h;
+    let ok = |p: V2| -> bool {
+        let x = p.x.round() as i32; let y = p.y.round() as i32;
+        if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 { return false; }
+        let t = tf.tone[y as usize * w + x as usize];
+        t < tone_max && t >= tone_min && f.eval(p) < 0.0
+    };
+    let mut p = seed;
+    let mut prev = tone_dir_at(tf, p, perpendicular);
+    let mut back = Vec::new();
+    for _ in 0..max_steps {
+        let mut d = tone_dir_at(tf, p, perpendicular);
+        if d.dot(prev) < 0.0 { d = d.mul(-1.0); }
+        prev = d;
+        let q = p.sub(d.mul(step));
+        if !ok(q) { break; }
+        p = q;
+        back.push(p);
+    }
+    back.reverse();
+    let mut pts = Vec::with_capacity(back.len() + max_steps + 1);
+    pts.extend(back);
+    pts.push(seed);
+    p = seed;
+    prev = tone_dir_at(tf, p, perpendicular);
+    for _ in 0..max_steps {
+        let mut d = tone_dir_at(tf, p, perpendicular);
+        if d.dot(prev) < 0.0 { d = d.mul(-1.0); }
+        prev = d;
+        let q = p.add(d.mul(step));
+        if !ok(q) { break; }
+        p = q;
+        pts.push(p);
+    }
+    pts
+}
+
+/// Curvature-aligned hatching clipped to a tone band and the interior of `f`.
+/// Hatch direction follows iso-tone lines (structure tensor minor eigenvector).
+pub fn hatch_streamlines(
+    f: &F,
+    tf: &ToneField,
+    spacing: f32,
+    width: f32,
+    color: Color,
+    tone_max: f32,
+    tone_min: f32,
+    perpendicular: bool,
+) -> Vec<Mark> {
+    let w = tf.w; let h = tf.h;
+    let mut covered = vec![false; w * h];
+    let mut marks = Vec::new();
+    let step = 2.0f32;
+    let max_steps = 70usize;
+    let cover_r = (spacing * 0.42).max(1.0);
+    let cover_r2 = cover_r * cover_r;
+    let cr = cover_r.ceil() as i32;
+    let mut gy = spacing * 0.5;
+    while (gy as i32) < h as i32 {
+        let mut gx = spacing * 0.5;
+        while (gx as i32) < w as i32 {
+            let xi = gx.round() as i32;
+            let yi = gy.round() as i32;
+            let xi = xi.clamp(0, w as i32 - 1);
+            let yi = yi.clamp(0, h as i32 - 1);
+            let idx = yi as usize * w + xi as usize;
+            let t = tf.tone[idx];
+            let seed = V2::new(gx, gy);
+            if !covered[idx] && t < tone_max && t >= tone_min && f.eval(seed) < 0.0 {
+                let pts = trace_streamline(
+                    f, tf, seed, perpendicular, tone_min, tone_max, step, max_steps,
+                );
+                if pts.len() >= 4 {
+                    marks.push(
+                        Mark::brush(
+                            Path::open_spline(&pts),
+                            Brush::round(width).with_taper(0.08, 0.08),
+                            color,
+                        )
+                        .with_role(Role::Hatch),
+                    );
+                    for p in &pts {
+                        let px = p.x.round() as i32;
+                        let py = p.y.round() as i32;
+                        for dy in -cr..=cr {
+                            let yy = py + dy;
+                            if yy < 0 || yy >= h as i32 { continue; }
+                            for dx in -cr..=cr {
+                                if (dx * dx + dy * dy) as f32 > cover_r2 { continue; }
+                                let xx = px + dx;
+                                if xx < 0 || xx >= w as i32 { continue; }
+                                covered[yy as usize * w + xx as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            gx += spacing;
+        }
+        gy += spacing;
+    }
+    marks
 }

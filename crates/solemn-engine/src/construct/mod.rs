@@ -729,6 +729,8 @@ pub mod field;
 pub mod fieldlang;
 pub mod inklang;
 pub mod figure;
+pub mod line_select;
+pub mod percept;
 pub mod head;
 pub mod shade;
 pub mod relief;
