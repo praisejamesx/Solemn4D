@@ -11,8 +11,7 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([845.0, 448.0])
-            .with_position([0.0, 0.0])
+            .with_inner_size([853.0, 480.0])
             .with_min_inner_size([640.0, 400.0])
             .with_title("Solemn4D"),
         ..Default::default()

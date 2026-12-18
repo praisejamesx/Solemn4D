@@ -268,7 +268,6 @@ pub struct SolemnApp {
     /// Ink Studio: the editable Ink→Mark plate mode.
     pub ink: crate::ink_studio::InkStudio,
     pub ink_mode: bool,
-    pub zoom_fit_done: bool,
 }
 
 /// A stroke being drawn live by an MCP agent.
@@ -422,7 +421,6 @@ impl SolemnApp {
               autorun_redraw_done: false,
               ink: crate::ink_studio::InkStudio::new(),
               ink_mode: false,
-              zoom_fit_done: false,
         };
         app.kernel_refresh_images();
         app.status = "READY // BLANK CANVAS".to_string();
@@ -2849,19 +2847,6 @@ impl SolemnApp {
 
 impl eframe::App for SolemnApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // On compact physical screens (e.g. 1280×720 at 150% scaling) the
-        // native logical viewport is small. Scale the whole interface so the
-        // 1240×635 design still fits instead of clipping the right side.
-        if !self.zoom_fit_done {
-            self.zoom_fit_done = true;
-            let sr = ctx.screen_rect();
-            if sr.width() > 100.0 && (sr.width() < 1150.0 || sr.height() < 600.0) {
-                let z = (sr.width() / 1180.0).min(sr.height() / 620.0).clamp(0.5, 1.0);
-                if z < 0.98 {
-                    ctx.set_zoom_factor(z);
-                }
-            }
-        }
         // Ink Studio takes the whole window while active.
         if self.ink_mode {
             if self.ink.ui(ctx) {
