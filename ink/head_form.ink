@@ -37,6 +37,12 @@
 (defn intr (a b) (list (quote inter) a b))
 (defn mx (a) (list (quote mirror-x) a))
 
+; ---- smoother organic helpers ------------------------------------------------
+(defn lsu (a b) (su 0.025 a b))       ; very soft union
+(defn msu (a b) (su 0.045 a b))       ; medium union
+(defn hsu (a b) (su 0.07 a b))        ; hard union
+(defn scu2 (a b) (scu 0.015 a b))     ; soft cut
+
 ; ---- model space: +y up, +z toward camera, head ≈ 1.0 unit tall ------------
 (def cranium  (ell 0 0.14 -0.02 0.345 0.375 0.375))
 (def face     (ell 0 -0.14 0.08 0.295 0.335 0.30))
@@ -46,14 +52,20 @@
 (def browridge (cap -0.205 (* 0.055 brow) 0.30 0.205 (* 0.055 brow) 0.30 0.052))
 (def sockets  (mx (sph 0.152 0.005 0.295 (* 0.098 eye))))
 (def eyeballs (mx (sph 0.152 0.005 0.256 0.070)))
-(def lid-up   (mx (intr (sph 0.152 0.016 0.258 0.083) (half 0 -1 0 -0.021))))
-(def lid-lo   (mx (intr (sph 0.152 -0.010 0.258 0.080) (half 0 1 0 -0.021))))
+
+; ---- smoother eyelids: tapered ellipsoid caps, not hard sphere cuts ----------
+(def lid-up   (mx (intr (ell 0.152 0.018 0.258 0.083 0.045 0.083) (half 0 -1 0 -0.022))))
+(def lid-lo   (mx (intr (ell 0.152 -0.012 0.258 0.080 0.040 0.080) (half 0 1 0 -0.022))))
+
 (def bridge   (cap 0 0.07 0.31 0 (* -0.11 nose) 0.385 0.042))
 (def tip      (sph 0 (* -0.150 nose) 0.415 0.050))
 (def wings    (mx (sph 0.052 (* -0.160 nose) 0.372 0.030)))
-(def upperlip (cap (* -0.088 mouth) -0.238 0.360 (* 0.088 mouth) -0.238 0.360 0.028))
-(def lowerlip (cap (* -0.078 mouth) -0.296 0.350 (* 0.078 mouth) -0.296 0.350 0.036))
-(def mouthcut (ell 0 -0.266 0.375 (* 0.105 mouth) 0.008 0.060))
+
+; ---- organic mouth: ellipsoid lips with smooth cut, not hard capsules --------
+(def upperlip (ell 0 -0.238 0.365 (* 0.095 mouth) 0.032 0.035))
+(def lowerlip (ell 0 -0.296 0.355 (* 0.095 mouth) 0.040 0.040))
+(def mouthcut (ell 0 -0.266 0.375 (* 0.105 mouth) 0.010 0.070))
+
 (def ears     (mx (ell 0.360 -0.02 -0.01 0.028 0.078 0.048)))
 (def neck     (cap 0 -0.42 -0.05 0 -0.68 -0.08 0.13))
 (def bust     (ell 0 -0.88 -0.05 0.56 0.20 0.27))
@@ -66,12 +78,12 @@
 (def h (su 0.045 h browridge))
 (def h (scu 0.035 h sockets))
 (def h (su 0.012 h eyeballs))
-(def h (su 0.010 h lid-up))
-(def h (su 0.010 h lid-lo))
+(def h (lsu h lid-up))      ; very soft: lids follow the sphere
+(def h (lsu h lid-lo))
 (def h (su 0.035 h bridge))
 (def h (su 0.030 h (su 0.025 tip wings)))
-(def h (su 0.020 h (su 0.020 upperlip lowerlip)))
-(def h (scu 0.007 h mouthcut))
+(def h (msu h (msu upperlip lowerlip)))  ; lips merge softly
+(def h (scu2 h mouthcut))   ; soft cut for mouth opening
 (def h (su 0.030 h ears))
 (def h (su 0.060 h neck))
 (def h (su 0.090 h bust))

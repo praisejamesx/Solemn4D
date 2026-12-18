@@ -916,10 +916,10 @@ impl Default for Hand {
             },
             pull_len: 0.30,
             crease_len: 0.17,
-            term_len: 0.14,
+            term_len: 0.11,
             do_silhouette: true,
             do_crease: true,
-            do_terminator: false,
+            do_terminator: true,
         }
     }
 }
