@@ -369,6 +369,35 @@ pub fn top_bar(app: &mut SolemnApp, ctx: &egui::Context) {
                 micro_label(ui, &page, theme::MUTED);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Ink Studio — the editable live plate mode.
+                    {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(98.0, 24.0), egui::Sense::click());
+                        let hot = resp.hovered();
+                        let pts = vec![
+                            egui::pos2(r.left() + 7.0, r.top()),
+                            egui::pos2(r.right(), r.top()),
+                            egui::pos2(r.right(), r.bottom() - 7.0),
+                            egui::pos2(r.right() - 7.0, r.bottom()),
+                            egui::pos2(r.left(), r.bottom()),
+                            egui::pos2(r.left(), r.top() + 7.0),
+                        ];
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            pts,
+                            if hot { theme::PRIMARY_RED_DARK } else { theme::PRIMARY_RED },
+                            Stroke::new(1.0_f32, if hot { theme::PRIMARY_RED } else { theme::PRIMARY_RED_DARK }),
+                        ));
+                        ui.painter().circle_filled(egui::pos2(r.left() + 12.0, r.center().y), 2.4, Color32::from_rgb(255, 255, 255));
+                        ui.painter().text(
+                            egui::pos2(r.center().x + 5.0, r.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            "INK STUDIO",
+                            egui::FontId::new(9.5, egui::FontFamily::Monospace),
+                            Color32::from_rgb(255, 255, 255),
+                        );
+                        if resp.on_hover_text("Ink Studio — edit marks, nibs, layers as objects").clicked() {
+                            app.ink_mode = true;
+                        }
+                    }
                     if icon_button(ui, Icon::Settings, 24.0, false, "System").clicked() {
                         app.right_tab = RightTab::Ai;
                         app.show_inspector = true;

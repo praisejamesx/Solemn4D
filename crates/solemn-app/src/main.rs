@@ -2,6 +2,7 @@ mod app;
 #[allow(dead_code)]
 mod demo;
 mod icons;
+mod ink_studio;
 mod theme;
 mod ui;
 
@@ -10,9 +11,9 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 635.0])
-            .with_min_inner_size([900.0, 500.0])
-            .with_maximized(true)
+            .with_inner_size([845.0, 448.0])
+            .with_position([0.0, 0.0])
+            .with_min_inner_size([640.0, 400.0])
             .with_title("Solemn4D"),
         ..Default::default()
     };
