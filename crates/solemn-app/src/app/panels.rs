@@ -369,9 +369,9 @@ pub fn top_bar(app: &mut SolemnApp, ctx: &egui::Context) {
                 micro_label(ui, &page, theme::MUTED);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Ink Studio — the editable live plate mode.
+                    // FORM: the live derivation pipeline controls
                     {
-                        let (r, resp) = ui.allocate_exact_size(egui::vec2(98.0, 24.0), egui::Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(108.0, 24.0), egui::Sense::click());
                         let hot = resp.hovered();
                         let pts = vec![
                             egui::pos2(r.left() + 7.0, r.top()),
@@ -390,12 +390,12 @@ pub fn top_bar(app: &mut SolemnApp, ctx: &egui::Context) {
                         ui.painter().text(
                             egui::pos2(r.center().x + 5.0, r.center().y),
                             egui::Align2::CENTER_CENTER,
-                            "INK STUDIO",
-                            egui::FontId::new(9.5, egui::FontFamily::Monospace),
+                            "FORM  /  DERIVE",
+                            egui::FontId::new(8.5, egui::FontFamily::Monospace),
                             Color32::from_rgb(255, 255, 255),
                         );
-                        if resp.on_hover_text("Ink Studio — edit marks, nibs, layers as objects").clicked() {
-                            app.ink_mode = true;
+                        if resp.on_hover_text("Form → Project → Select → Hand  //  Live derivation pipeline").clicked() {
+                            app.kernel_redraw_image();
                         }
                     }
                     if icon_button(ui, Icon::Settings, 24.0, false, "System").clicked() {
