@@ -9,7 +9,8 @@
 //! Nothing in this module knows about any particular picture.
 
 use crate::construct::fieldlang::*;
-use crate::construct::{Color, Mark, Role, V2};
+use crate::construct::skeleton::skeleton_from_field;
+use crate::construct::{Color, Mark, Path, Role, Segment, V2};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -473,6 +474,33 @@ fn points_from(args: &[Value]) -> Result<Vec<V2>, String> {
     Ok(nums.chunks(2).map(|c| V2::new(c[0], c[1])).collect())
 }
 
+fn as_pen(v: &Value) -> Result<crate::construct::pen::Pen, String> {
+    match v {
+        Value::Num(w) => Ok(crate::construct::pen::Pen::round(*w)),
+        Value::List(items) if matches!(items.first(), Some(Value::Sym(s)) if s == "pen") => {
+            let n: Vec<f32> = items[1..]
+                .iter()
+                .map(as_num)
+                .collect::<Result<Vec<f32>, String>>()?;
+            if n.len() < 9 {
+                return Err("`pen` is missing parameters".into());
+            }
+            Ok(crate::construct::pen::Pen {
+                width: n[0],
+                min_ratio: n[1],
+                aspect: n[2],
+                angle: n[3],
+                drift: n[4],
+                flow: n[5],
+                soft: n[6],
+                wobble: n[7],
+                dry: n[8],
+            })
+        }
+        _ => Err("expected a pen: (pen width min-ratio aspect angle drift flow soft wobble dry)".into()),
+    }
+}
+
 fn ctl3_from(nums: &[f32]) -> Result<Vec<(f32, f32, f32)>, String> {
     if nums.len() % 3 != 0 {
         return Err("ribbon controls need (x y r) triples".into());
@@ -606,6 +634,72 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
         "vx" => Ok(Value::Num(as_vec(a.get(0).ok_or("`vx` missing arg")?)?.x)),
         "vy" => Ok(Value::Num(as_vec(a.get(0).ok_or("`vy` missing arg")?)?.y)),
         "list" => Ok(Value::List(a.to_vec())),
+        "vadd" => {
+            need(a, 2, name)?;
+            Ok(Value::Vec(as_vec(&a[0])?.add(as_vec(&a[1])?)))
+        }
+        "vsub" => {
+            need(a, 2, name)?;
+            Ok(Value::Vec(as_vec(&a[0])?.sub(as_vec(&a[1])?)))
+        }
+        "vmul" => {
+            need(a, 2, name)?;
+            Ok(Value::Vec(as_vec(&a[0])?.mul(fnum(1)?)))
+        }
+        "vdiv" => {
+            need(a, 2, name)?;
+            Ok(Value::Vec(as_vec(&a[0])?.div(fnum(1)?)))
+        }
+        "vlerp" => {
+            need(a, 3, name)?;
+            Ok(Value::Vec(as_vec(&a[0])?.lerp(as_vec(&a[1])?, fnum(2)?)))
+        }
+        "vlen" => {
+            need(a, 1, name)?;
+            Ok(Value::Num(as_vec(&a[0])?.len()))
+        }
+        "vdist" => {
+            need(a, 2, name)?;
+            Ok(Value::Num(as_vec(&a[0])?.sub(as_vec(&a[1])?).len()))
+        }
+        "vnorm" => {
+            need(a, 1, name)?;
+            Ok(Value::Vec(as_vec(&a[0])?.norm()))
+        }
+        "vperp" => {
+            need(a, 1, name)?;
+            Ok(Value::Vec(as_vec(&a[0])?.perp()))
+        }
+        "vrot" => {
+            need(a, 2, name)?;
+            let p = as_vec(&a[0])?;
+            let r = fnum(1)?.to_radians();
+            let (s, c) = r.sin_cos();
+            Ok(Value::Vec(V2::new(p.x * c - p.y * s, p.x * s + p.y * c)))
+        }
+        "vpolar" => {
+            need(a, 2, name)?;
+            let r = fnum(0)?.to_radians();
+            let l = fnum(1)?;
+            Ok(Value::Vec(V2::new(r.cos() * l, r.sin() * l)))
+        }
+        "vmid" => {
+            need(a, 2, name)?;
+            Ok(Value::Vec(as_vec(&a[0])?.lerp(as_vec(&a[1])?, 0.5)))
+        }
+        "ring" => {
+            need(a, 5, name)?;
+            let (cx, cy, rx, ry, rot) = (fnum(0)?, fnum(1)?, fnum(2)?, fnum(3)?, fnum(4)?.to_radians());
+            let n = if a.len() >= 6 { fnum(5)?.max(3.0) as usize } else { 28 };
+            let (s, c) = rot.sin_cos();
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = i as f32 / n as f32 * std::f32::consts::TAU;
+                let (lx, ly) = (rx * t.cos(), ry * t.sin());
+                out.push(Value::Vec(V2::new(cx + lx * c - ly * s, cy + lx * s + ly * c)));
+            }
+            Ok(Value::List(out))
+        }
         "len" => match a.get(0) {
             Some(Value::List(l)) => Ok(Value::Num(l.len() as f32)),
             _ => Err("`len` expects a list".into()),
@@ -719,6 +813,16 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let ctrl = ctl3_from(&nums)?;
             Ok(Value::Field(Rc::new(ribbon(&ctrl, per, k))))
         }
+        "curve-closed" => {
+            need(a, 2, name)?;
+            let per = fnum(0)?.max(1.0) as usize;
+            let nums = nums_from(&a[1..])?;
+            if nums.len() % 2 != 0 {
+                return Err("`curve-closed` needs an even number of coordinates".into());
+            }
+            let ctrl: Vec<V2> = nums.chunks(2).map(|c| V2::new(c[0], c[1])).collect();
+            Ok(Value::List(cr_points(&ctrl, per, true).into_iter().map(Value::Vec).collect()))
+        }
         "curve" => {
             need(a, 1, name)?;
             let per = fnum(0)?.max(1.0) as usize;
@@ -758,6 +862,28 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             need(a, 2, name)?;
             Ok(Value::Field(Rc::new(F::scale(ffield(0)?, fnum(1)?))))
         }
+        "rotate" => {
+            need(a, 4, name)?;
+            let f = ffield(0)?;
+            let ang = fnum(1)?.to_radians();
+            let c = V2::new(fnum(2)?, fnum(3)?);
+            let (s, co) = ang.sin_cos();
+            // Rotate the field by -ang around c: f(c + R(-ang)(p - c)).
+            let rot = F::new_map(f, move |p: V2| {
+                let dx = p.x - c.x;
+                let dy = p.y - c.y;
+                let rx = dx * co + dy * s;
+                let ry = -dx * s + dy * co;
+                V2::new(c.x + rx, c.y + ry)
+            });
+            Ok(Value::Field(Rc::new(rot)))
+        }
+        "mirror-x" => {
+            need(a, 2, name)?;
+            let f = ffield(0)?;
+            let cx = fnum(1)?;
+            Ok(Value::Field(Rc::new(F::new_map(f, move |p: V2| V2::new(2.0 * cx - p.x, p.y)))))
+        }
 
         // ---- ink: fills from zero contours ------------------------------------
         "fill" => {
@@ -781,6 +907,66 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let b = (fnum(5)?, fnum(6)?, fnum(7)?, fnum(8)?);
             let ms = fill_field(&f, b, step, color, role, tau);
             ctx.marks.extend(ms);
+            Ok(Value::Nil)
+        }
+
+        // ---- pen: performed gestures ------------------------------------------
+        // (pen width [min-ratio aspect angle drift flow soft wobble dry])
+        // Returns an opaque nib value consumed by `gesture`.
+        "pen" => {
+            need(a, 1, name)?;
+            let w = fnum(0)?.max(0.1);
+            let min_ratio = if a.len() > 1 { fnum(1)? } else { 0.08 };
+            let aspect = if a.len() > 2 { fnum(2)? } else { 0.9 };
+            let angle = if a.len() > 3 { fnum(3)?.to_radians() } else { 0.0 };
+            let drift = if a.len() > 4 { fnum(4)?.to_radians() } else { 0.0 };
+            let flow = if a.len() > 5 { fnum(5)? } else { 0.95 };
+            let soft = if a.len() > 6 { fnum(6)? } else { 0.75 };
+            let wobble = if a.len() > 7 { fnum(7)? } else { 0.08 };
+            let dry = if a.len() > 8 { fnum(8)? } else { 0.0 };
+            Ok(Value::List(vec![
+                Value::Sym("pen".into()),
+                Value::Num(w),
+                Value::Num(min_ratio),
+                Value::Num(aspect),
+                Value::Num(angle),
+                Value::Num(drift),
+                Value::Num(flow),
+                Value::Num(soft),
+                Value::Num(wobble),
+                Value::Num(dry),
+            ]))
+        }
+        // (gesture pen role color tau [(q t0 q0 t1 q1 ...)] pts...)
+        // One performed stroke: nib + pressure envelope + trajectory.
+        "gesture" => {
+            need(a, 4, name)?;
+            let pen = as_pen(&a[0])?;
+            let role = as_role(a.get(1).ok_or("`gesture` missing role")?)?;
+            let color = fcol(2)?;
+            let tau = fnum(3)?;
+            let (pressure, rest) = match a.get(4) {
+                Some(Value::List(items))
+                    if matches!(items.first(), Some(Value::Sym(s)) if s == "q") =>
+                {
+                    let nums = nums_from(&items[1..])?;
+                    if nums.len() < 2 || nums.len() % 2 != 0 {
+                        return Err("`gesture` pressure list needs (q t0 q0 t1 q1 ...)".into());
+                    }
+                    let knots: Vec<(f32, f32)> =
+                        nums.chunks(2).map(|c| (c[0], c[1])).collect();
+                    (knots, &a[5..])
+                }
+                _ => (crate::construct::pen::pull(), &a[4..]),
+            };
+            let pts = points_from(rest)?;
+            if pts.len() < 2 {
+                return Ok(Value::Nil);
+            }
+            let seed = (ctx.marks.len() as u32).wrapping_mul(2_654_435_761).wrapping_add(0x9e37);
+            let path = Path::open_spline(&pts);
+            ctx.marks
+                .push(Mark::gesture(path, pen, pressure, color, role, tau, seed));
             Ok(Value::Nil)
         }
 
@@ -820,6 +1006,151 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let pts = points_from(&a[3..])?;
             if let Some(m) = stroke_closed(&pts, width, color, Role::Contour, tau) {
                 ctx.marks.push(m);
+            }
+            Ok(Value::Nil)
+        }
+        "stroke-closed-role" => {
+            need(a, 4, name)?;
+            let role = as_role(a.get(0).ok_or("`stroke-closed-role` missing role")?)?;
+            let color = fcol(1)?;
+            let width = fnum(2)?;
+            let tau = fnum(3)?;
+            let pts = points_from(&a[4..])?;
+            if let Some(m) = stroke_closed(&pts, width, color, role, tau) {
+                ctx.marks.push(m);
+            }
+            Ok(Value::Nil)
+        }
+        "fill-shape" => {
+            need(a, 2, name)?;
+            let color = fcol(0)?;
+            let tau = fnum(1)?;
+            let pts = points_from(&a[2..])?;
+            if pts.len() >= 3 {
+                ctx.marks.push(
+                    Mark::fill(Path::closed_spline(&pts), color).with_role(Role::Flat).with_tau(tau),
+                );
+            }
+            Ok(Value::Nil)
+        }
+        "fill-poly" => {
+            need(a, 2, name)?;
+            let color = fcol(0)?;
+            let tau = fnum(1)?;
+            let pts = points_from(&a[2..])?;
+            if pts.len() >= 3 {
+                ctx.marks.push(
+                    Mark::fill(Path::polygon(&pts), color).with_role(Role::Flat).with_tau(tau),
+                );
+            }
+            Ok(Value::Nil)
+        }
+        "fill-poly-role" => {
+            need(a, 3, name)?;
+            let role = as_role(a.get(0).ok_or("`fill-poly-role` missing role")?)?;
+            let color = fcol(1)?;
+            let tau = fnum(2)?;
+            let pts = points_from(&a[3..])?;
+            if pts.len() >= 3 {
+                ctx.marks.push(
+                    Mark::fill(Path::polygon(&pts), color).with_role(role).with_tau(tau),
+                );
+            }
+            Ok(Value::Nil)
+        }
+        "polyline-role" => {
+            need(a, 4, name)?;
+            let role = as_role(a.get(0).ok_or("`polyline-role` missing role")?)?;
+            let color = fcol(1)?;
+            let width = fnum(2)?;
+            let tau = fnum(3)?;
+            let pts = points_from(&a[4..])?;
+            if pts.len() >= 2 {
+                let mut path = Path::new();
+                for w in pts.windows(2) {
+                    path.push(Segment::Line { from: w[0], to: w[1] });
+                }
+                ctx.marks.push(
+                    Mark::contour(path, width, color).with_role(role).with_tau(tau),
+                );
+            }
+            Ok(Value::Nil)
+        }
+        "fill-shape-role" => {
+            need(a, 3, name)?;
+            let role = as_role(a.get(0).ok_or("`fill-shape-role` missing role")?)?;
+            let color = fcol(1)?;
+            let tau = fnum(2)?;
+            let pts = points_from(&a[3..])?;
+            if pts.len() >= 3 {
+                ctx.marks.push(
+                    Mark::fill(Path::closed_spline(&pts), color).with_role(role).with_tau(tau),
+                );
+            }
+            Ok(Value::Nil)
+        }
+
+        // ---- ink: field-derived line work -----------------------------------
+        "contour-ink" => {
+            need(a, 10, name)?;
+            let f = ffield(0)?;
+            let b = (fnum(1)?, fnum(2)?, fnum(3)?, fnum(4)?);
+            let step = fnum(5)?;
+            let color = fcol(6)?;
+            let width = fnum(7)?;
+            let role = as_role(a.get(8).ok_or("`contour-ink` missing role")?)?;
+            let tau = fnum(9)?;
+            ctx.marks.extend(contour_ink(&f, b, step, color, width, role, tau));
+            Ok(Value::Nil)
+        }
+        "halftone-ink" => {
+            need(a, 12, name)?;
+            let f = ffield(0)?;
+            let b = (fnum(1)?, fnum(2)?, fnum(3)?, fnum(4)?);
+            let spacing = fnum(5)?;
+            let angle = fnum(6)?;
+            let r_max = fnum(7)?;
+            let fade = fnum(8)?;
+            let color = fcol(9)?;
+            let role = as_role(a.get(10).ok_or("`halftone-ink` missing role")?)?;
+            let tau = fnum(11)?;
+            ctx.marks
+                .extend(halftone_ink(&f, b, spacing, angle, r_max, fade, color, role, tau));
+            Ok(Value::Nil)
+        }
+        "hatch-ink" => {
+            need(a, 11, name)?;
+            let f = ffield(0)?;
+            let b = (fnum(1)?, fnum(2)?, fnum(3)?, fnum(4)?);
+            let angle = fnum(5)?;
+            let spacing = fnum(6)?;
+            let width = fnum(7)?;
+            let color = fcol(8)?;
+            let role = as_role(a.get(9).ok_or("`hatch-ink` missing role")?)?;
+            let tau = fnum(10)?;
+            ctx.marks.extend(hatch_ink(&f, b, angle, spacing, width, color, role, tau));
+            Ok(Value::Nil)
+        }
+        "skeleton-ink" => {
+            need(a, 10, name)?;
+            let f = ffield(0)?;
+            let b = (fnum(1)?, fnum(2)?, fnum(3)?, fnum(4)?);
+            let step = fnum(5)?;
+            let color = fcol(6)?;
+            let width = fnum(7)?;
+            let role = as_role(a.get(8).ok_or("`skeleton-ink` missing role")?)?;
+            let tau = fnum(9)?;
+            let sk = skeleton_from_field(&f, b, step);
+            for bone in &sk.bones {
+                if let Some(m) = stroke(bone, width, color, 0.18, 0.22, role, tau) {
+                    ctx.marks.push(m);
+                }
+            }
+            for (i, j) in sk.joints.iter().enumerate() {
+                ctx.marks.push(disc(*j, width * 1.15, color, role, tau + 0.0015 * i as f32));
+            }
+            for (i, e) in sk.endpoints.iter().enumerate() {
+                ctx.marks.push(disc(*e, width * 0.85, color, role, tau + 0.0015 * (i + 8) as f32));
             }
             Ok(Value::Nil)
         }

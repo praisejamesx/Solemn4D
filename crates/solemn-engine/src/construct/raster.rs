@@ -16,7 +16,7 @@ use std::f32::consts::{PI, TAU};
 // Alpha blending
 // ────────────────────────────────────────────────────────────────────────────
 
-fn blend_pixel(img: &mut RgbaImage, x: u32, y: u32, color: Color, a_src: f32) {
+pub(crate) fn blend_pixel(img: &mut RgbaImage, x: u32, y: u32, color: Color, a_src: f32) {
     let existing = img.get_pixel(x, y);
     let a_dst = existing[3] as f32 / 255.0;
     let r_dst = existing[0] as f32 / 255.0;
@@ -245,7 +245,7 @@ fn role_alpha(role: Role) -> f32 {
         Role::Interior => 0.9,
         Role::Hatch => 0.7,
         Role::Accent => 1.0,
-        Role::Construction => 0.25,
+        Role::Construction => 0.85,
     }
 }
 
@@ -268,12 +268,17 @@ fn flatten_polygon(path: &Path) -> Vec<V2> {
 
 /// Rasterize a single mark into an existing image.
 pub fn rasterize_mark_into(mark: &Mark, img: &mut RgbaImage) {
+    if let Some(g) = &mark.gesture {
+        crate::construct::pen::rasterize_gesture(mark, g, img);
+        return;
+    }
     let alpha = role_alpha(mark.role);
 
     let poly = if mark.fill {
         flatten_polygon(&mark.path)
     } else {
-        let pts = sample_stroke(&mark.path, &mark.width, mark.brush, 48);
+        let n = ((mark.path.length() / 1.5).ceil() as usize).clamp(48, 1600);
+        let pts = sample_stroke(&mark.path, &mark.width, mark.brush, n);
         stroke_outline(&pts, mark.brush.and_then(|b| b.nib))
     };
 

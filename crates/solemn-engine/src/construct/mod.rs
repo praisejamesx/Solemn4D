@@ -523,6 +523,8 @@ pub struct Mark {
     pub fill: bool,
     /// Optional brush dynamics (overrides `width` when present).
     pub brush: Option<Brush>,
+    /// Optional pen gesture (overrides both `width` and `brush` when present).
+    pub gesture: Option<crate::construct::pen::Gesture>,
 }
 
 impl Mark {
@@ -535,6 +537,7 @@ impl Mark {
             tau: 0.0,
             fill: false,
             brush: None,
+            gesture: None,
         }
     }
 
@@ -547,6 +550,7 @@ impl Mark {
             tau: 0.0,
             fill: false,
             brush: None,
+            gesture: None,
         }
     }
 
@@ -560,6 +564,7 @@ impl Mark {
             tau: 0.0,
             fill: true,
             brush: None,
+            gesture: None,
         }
     }
 
@@ -573,6 +578,29 @@ impl Mark {
             tau: 0.0,
             fill: false,
             brush: Some(brush),
+            gesture: None,
+        }
+    }
+
+    /// A performed pen gesture: trajectory + nib + pressure envelope.
+    pub fn gesture(
+        path: Path,
+        pen: crate::construct::pen::Pen,
+        pressure: Vec<(f32, f32)>,
+        color: Color,
+        role: Role,
+        tau: f32,
+        seed: u32,
+    ) -> Self {
+        Self {
+            path,
+            width: WidthProfile::constant(pen.width),
+            color,
+            role,
+            tau,
+            fill: false,
+            brush: None,
+            gesture: Some(crate::construct::pen::Gesture { pen, pressure, seed }),
         }
     }
 
@@ -724,12 +752,14 @@ impl Camera {
 // ────────────────────────────────────────────────────────────────────────────
 
 pub mod raster;
+pub mod pen;
 pub mod constraint;
 pub mod field;
 pub mod fieldlang;
 pub mod inklang;
 pub mod figure;
 pub mod line_select;
+pub mod skeleton;
 pub mod percept;
 pub mod head;
 pub mod shade;

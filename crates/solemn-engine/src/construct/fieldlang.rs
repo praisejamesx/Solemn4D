@@ -26,6 +26,7 @@ pub enum F {
     Inter(Box<F>, Box<F>),
     Shift(Box<F>, V2),
     Scale(Box<F>, f32),
+    Map(std::rc::Rc<dyn Fn(V2) -> V2>, Box<F>),
 }
 
 impl F {
@@ -64,6 +65,10 @@ impl F {
     }
     pub fn scale(f: F, s: f32) -> F {
         F::Scale(Box::new(f), s)
+    }
+    /// Pullback by a point map: the new field evaluates the old one at g(p).
+    pub fn new_map(f: F, g: impl Fn(V2) -> V2 + 'static) -> F {
+        F::Map(std::rc::Rc::new(g), Box::new(f))
     }
 
     /// Signed field: negative inside.
@@ -109,6 +114,7 @@ impl F {
             F::Inter(a, b) => a.eval(p).max(b.eval(p)),
             F::Shift(f, o) => f.eval(p.sub(*o)),
             F::Scale(f, s) => f.eval(p.mul(1.0 / s)) * s,
+            F::Map(g, f) => f.eval(g(p)),
         }
     }
 
@@ -467,6 +473,251 @@ pub fn stroke_closed(pts: &[V2], width: f32, color: Color, role: Role, tau: f32)
     )
 }
 
+/// Chaikin corner-cutting for a closed polyline (keeps smooth contour shape).
+fn chaikin_closed(pts: &[V2], iters: usize) -> Vec<V2> {
+    let mut cur = pts.to_vec();
+    for _ in 0..iters {
+        let n = cur.len();
+        if n < 3 {
+            break;
+        }
+        let mut out = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let a = cur[i];
+            let b = cur[(i + 1) % n];
+            out.push(a.lerp(b, 0.25));
+            out.push(a.lerp(b, 0.75));
+        }
+        cur = out;
+    }
+    cur
+}
+
+/// Resample a closed polyline at roughly uniform arc-length spacing.
+fn resample_closed(pts: &[V2], spacing: f32) -> Vec<V2> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    let mut cum = Vec::with_capacity(n + 1);
+    cum.push(0.0f32);
+    for i in 0..n {
+        cum.push(cum[i] + pts[i].sub(pts[(i + 1) % n]).len());
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total < spacing * 4.0 {
+        return pts.to_vec();
+    }
+    let count = ((total / spacing).round() as usize).max(8);
+    let step = total / count as f32;
+    let mut out = Vec::with_capacity(count);
+    let mut seg = 0usize;
+    for k in 0..count {
+        let target = k as f32 * step;
+        while seg < n && cum[seg + 1] < target {
+            seg += 1;
+        }
+        let a = pts[seg % n];
+        let b = pts[(seg + 1) % n];
+        let seg_len = (cum[seg + 1] - cum[seg]).max(1e-6);
+        let t = ((target - cum[seg]) / seg_len).clamp(0.0, 1.0);
+        out.push(a.lerp(b, t));
+    }
+    out
+}
+
+/// Ink a field's zero-contours as clean, closed, curvature-weighted brush
+/// strokes. The silhouette is derived from the form, then drawn the way a
+/// hand draws it: smoothed, uniformly resampled, with line weight responding
+/// to how sharply the contour turns (thicker on bends, lighter on straights).
+pub fn contour_ink(
+    f: &F,
+    b: (f32, f32, f32, f32),
+    step: f32,
+    color: Color,
+    base_width: f32,
+    role: Role,
+    tau0: f32,
+) -> Vec<Mark> {
+    let mut out = Vec::new();
+    let loops = contours(f, b, step);
+    for (li, raw) in loops.into_iter().enumerate() {
+        if raw.len() < 8 {
+            continue;
+        }
+        let smooth = chaikin_closed(&raw, 3);
+        let pts = resample_closed(&smooth, (step * 2.4).max(5.0));
+        let n = pts.len();
+        if n < 8 {
+            continue;
+        }
+        // Turning angle per sample -> line weight.
+        let mut bends = Vec::with_capacity(n);
+        let mut maxb = 0.0f32;
+        for i in 0..n {
+            let prev = pts[(i + n - 1) % n];
+            let cur = pts[i];
+            let next = pts[(i + 1) % n];
+            let v1 = cur.sub(prev).norm();
+            let v2 = next.sub(cur).norm();
+            let c = v1.dot(v2).clamp(-1.0, 1.0);
+            let ang = c.acos();
+            bends.push(ang);
+            maxb = maxb.max(ang);
+        }
+        let mean = bends.iter().sum::<f32>() / n as f32;
+        let mut knots = Vec::with_capacity(n + 1);
+        for (i, ang) in bends.iter().enumerate() {
+            let k = ((ang - mean) / maxb.max(mean + 1e-4)).clamp(-0.6, 1.0);
+            let w = base_width * (1.0 + 0.42 * k).max(base_width * 0.55);
+            knots.push((i as f32 / n as f32, w));
+        }
+        knots.push((1.0, knots[0].1));
+        let path = Path::closed_spline(&pts);
+        let m = Mark::contour(path, base_width, color)
+            .with_width(WidthProfile { knots, default: base_width })
+            .with_role(role)
+            .with_tau(tau0 + li as f32 * 0.004);
+        out.push(m);
+    }
+    out
+}
+
+/// Hand-drawn hatch: parallel strokes clipped to the inside of a field.
+/// Lines get deterministic start offsets and pressure variation so the hatch
+/// has a drawn rhythm instead of a machine grid.
+pub fn hatch_ink(
+    f: &F,
+    b: (f32, f32, f32, f32),
+    angle_deg: f32,
+    spacing: f32,
+    width: f32,
+    color: Color,
+    role: Role,
+    tau0: f32,
+) -> Vec<Mark> {
+    let (x0, y0, x1, y1) = b;
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let diag = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+    let a = angle_deg.to_radians();
+    let dir = V2::new(a.cos(), a.sin());
+    let nrm = dir.perp();
+    let spacing = spacing.max(1.5);
+    let n_lines = (diag / spacing).ceil() as i32 + 1;
+    let sample_step = 3.0f32;
+    let steps = (diag / 2.0 / sample_step).ceil() as i32 + 2;
+    let mut out = Vec::new();
+    for k in -n_lines..=n_lines {
+        let base = V2::new(cx, cy).add(nrm.mul(k as f32 * spacing));
+        let mut run_start: Option<f32> = None;
+        let mut last_t = 0.0f32;
+        let mut emit = |t0: f32, t1: f32, idx: i32, out: &mut Vec<Mark>| {
+            let len = t1 - t0;
+            if len < spacing * 0.9 {
+                return;
+            }
+            let h1 = ihash(idx as u32, 0x51u32);
+            let h2 = ihash(idx as u32, 0x77u32);
+            // Leave breathing room at both ends and drift the start slightly.
+            let pad = spacing * (0.25 + 0.55 * h1);
+            let s = t0 + pad;
+            let e = t1 - spacing * (0.20 + 0.55 * h2);
+            if e - s < spacing * 0.5 {
+                return;
+            }
+            let p0 = base.add(dir.mul(s));
+            let p1 = base.add(dir.mul(e));
+            let w = width * (0.82 + 0.32 * h1);
+            if let Some(m) = stroke(&[p0, p1], w, color, 0.22, 0.34, role, tau0 + 0.0015 * idx as f32) {
+                out.push(m);
+            }
+        };
+        let mut idx = (k + n_lines) * 977;
+        for j in -steps..=steps {
+            let t = j as f32 * sample_step;
+            let p = base.add(dir.mul(t));
+            let inside = x1 > 0.0
+                && y1 > 0.0
+                && f.eval(p) < 0.0
+                && p.x >= x0
+                && p.x <= x1
+                && p.y >= y0
+                && p.y <= y1;
+            match (run_start, inside) {
+                (None, true) => run_start = Some(t),
+                (Some(s), false) => {
+                    emit(s, last_t, idx, &mut out);
+                    idx += 1;
+                    run_start = None;
+                }
+                _ => {}
+            }
+            last_t = t;
+        }
+        if let Some(s) = run_start {
+            emit(s, last_t, idx, &mut out);
+        }
+    }
+    out
+}
+
+/// Ben-Day halftone inside a field: a rotated (optionally staggered) dot grid
+/// whose dots grow toward the interior when `fade > 0`, giving soft comic
+/// shadow transitions with hard finite marks. `fade == 0` yields a uniform
+/// screen.
+pub fn halftone_ink(
+    f: &F,
+    b: (f32, f32, f32, f32),
+    spacing: f32,
+    angle_deg: f32,
+    r_max: f32,
+    fade: f32,
+    color: Color,
+    role: Role,
+    tau0: f32,
+) -> Vec<Mark> {
+    let (x0, y0, x1, y1) = b;
+    let spacing = spacing.max(2.0);
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let diag = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+    let a = angle_deg.to_radians();
+    let dir = V2::new(a.cos(), a.sin());
+    let nrm = dir.perp();
+    let n = (diag / spacing).ceil() as i32 + 1;
+    let mut out = Vec::new();
+    let mut idx = 0u32;
+    for j in -n..=n {
+        let stagger = if (j & 1) != 0 { spacing * 0.5 } else { 0.0 };
+        for i in -n..=n {
+            let p = V2::new(cx, cy)
+                .add(dir.mul(i as f32 * spacing + stagger))
+                .add(nrm.mul(j as f32 * spacing));
+            if p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1 {
+                continue;
+            }
+            let d = f.eval(p);
+            if d >= 0.0 {
+                continue;
+            }
+            let mut r = r_max;
+            if fade > 1e-4 {
+                let t = ((-d) / fade).clamp(0.0, 1.0);
+                r = r_max * (0.16 + 0.84 * t.powf(0.55));
+            }
+            if r < 0.4 {
+                continue;
+            }
+            // Deterministic touch: a tiny radius wobble breaks the machine grid.
+            let wob = 0.92 + 0.16 * ihash(idx, 0x2fu32);
+            out.push(disc(p, r * wob, color, role, tau0 + 0.00004 * idx as f32));
+            idx += 1;
+        }
+    }
+    out
+}
+
 /// Disc (star, light, fleck).
 pub fn disc(c: V2, r: f32, color: Color, role: Role, tau: f32) -> Mark {
     let n = ((r * 2.2) as usize).clamp(10, 48);
@@ -736,6 +987,13 @@ pub fn scale_mark(m: &Mark, s: f32) -> Mark {
             taper_out: b.taper_out,
             pressure: b.pressure,
             nib: b.nib,
+        });
+    }
+    if let Some(g) = &m.gesture {
+        out.gesture = Some(crate::construct::pen::Gesture {
+            pen: g.pen.scaled(s),
+            pressure: g.pressure.clone(),
+            seed: g.seed,
         });
     }
     out
