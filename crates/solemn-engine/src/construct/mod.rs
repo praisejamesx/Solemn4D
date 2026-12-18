@@ -11,7 +11,7 @@ use std::f32::consts::PI;
 // 2D vector primitives
 // ────────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct V2 {
     pub x: f32,
     pub y: f32,
@@ -83,7 +83,7 @@ impl std::ops::Mul<f32> for V2 {
 // Path representation
 // ────────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Segment {
     /// Straight line from `from` to `to`.
     Line { from: V2, to: V2 },
@@ -170,7 +170,7 @@ impl Segment {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Path {
     pub segments: Vec<Segment>,
 }
@@ -371,7 +371,7 @@ impl Path {
 
 /// Width as a function of path parameter t ∈ [0,1].
 /// Knots are (t, width) pairs, sorted by t. Linear interpolation between.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WidthProfile {
     pub knots: Vec<(f32, f32)>,
     pub default: f32,
@@ -423,7 +423,7 @@ impl WidthProfile {
 /// tapering at the ends and bulging under pressure. A fixed `nib` direction
 /// turns the stroke into a calligraphic chisel: thin when travelling along the
 /// nib, thick across it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Brush {
     pub width: f32,
     pub taper_in: f32,
@@ -492,7 +492,7 @@ pub fn color_paper() -> Color {
     [0.975, 0.965, 0.945, 1.0]
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Role {
     /// Opaque base fill (skin, hair mass, costume flats).
     Flat,
@@ -512,7 +512,7 @@ pub enum Role {
 // Mark — the atomic drawable element
 // ────────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Mark {
     pub path: Path,
     pub width: WidthProfile,
@@ -629,7 +629,7 @@ impl Mark {
 // Construct — solvable cluster of marks + distinctions
 // ────────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Distinction {
     Coincident { a: usize, b: usize, point_a: f32, point_b: f32 },
     Parallel { a: usize, b: usize },
@@ -639,7 +639,7 @@ pub enum Distinction {
     Frames { inner: usize, outer: usize },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Construct {
     pub marks: Vec<Mark>,
     pub distinctions: Vec<Distinction>,
@@ -670,7 +670,7 @@ impl Construct {
 // Camera
 // ────────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Camera {
     pub eye: V3,
     pub target: V3,
@@ -679,7 +679,7 @@ pub struct Camera {
     pub margin: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct V3 {
     pub x: f32,
     pub y: f32,

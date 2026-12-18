@@ -85,7 +85,7 @@ fn value_noise2(x: f32, y: f32, seed: u32) -> f32 {
 
 /// A physical nib. `width` is the widest the tip can deposit; the actual width
 /// at any instant is `width * (min_ratio + (1 - min_ratio) * pressure)`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Pen {
     /// Full width of the tip at full pressure, in canvas units.
     pub width: f32,
@@ -171,7 +171,7 @@ impl Pen {
 
 /// A performed stroke: nib + pressure envelope + a deterministic seed for the
 /// hand's imperfections.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Gesture {
     pub pen: Pen,
     /// (t, pressure) knots over the arc parameter t ∈ [0,1]. Linear between.

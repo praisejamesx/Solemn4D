@@ -20,6 +20,9 @@
 use eframe::egui::{self, Color32, FontFamily, FontId, PointerButton, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 use image::RgbaImage;
 use std::time::SystemTime;
+use std::fs;
+
+use serde::{Serialize, Deserialize};
 
 use solemn_engine::construct::fieldlang::{scale_mark, Backdrop};
 use solemn_engine::construct::inklang::{parse_params, run_ink_with, InkParam};
@@ -139,6 +142,20 @@ pub struct InkStudio {
     mtime: Option<SystemTime>,
     frame: u64,
     open_path: String,
+}
+
+/// Serializable document format for Ink Studio.
+#[derive(Serialize, Deserialize)]
+struct StudioDoc {
+    name: String,
+    marks: Vec<Mark>,
+    backdrop: Backdrop,
+    sel: Option<usize>,
+    vis: [bool; 6],
+    op: [f32; 6],
+    order: [usize; 6],
+    zoom: f32,
+    pan: [f32; 2],
 }
 
 fn layer_of(r: Role) -> usize {
@@ -1554,10 +1571,18 @@ impl InkStudio {
         });
         ui.add_space(2.0);
         let mut load_clicked = false;
+        let mut save_json = false;
+        let mut load_json = false;
         let mut exp_clicked = false;
         ui.horizontal(|ui| {
             if studio_button(ui, "LOAD .INK", false).clicked() {
                 load_clicked = true;
+            }
+            if studio_button(ui, "SAVE JSON", false).clicked() {
+                save_json = true;
+            }
+            if studio_button(ui, "LOAD JSON", false).clicked() {
+                load_json = true;
             }
             if studio_button(ui, "EXPORT PNG 2X", true).clicked() {
                 exp_clicked = true;
@@ -1567,6 +1592,18 @@ impl InkStudio {
         if load_clicked {
             let p = self.open_path.clone();
             self.load_path(&p);
+        }
+        if save_json {
+            let p = self.open_path.clone();
+            if p.ends_with(".json") {
+                self.save_json(&p);
+            } else {
+                self.save_json(&format!("{}.json", p.trim_end_matches(".ink")));
+            }
+        }
+        if load_json {
+            let p = self.open_path.clone();
+            self.load_json(&p);
         }
         if exp_clicked {
             self.export_png();
@@ -1666,6 +1703,79 @@ impl InkStudio {
             let r = if hot { 4.5 } else { 3.5 };
             p.circle_filled(c, r, if hot { RED } else { WHITE });
             p.circle_stroke(c, r, Stroke::new(1.4, RED));
+        }
+    }
+
+    /// Save the current plate as a JSON document (marks, layers, view, backdrop).
+    fn save_json(&mut self, path: &str) {
+        let doc = StudioDoc {
+            name: self.name.clone(),
+            marks: self.marks.clone(),
+            backdrop: self.backdrop.clone(),
+            sel: self.sel,
+            vis: self.vis,
+            op: self.op,
+            order: self.order,
+            zoom: self.zoom,
+            pan: [self.pan.x, self.pan.y],
+        };
+        match serde_json::to_string_pretty(&doc) {
+            Ok(json) => {
+                let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
+                let _ = fs::create_dir_all(dir);
+                match fs::write(path, json) {
+                    Ok(_) => {
+                        self.status = format!("SAVED · {path}");
+                        self.error = None;
+                    }
+                    Err(e) => {
+                        self.status = format!("SAVE FAILED · {e}");
+                        self.error = Some(format!("save: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                self.status = format!("SERIALIZE FAILED · {e}");
+                self.error = Some(format!("serialize: {e}"));
+            }
+        }
+    }
+
+    /// Load a plate from a JSON document.
+    fn load_json(&mut self, path: &str) {
+        match fs::read_to_string(path) {
+            Ok(json) => {
+                match serde_json::from_str::<StudioDoc>(&json) {
+                    Ok(doc) => {
+                        self.name = doc.name;
+                        self.marks = doc.marks;
+                        self.backdrop = doc.backdrop;
+                        self.sel = doc.sel;
+                        self.vis = doc.vis;
+                        self.op = doc.op;
+                        self.order = doc.order;
+                        self.zoom = doc.zoom;
+                        self.pan = Vec2::new(doc.pan[0], doc.pan[1]);
+                        self.path = Some(path.to_string());
+                        self.mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                        self.undo.clear();
+                        self.redo.clear();
+                        self.base_ok = false;
+                        self.img_ok = false;
+                        self.tex_ok = false;
+                        self.status = format!("LOADED · {} MARKS", self.marks.len());
+                        self.error = None;
+                    }
+                    Err(e) => {
+                        self.status = format!("DESERIALIZE FAILED · {e}");
+                        self.error = Some(format!("deserialize: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                self.status = format!("READ FAILED · {e}");
+                self.error = Some(format!("read: {e}"));
+            }
         }
     }
 
