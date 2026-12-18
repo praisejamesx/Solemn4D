@@ -19,6 +19,10 @@ incremental = true   # recompile only changed modules
 [profile.dev.package."*"]
 debug = false        # dependencies ship no debug info (this is the big win)
 
+# Optimize engine in dev so head_derive eval is fast (~0.5s vs 2.3s)
+[profile.dev.package.solemn-engine]
+opt-level = 2
+
 # `cargo build --profile dev-fast` skips even line tables for the fastest loop.
 [profile.dev-fast]
 inherits = "dev"

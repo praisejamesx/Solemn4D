@@ -10,3 +10,7 @@ serde_json.workspace = true
 anyhow.workspace = true
 image.workspace = true
 rusttype.workspace = true
+
+# Dev profile: optimize this crate so head_derive eval is fast (~0.5s vs 2.3s)
+[profile.dev.package.solemn-engine]
+opt-level = 2
