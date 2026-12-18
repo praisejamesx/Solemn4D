@@ -1,0 +1,165 @@
+//! head_derive: render `ink/head_form.ink` — an Ink-authored SDF form through
+//! Form → Project → Select → Hand. Any form can be passed; nothing about the
+//! head lives in Rust.
+//!
+//!   cargo run --release -p solemn-engine --example head_derive
+//!   ... --example head_derive -- --yaw 0.6 --out export/head_form_yaw.png
+//!   ... --example head_derive -- --pitch -0.2 --jaw 0.82 --out export/head_jaw.png
+//!
+//! Outputs `export/head_form.png` (2x supersampled plate) and
+//! `export/head_form_raw.png` (1x render).
+
+use image::imageops::FilterType;
+use image::RgbaImage;
+use solemn_engine::construct::derive::{Camera, Hand, Sdf3};
+use solemn_engine::construct::fieldlang::{scale_mark, Backdrop};
+use solemn_engine::construct::inklang::{parse_params, run_ink_with};
+use solemn_engine::construct::raster::rasterize_mark_into;
+use solemn_engine::construct::Mark;
+use std::time::Instant;
+
+const W: f32 = 1190.0;
+const H: f32 = 1400.0;
+
+fn render(marks: &[Mark], backdrop: &Backdrop, scale: f32) -> RgbaImage {
+    let w = (W * scale).round() as u32;
+    let h = (H * scale).round() as u32;
+    let mut img = RgbaImage::new(w, h);
+    backdrop.paint(&mut img, scale, W, H, 1.0, 1.0);
+    let scaled = (scale - 1.0).abs() > 1e-6;
+    for m in marks {
+        if scaled {
+            rasterize_mark_into(&scale_mark(m, scale), &mut img);
+        } else {
+            rasterize_mark_into(m, &mut img);
+        }
+    }
+    img
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut overrides: Vec<(String, f32)> = Vec::new();
+    let mut out = "export/head_form.png".to_string();
+    let mut src_path = "ink/head_form.ink".to_string();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" if i + 1 < args.len() => {
+                out = args[i + 1].clone();
+                i += 2;
+            }
+            "--ink" if i + 1 < args.len() => {
+                src_path = args[i + 1].clone();
+                i += 2;
+            }
+            flag if flag.starts_with("--") => {
+                match args.get(i + 1) {
+                    Some(v) => {
+                        if let Ok(n) = v.parse::<f32>() {
+                            overrides.push((flag[2..].to_string(), n));
+                            i += 2;
+                        } else {
+                            // bare boolean flag: --no-crease etc. handled below
+                            overrides.push((flag[2..].to_string(), 1.0));
+                            i += 1;
+                        }
+                    }
+                    None => {
+                        overrides.push((flag[2..].to_string(), 1.0));
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    let src = std::fs::read_to_string(&src_path).unwrap_or_else(|e| {
+        eprintln!("cannot read {src_path}: {e}");
+        std::process::exit(1);
+    });
+    let params = parse_params(&src);
+
+    let t0 = Instant::now();
+    let prog = match run_ink_with(&src, W, H, &overrides) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("ink error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let t_eval = t0.elapsed();
+    let n_gest = prog.marks.iter().filter(|m| m.gesture.is_some()).count();
+
+    let t1 = Instant::now();
+    let raw = render(&prog.marks, &prog.backdrop, 1.0);
+    let t_1x = t1.elapsed();
+    let raw_path = out.replace(".png", "_raw.png");
+    raw.save(&raw_path).ok();
+
+    let t2 = Instant::now();
+    let big = render(&prog.marks, &prog.backdrop, 2.0);
+    let mut plate = image::imageops::resize(&big, W as u32, H as u32, FilterType::Triangle);
+    let t_2x = t2.elapsed();
+    // paper tooth
+    finish(&mut plate);
+    plate.save(&out).ok();
+
+    println!(
+        "{}: {} marks ({} gestures) eval {:?} | 1x {:?} | 2x {:?}",
+        src_path,
+        prog.marks.len(),
+        n_gest,
+        t_eval,
+        t_1x,
+        t_2x
+    );
+    for r in ["Contour", "Interior", "Hatch", "Accent"] {
+        let c = prog
+            .marks
+            .iter()
+            .filter(|m| format!("{:?}", m.role) == r)
+            .count();
+        print!("{r}={c} ");
+    }
+    println!();
+    println!("params: {}", params.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", "));
+    println!("saved {out} and {raw_path}");
+
+    // Silence unused warnings if derive types are not referenced in a build.
+    let _ = std::any::type_name::<(Sdf3, Camera, Hand)>();
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn finish(img: &mut RgbaImage) {
+    let (w, h) = img.dimensions();
+    let wf = w as f32;
+    let hf = h as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let nx = (x as f32 / wf - 0.5) * 2.0;
+            let ny = (y as f32 / hf - 0.5) * 2.0;
+            let vig = 1.0 - 0.10 * (nx * nx + ny * ny).clamp(0.0, 2.0) * 0.5;
+            let n = fnv1a(&[
+                (x & 0xff) as u8,
+                (y & 0xff) as u8,
+                ((x >> 8) & 0xff) as u8,
+                ((y >> 8) & 0xff) as u8,
+            ]);
+            let g = ((n & 0xffff) as f32 / 65535.0 - 0.5) * 3.2;
+            let p = img.get_pixel_mut(x, y);
+            for k in 0..3 {
+                p[k] = ((p[k] as f32 * vig + g).clamp(0.0, 255.0)) as u8;
+            }
+        }
+    }
+}

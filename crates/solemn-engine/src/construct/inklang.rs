@@ -40,7 +40,7 @@ pub enum Value {
 }
 
 impl Value {
-    fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
             Value::Num(_) => "number",
             Value::Vec(_) => "vector",
@@ -191,8 +191,51 @@ pub struct InkProgram {
     pub h: f32,
 }
 
-/// Evaluate an Ink program at design size (w, h).
+/// A slider declared in an Ink program header:
+/// `; @param name default min max`
+#[derive(Clone, Debug)]
+pub struct InkParam {
+    pub name: String,
+    pub default: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+/// Read `@param` declarations from comment lines.
+pub fn parse_params(src: &str) -> Vec<InkParam> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let l = line.trim_start();
+        let Some(rest) = l.strip_prefix(';') else { continue };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix("@param") else { continue };
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if toks.len() < 4 {
+            continue;
+        }
+        let (Ok(default), Ok(min), Ok(max)) =
+            (toks[1].parse::<f32>(), toks[2].parse::<f32>(), toks[3].parse::<f32>())
+        else {
+            continue;
+        };
+        out.push(InkParam { name: toks[0].to_string(), default, min, max });
+    }
+    out
+}
+
+/// Evaluate an Ink program at design size (w, h), with `@param` defaults bound.
 pub fn run_ink(src: &str, w: f32, h: f32) -> Result<InkProgram, String> {
+    run_ink_with(src, w, h, &[])
+}
+
+/// Evaluate an Ink program, overriding named `@param` values (the studio's
+/// live sliders are exactly this).
+pub fn run_ink_with(
+    src: &str,
+    w: f32,
+    h: f32,
+    overrides: &[(String, f32)],
+) -> Result<InkProgram, String> {
     let forms = parse_all(src)?;
     let root = Env::new(None);
     Env::set(&root, "W", Value::Num(w));
@@ -200,6 +243,15 @@ pub fn run_ink(src: &str, w: f32, h: f32) -> Result<InkProgram, String> {
     Env::set(&root, "nil", Value::Nil);
     for role in ["flat", "contour", "interior", "hatch", "accent", "construction"] {
         Env::set(&root, role, Value::Sym(role.to_string()));
+    }
+    for p in parse_params(src) {
+        let v = overrides
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == p.name)
+            .map(|(_, v)| *v)
+            .unwrap_or(p.default);
+        Env::set(&root, &p.name, Value::Num(v));
     }
     let mut ctx = InkCtx { marks: Vec::new(), backdrop: Backdrop::default(), w, h };
     for form in &forms {
@@ -1234,6 +1286,45 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let col = fcol(3)?;
             ctx.backdrop.halos.push((fnum(0)?, fnum(1)?, fnum(2)?, [col[0], col[1], col[2]], fnum(4)?));
             Ok(Value::Nil)
+        }
+
+        // ---- form: SDF program → camera → selected curves → gestures ---------
+        // (derive form yaw pitch light scale cx cy [res])
+        "derive" => {
+            need(a, 7, name)?;
+            let form = crate::construct::derive::parse_sdf(&a[0])?;
+            let cam = crate::construct::derive::Camera {
+                yaw: fnum(1)?,
+                pitch: fnum(2)?,
+                light: fnum(3)?,
+                scale: fnum(4)?,
+                cx: fnum(5)?,
+                cy: fnum(6)?,
+                res: match a.get(7) {
+                    Some(v) => as_num(v)?.round().max(48.0) as usize,
+                    None => 280,
+                },
+            };
+            let hand = crate::construct::derive::Hand::default();
+            let marks = crate::construct::derive::derive(&form, cam, &hand);
+            ctx.marks.extend(marks);
+            Ok(Value::Nil)
+        }
+        // (project form x y z yaw pitch scale cx cy) → page point on the form
+        "project" => {
+            need(a, 9, name)?;
+            let form = crate::construct::derive::parse_sdf(&a[0])?;
+            let cam = crate::construct::derive::Camera {
+                yaw: fnum(4)?,
+                pitch: fnum(5)?,
+                light: 0.0,
+                scale: fnum(6)?,
+                cx: fnum(7)?,
+                cy: fnum(8)?,
+                res: 64,
+            };
+            let p = [fnum(1)?, fnum(2)?, fnum(3)?];
+            Ok(Value::Vec(crate::construct::derive::project_point(&form, cam, p)))
         }
 
         _ => Err(format!("unknown operator `{name}`")),
