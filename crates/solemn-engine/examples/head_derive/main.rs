@@ -15,11 +15,23 @@ use solemn_engine::construct::derive::{Camera, Hand, Sdf3};
 use solemn_engine::construct::fieldlang::{scale_mark, Backdrop};
 use solemn_engine::construct::inklang::{parse_params, run_ink_with};
 use solemn_engine::construct::raster::rasterize_mark_into;
-use solemn_engine::construct::Mark;
+use solemn_engine::construct::{Mark, Role};
 use std::time::Instant;
 
 const W: f32 = 1190.0;
 const H: f32 = 1400.0;
+
+/// Same layer order the app's Form panel uses: fills underneath, accents on top.
+fn layer_of(r: Role) -> usize {
+    match r {
+        Role::Flat => 0,
+        Role::Construction => 1,
+        Role::Hatch => 2,
+        Role::Interior => 3,
+        Role::Contour => 4,
+        Role::Accent => 5,
+    }
+}
 
 fn render(marks: &[Mark], backdrop: &Backdrop, scale: f32) -> RgbaImage {
     let w = (W * scale).round() as u32;
@@ -27,7 +39,10 @@ fn render(marks: &[Mark], backdrop: &Backdrop, scale: f32) -> RgbaImage {
     let mut img = RgbaImage::new(w, h);
     backdrop.paint(&mut img, scale, W, H, 1.0, 1.0);
     let scaled = (scale - 1.0).abs() > 1e-6;
-    for m in marks {
+    let mut order: Vec<usize> = (0..marks.len()).collect();
+    order.sort_by_key(|&i| layer_of(marks[i].role));
+    for i in order {
+        let m = &marks[i];
         if scaled {
             rasterize_mark_into(&scale_mark(m, scale), &mut img);
         } else {
@@ -91,6 +106,36 @@ fn main() {
     };
     let t_eval = t0.elapsed();
     let n_gest = prog.marks.iter().filter(|m| m.gesture.is_some()).count();
+
+    if std::env::var("DERIVE_DEBUG").is_ok() {
+        for m in &prog.marks {
+            let mut minx = f32::MAX;
+            let mut miny = f32::MAX;
+            let mut maxx = f32::MIN;
+            let mut maxy = f32::MIN;
+            for s in &m.path.segments {
+                let (a, b) = match s {
+                    solemn_engine::construct::Segment::Line { from, to } => (*from, *to),
+                    solemn_engine::construct::Segment::Cubic { p0, p3, .. } => (*p0, *p3),
+                };
+                for p in [a, b] {
+                    minx = minx.min(p.x);
+                    miny = miny.min(p.y);
+                    maxx = maxx.max(p.x);
+                    maxy = maxy.max(p.y);
+                }
+            }
+            if minx < -40.0 || miny < -40.0 || maxx > W + 40.0 || maxy > H + 40.0 || minx.is_nan() || miny.is_nan() {
+                println!(
+                    "OUT role={:?} tau={:.3} segs={} bounds=({:.1},{:.1})-({:.1},{:.1})",
+                    m.role, m.tau, m.path.segments.len(), minx, miny, maxx, maxy
+                );
+                for s in &m.path.segments {
+                    println!("  {s:?}");
+                }
+            }
+        }
+    }
 
     let t1 = Instant::now();
     let raw = render(&prog.marks, &prog.backdrop, 1.0);

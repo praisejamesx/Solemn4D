@@ -75,6 +75,8 @@ pub enum Sdf3 {
     Sphere { c: V3, r: f32 },
     Ellipsoid { c: V3, r: V3 },
     Capsule { a: V3, b: V3, r: f32 },
+    /// Axis-aligned box with centre `c` and half-extents `h`.
+    Box { c: V3, h: V3 },
     /// Inside where dot(n, p) < d.
     Half { n: V3, d: f32 },
     Union(Vec<Sdf3>),
@@ -135,6 +137,15 @@ impl Sdf3 {
                 let h = (dot3(pa, ba) / dot3(ba, ba).max(1e-9)).clamp(0.0, 1.0);
                 len3(sub3(pa, mul3(ba, h))) - r
             }
+            Sdf3::Box { c, h } => {
+                let q = v3(
+                    (p[0] - c[0]).abs() - h[0],
+                    (p[1] - c[1]).abs() - h[1],
+                    (p[2] - c[2]).abs() - h[2],
+                );
+                let outside = v3(q[0].max(0.0), q[1].max(0.0), q[2].max(0.0));
+                len3(outside) + q[0].max(q[1]).max(q[2]).min(0.0)
+            }
             Sdf3::Half { n, d } => dot3(*n, p) - d,
             Sdf3::Union(v) => v.iter().map(|f| f.eval(p)).fold(f32::MAX, f32::min),
             Sdf3::Smooth(v, k) => v
@@ -163,6 +174,7 @@ impl Sdf3 {
         match self {
             Sdf3::Sphere { c, r } => (sub3(*c, v3(*r, *r, *r)), add3(*c, v3(*r, *r, *r))),
             Sdf3::Ellipsoid { c, r } => (sub3(*c, *r), add3(*c, *r)),
+            Sdf3::Box { c, h } => (sub3(*c, *h), add3(*c, *h)),
             Sdf3::Capsule { a, b, r } => {
                 let lo = v3(a[0].min(b[0]) - r, a[1].min(b[1]) - r, a[2].min(b[2]) - r);
                 let hi = v3(a[0].max(b[0]) + r, a[1].max(b[1]) + r, a[2].max(b[2]) + r);
@@ -271,6 +283,13 @@ pub fn parse_sdf(v: &Value) -> Result<Sdf3, String> {
                 a: v3(num(&a[0], "ax")?, num(&a[1], "ay")?, num(&a[2], "az")?),
                 b: v3(num(&a[3], "bx")?, num(&a[4], "by")?, num(&a[5], "bz")?),
                 r: num(&a[6], "r")?,
+            })
+        }
+        "box" => {
+            need(6)?;
+            Ok(Sdf3::Box {
+                c: v3(num(&a[0], "x")?, num(&a[1], "y")?, num(&a[2], "z")?),
+                h: v3(num(&a[3], "hx")?, num(&a[4], "hy")?, num(&a[5], "hz")?),
             })
         }
         "half" => {
@@ -527,7 +546,10 @@ fn neighbours(i: usize, j: usize, w: usize, h: usize) -> Vec<usize> {
 }
 
 struct Masks {
+    /// True outer silhouette: hit pixels touching the background.
     sil: Vec<bool>,
+    /// Interior occlusion edges: depth jumps inside the figure.
+    occ: Vec<bool>,
     cre: Vec<bool>,
     term: Vec<bool>,
 }
@@ -535,6 +557,7 @@ struct Masks {
 fn edge_masks(gb: &GBuffer) -> Masks {
     let n = gb.w * gb.h;
     let mut sil = vec![false; n];
+    let mut occ = vec![false; n];
     let mut cre = vec![false; n];
     let mut term = vec![false; n];
     for j in 0..gb.h {
@@ -550,7 +573,7 @@ fn edge_masks(gb: &GBuffer) -> Masks {
                     continue;
                 }
                 if (gb.depth[k] - gb.depth[nb]).abs() > 0.06 {
-                    sil[k] = true;
+                    occ[k] = true;
                     continue;
                 }
                 if dot3(gb.nrm[k], gb.nrm[nb]) < 0.90 {
@@ -562,7 +585,7 @@ fn edge_masks(gb: &GBuffer) -> Masks {
             }
         }
     }
-    Masks { sil, cre, term }
+    Masks { sil, occ, cre, term }
 }
 
 /// Zhang–Suen thinning: reduce a binary mask to a 1-pixel skeleton.
@@ -752,10 +775,114 @@ fn trace(mask: &[bool], w: usize, h: usize, min_points: usize) -> Vec<Vec<(f32, 
                 .iter()
                 .map(|&k| ((k % w) as f32 + 0.5, (k / w) as f32 + 0.5))
                 .collect();
-            out.push(rdp(&raw, 1.05));
+            // Simplify, then relax the pixel lattice into a flowing line so the
+            // traced contour reads as one confident pull rather than stairs.
+            let mut s = rdp(&raw, 1.05);
+            let n = s.len();
+            let closed = n > 3
+                && (s[0].0 - s[n - 1].0).abs() < 1.01
+                && (s[0].1 - s[n - 1].1).abs() < 1.01;
+            smooth_curve(&mut s, closed, 4);
+            out.push(s);
         }
     }
     out
+}
+
+/// Outer boundary of the visible region (hit mask) as a closed loop on the
+/// pixel-corner lattice, y down. Walks the crack between hit and miss pixels
+/// with the region on the right, starting from the top edge of the topmost
+/// hit pixel, and turns right / left / straight on the local 2-pixel lookahead.
+fn trace_outline(mask: &[bool], w: usize, h: usize) -> Vec<(f32, f32)> {
+    let at = |x: i32, y: i32| -> bool {
+        x >= 0 && y >= 0 && x < w as i32 && y < h as i32 && mask[y as usize * w + x as usize]
+    };
+    let mut start = None;
+    'find: for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            if at(x, y) {
+                start = Some((x, y));
+                break 'find;
+            }
+        }
+    }
+    let (sx, sy) = match start {
+        Some(s) => s,
+        None => return Vec::new(),
+    };
+    // Headings: E, S, W, N (clockwise on screen, y down).
+    let dirs = [(1i32, 0i32), (0, 1), (-1, 0), (0, -1)];
+    let (mut x, mut y, mut d) = (sx, sy, 0usize);
+    let mut pts = vec![(sx as f32, sy as f32)];
+    let mut guard = 0usize;
+    loop {
+        guard += 1;
+        if guard > (w + h) * 8 + 64 {
+            break;
+        }
+        x += dirs[d].0;
+        y += dirs[d].1;
+        // Pixels just ahead of this vertex: right (region side) and left.
+        let (ar, al) = match d {
+            0 => ((x, y), (x, y - 1)),
+            1 => ((x - 1, y), (x, y)),
+            2 => ((x - 1, y - 1), (x - 1, y)),
+            _ => ((x, y - 1), (x - 1, y - 1)),
+        };
+        let nd = if !at(ar.0, ar.1) {
+            (d + 1) % 4
+        } else if at(al.0, al.1) {
+            (d + 3) % 4
+        } else {
+            d
+        };
+        if x == sx && y == sy && nd == 0 {
+            break;
+        }
+        pts.push((x as f32, y as f32));
+        d = nd;
+    }
+    pts.push((sx as f32, sy as f32));
+    pts
+}
+
+/// Laplacian relaxation of a polyline (0.25 / 0.5 / 0.25). Endpoints of open
+/// curves stay pinned; closed loops wrap around and stay closed.
+fn smooth_curve(pts: &mut [(f32, f32)], closed: bool, iters: usize) {
+    let n = pts.len();
+    if n < 3 {
+        return;
+    }
+    let mut tmp = pts.to_vec();
+    for _ in 0..iters {
+        tmp.copy_from_slice(pts);
+        if closed {
+            let m = n - 1;
+            if m < 3 {
+                return;
+            }
+            for i in 0..m {
+                let a = tmp[(i + m - 1) % m];
+                let b = tmp[i];
+                let c = tmp[(i + 1) % m];
+                pts[i] = (
+                    0.25 * a.0 + 0.5 * b.0 + 0.25 * c.0,
+                    0.25 * a.1 + 0.5 * b.1 + 0.25 * c.1,
+                );
+            }
+            pts[n - 1] = pts[0];
+        } else {
+            for i in 1..n - 1 {
+                let a = tmp[i - 1];
+                let b = tmp[i];
+                let c = tmp[i + 1];
+                pts[i] = (
+                    0.25 * a.0 + 0.5 * b.0 + 0.25 * c.0,
+                    0.25 * a.1 + 0.5 * b.1 + 0.25 * c.1,
+                );
+            }
+        }
+    }
 }
 
 fn rdp(pts: &[(f32, f32)], eps: f32) -> Vec<(f32, f32)> {
@@ -983,16 +1110,354 @@ impl<'a> Emit<'a> {
     }
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// Light-driven selection: contour weighting + hatch shading
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Signed lighting (N·L) per G-buffer pixel; -2 marks a miss.
+fn lit_field(gb: &GBuffer) -> Vec<f32> {
+    let n = gb.w * gb.h;
+    let mut lit = vec![-2.0f32; n];
+    for k in 0..n {
+        if gb.hit[k] {
+            lit[k] = dot3(gb.nrm[k], gb.light);
+        }
+    }
+    lit
+}
+
+fn hash01(mut x: u32) -> f32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    (x & 0x00ff_ffff) as f32 / 16_777_215.0
+}
+
+/// Low-pass the lighting signal so hatch direction follows form, not pixel noise.
+fn smooth_lit(lit: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut out = lit.to_vec();
+    for j in 0..h {
+        for i in 0..w {
+            let k = j * w + i;
+            if lit[k] <= -1.5 {
+                continue;
+            }
+            let mut sum = 0.0f32;
+            let mut n = 0.0f32;
+            for dj in -2i32..=2 {
+                for di in -2i32..=2 {
+                    let x = i as i32 + di;
+                    let y = j as i32 + dj;
+                    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                        continue;
+                    }
+                    let v = lit[y as usize * w + x as usize];
+                    if v > -1.5 {
+                        sum += v;
+                        n += 1.0;
+                    }
+                }
+            }
+            if n > 0.0 {
+                out[k] = sum / n;
+            }
+        }
+    }
+    out
+}
+
+fn curve_lit(lit: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    let ix = (x.floor() as i32).clamp(0, w as i32 - 1) as usize;
+    let iy = (y.floor() as i32).clamp(0, h as i32 - 1) as usize;
+    lit[iy * w + ix]
+}
+
+/// Split traced curves into shadow-side runs (heavier contour) and lit-side runs.
+fn split_by_light(
+    curves: &[Vec<(f32, f32)>],
+    lit: &[f32],
+    gb: &GBuffer,
+    min_px: f32,
+) -> (Vec<Vec<(f32, f32)>>, Vec<Vec<(f32, f32)>>) {
+    let mut heavy = Vec::new();
+    let mut light = Vec::new();
+    for c in curves {
+        let mut runs: Vec<(bool, Vec<(f32, f32)>)> = Vec::new();
+        for &(x, y) in c {
+            let h = curve_lit(lit, gb.w, gb.h, x, y) < 0.18;
+            let same = runs.last().map(|(f, _)| *f == h).unwrap_or(false);
+            if same {
+                runs.last_mut().unwrap().1.push((x, y));
+            } else {
+                if let Some((_, pts)) = runs.last_mut() {
+                    pts.push((x, y));
+                }
+                runs.push((h, vec![(x, y)]));
+            }
+        }
+        // Merge short runs into their predecessor: a contour that crosses the
+        // terminator several times should still read as a few long pulls, not
+        // a string of tiny tapered ticks.
+        let mut merged: Vec<(bool, Vec<(f32, f32)>)> = Vec::new();
+        for (flag, pts) in runs {
+            if pts.len() < 2 {
+                continue;
+            }
+            let len: f32 = pts
+                .windows(2)
+                .map(|s| ((s[1].0 - s[0].0).powi(2) + (s[1].1 - s[0].1).powi(2)).sqrt())
+                .sum();
+            if len < min_px * 3.0 {
+                if let Some((_, last)) = merged.last_mut() {
+                    let dup = last
+                        .last()
+                        .map(|a| (a.0 - pts[0].0).abs() < 1e-3 && (a.1 - pts[0].1).abs() < 1e-3)
+                        .unwrap_or(false);
+                    last.extend(pts.into_iter().skip(if dup { 1 } else { 0 }));
+                    continue;
+                }
+            }
+            merged.push((flag, pts));
+        }
+        for (flag, pts) in merged {
+            let len: f32 = pts
+                .windows(2)
+                .map(|s| ((s[1].0 - s[0].0).powi(2) + (s[1].1 - s[0].1).powi(2)).sqrt())
+                .sum();
+            if len < min_px {
+                if !flag {
+                    light.push(pts);
+                }
+                continue;
+            }
+            if flag {
+                heavy.push(pts);
+            } else {
+                light.push(pts);
+            }
+        }
+    }
+    (heavy, light)
+}
+
+/// Direction field tangent to iso-shade lines (form-following hatch).
+fn hatch_dir(lit: &[f32], w: usize, h: usize, i: usize, j: usize, rot: f32) -> (f32, f32) {
+    let at = |x: i32, y: i32| -> Option<f32> {
+        if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+            return None;
+        }
+        let v = lit[y as usize * w + x as usize];
+        if v > -1.5 {
+            Some(v)
+        } else {
+            None
+        }
+    };
+    let (ii, jj) = (i as i32, j as i32);
+    let gx = match (at(ii + 1, jj), at(ii - 1, jj)) {
+        (Some(a), Some(b)) => a - b,
+        _ => 0.0,
+    };
+    let gy = match (at(ii, jj + 1), at(ii, jj - 1)) {
+        (Some(a), Some(b)) => a - b,
+        _ => 0.0,
+    };
+    let mut dx = -gy;
+    let mut dy = gx;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-4 {
+        dx = 0.86;
+        dy = 0.51;
+    } else {
+        dx /= len;
+        dy /= len;
+    }
+    if rot != 0.0 {
+        let (s, c) = rot.sin_cos();
+        (dx * c - dy * s, dx * s + dy * c)
+    } else {
+        (dx, dy)
+    }
+}
+
+fn walk_arm(
+    gb: &GBuffer,
+    lit: &[f32],
+    cx: f32,
+    cy: f32,
+    sgn: f32,
+    cut: f32,
+    rot: f32,
+    max_px: f32,
+    step: f32,
+) -> Vec<(f32, f32)> {
+    let (w, h) = (gb.w, gb.h);
+    let mut out = Vec::new();
+    let (mut px, mut py) = (cx, cy);
+    let mut travelled = 0.0f32;
+    let mut prev: Option<(f32, f32)> = None;
+    while travelled < max_px * 0.5 {
+        let ix = px.floor() as i32;
+        let iy = py.floor() as i32;
+        if ix < 1 || iy < 1 || ix >= w as i32 - 1 || iy >= h as i32 - 1 {
+            break;
+        }
+        let k = iy as usize * w + ix as usize;
+        if !gb.hit[k] || lit[k] >= cut + 0.06 {
+            break;
+        }
+        let (ux, uy) = hatch_dir(lit, w, h, ix as usize, iy as usize, rot);
+        let raw = (ux * sgn, uy * sgn);
+        let (dx, dy) = match prev {
+            Some((pdx, pdy)) => {
+                let mx = pdx * 0.6 + raw.0 * 0.4;
+                let my = pdy * 0.6 + raw.1 * 0.4;
+                let l = (mx * mx + my * my).sqrt().max(1e-4);
+                (mx / l, my / l)
+            }
+            None => raw,
+        };
+        prev = Some((dx, dy));
+        px += dx * step;
+        py += dy * step;
+        travelled += step;
+        out.push((px + 0.5, py + 0.5));
+    }
+    out
+}
+
+/// Generate form-following hatch strokes over the shadow side.
+#[allow(clippy::too_many_arguments)]
+fn hatch_layer(
+    gb: &GBuffer,
+    lit: &[f32],
+    cut: f32,
+    spacing: f32,
+    min_px: f32,
+    max_px: f32,
+    rot: f32,
+    seed: u32,
+) -> Vec<Vec<(f32, f32)>> {
+    let (w, h) = (gb.w, gb.h);
+    let mut out = Vec::new();
+    let step = 1.6f32;
+    let nx = (w as f32 / spacing).ceil() as i32;
+    let ny = (h as f32 / spacing).ceil() as i32;
+    for gy in 0..ny {
+        for gx in 0..nx {
+            let hsh = seed
+                .wrapping_mul(0x9e37_79b9)
+                ^ (gx as u32).wrapping_mul(0x85eb_ca6b)
+                ^ (gy as u32).wrapping_mul(0xc2b2_ae35);
+            let jx = (hash01(hsh) - 0.5) * spacing * 0.9;
+            let jy = (hash01(hsh.rotate_left(13)) - 0.5) * spacing * 0.9;
+            let cx = gx as f32 * spacing + spacing * 0.5 + jx;
+            let cy = gy as f32 * spacing + spacing * 0.5 + jy;
+            let ix = cx.floor() as i32;
+            let iy = cy.floor() as i32;
+            if ix < 0 || iy < 0 || ix >= w as i32 || iy >= h as i32 {
+                continue;
+            }
+            let k0 = iy as usize * w + ix as usize;
+            if !gb.hit[k0] {
+                continue;
+            }
+            let v = lit[k0];
+            if v >= cut {
+                continue;
+            }
+            // Denser where the form turns away from the light.
+            let depth = ((cut - v) / (cut + 1.0)).clamp(0.0, 1.0);
+            if hash01(hsh.rotate_left(7)) > 0.32 + 0.68 * depth {
+                continue;
+            }
+            let mut stroke = walk_arm(gb, lit, cx, cy, -1.0, cut, rot, max_px, step);
+            stroke.reverse();
+            stroke.push((cx + 0.5, cy + 0.5));
+            stroke.extend(walk_arm(gb, lit, cx, cy, 1.0, cut, rot, max_px, step));
+            if stroke.len() < 4 {
+                continue;
+            }
+            let len: f32 = stroke
+                .windows(2)
+                .map(|s| ((s[1].0 - s[0].0).powi(2) + (s[1].1 - s[0].1).powi(2)).sqrt())
+                .sum();
+            if len >= min_px {
+                out.push(stroke);
+            }
+        }
+    }
+    out
+}
+
 /// Derive marks from a form through a camera, drawn by a hand.
 pub fn derive(form: &Sdf3, cam: Camera, hand: &Hand) -> Vec<Mark> {
+    derive_with_fill(form, cam, hand, None)
+}
+
+/// Derive marks, optionally laying a solid fill under the drawing that exactly
+/// follows the visible silhouette (paper behind the head, colour behind a
+/// figure, shadow shapes for graphics). The fill traces the outer boundary of
+/// the hit mask itself, so it runs to the outer edge of the contour stroke and
+/// the stroke hides the fill edge.
+pub fn derive_with_fill(
+    form: &Sdf3,
+    cam: Camera,
+    hand: &Hand,
+    fill: Option<Color>,
+) -> Vec<Mark> {
     let gb = build_gbuffer(form, cam);
     let m = edge_masks(&gb);
+    let lit = lit_field(&gb);
     let s = cam.scale;
     let mut e = Emit { marks: Vec::new(), tau: 0.02, seed: 0x5eed_1234, hand };
+    if let Some(color) = fill {
+        let raw = trace_outline(&gb.hit, gb.w, gb.h);
+        if raw.len() >= 8 {
+            // Simplify on the G-buffer lattice, then map to the page.
+            let simp = rdp(&raw, 0.75);
+            let (gw, gh) = (gb.w as f32, gb.h as f32);
+            let (vw, vh) = (gb.view.vx1 - gb.view.vx0, gb.view.vy1 - gb.view.vy0);
+            let mut pts: Vec<V2> = simp
+                .iter()
+                .map(|&(i, j)| {
+                    let vx = gb.view.vx0 + i / gw * vw;
+                    let vy = gb.view.vy1 - j / gh * vh;
+                    gb.view.page(vx, vy)
+                })
+                .collect();
+            if pts.len() > 2 && pts[0].sub(*pts.last().unwrap()).len() < 0.5 {
+                pts.pop();
+            }
+            // Keep the spline calm: at most ~80 knots around the silhouette.
+            let step = (pts.len() / 80).max(1);
+            let knots: Vec<V2> = pts.iter().step_by(step).copied().collect();
+            if knots.len() >= 3 {
+                let mut mark = Mark::fill(Path::closed_spline(&knots), color);
+                mark.tau = 0.012;
+                e.marks.push(mark);
+            }
+        }
+    }
     if hand.do_silhouette {
         let curves = trace(&m.sil, gb.w, gb.h, 10);
+        let (heavy, light) = split_by_light(&curves, &lit, &gb, 8.0);
+        // Shadow-side contour: a touch heavier, bolder ink.
         e.curves(
-            &curves,
+            &heavy,
+            &gb,
+            scaled(&hand.mount, s * 0.0168),
+            hand.ink,
+            Role::Contour,
+            &pen::pull(),
+            s * hand.pull_len,
+            s * 0.04,
+        );
+        // Lit-side contour: lighter, thinner line.
+        e.curves(
+            &light,
             &gb,
             scaled(&hand.mount, s * 0.0138),
             hand.ink,
@@ -1001,14 +1466,41 @@ pub fn derive(form: &Sdf3, cam: Camera, hand: &Hand) -> Vec<Mark> {
             s * hand.pull_len,
             s * 0.05,
         );
+        // Interior occlusion edges (one surface passing in front of another) are
+        // only traced when the caller asks for form creases; otherwise the
+        // silhouette stays clean and interior structure is authored explicitly.
+        if hand.do_crease {
+            let occ = trace(&m.occ, gb.w, gb.h, 10);
+            let (oh, ol) = split_by_light(&occ, &lit, &gb, 8.0);
+            e.curves(
+                &oh,
+                &gb,
+                scaled(&hand.mount, s * 0.0168),
+                hand.ink,
+                Role::Contour,
+                &pen::pull(),
+                s * hand.pull_len,
+                s * 0.04,
+            );
+            e.curves(
+                &ol,
+                &gb,
+                scaled(&hand.mount, s * 0.0138),
+                hand.ink,
+                Role::Contour,
+                &pen::pull(),
+                s * hand.pull_len,
+                s * 0.05,
+            );
+        }
     }
     if hand.do_crease {
         let curves = trace(&m.cre, gb.w, gb.h, 14);
         e.curves(
             &curves,
             &gb,
-            scaled(&hand.form, s * 0.0078),
-            hand.ink_soft,
+            scaled(&hand.form, s * 0.0072),
+            [hand.ink_soft[0], hand.ink_soft[1], hand.ink_soft[2], 0.60],
             Role::Interior,
             &pen::whisper(),
             s * hand.crease_len,
@@ -1016,16 +1508,50 @@ pub fn derive(form: &Sdf3, cam: Camera, hand: &Hand) -> Vec<Mark> {
         );
     }
     if hand.do_terminator {
-        let curves = trace(&m.term, gb.w, gb.h, 10);
-        e.curves(
-            &curves,
+        // Hatch shading: long form-following strokes in the shadow, cross-hatch
+        // only in the core. Fewer, calmer strokes read as drawing, not noise.
+        let lit_s = smooth_lit(&lit, gb.w, gb.h);
+        let sp1 = (gb.w as f32 / 30.0).clamp(5.0, 9.0);
+        let tier1 = hatch_layer(
             &gb,
-            scaled(&hand.fine, s * 0.0062),
-            [hand.ink_soft[0], hand.ink_soft[1], hand.ink_soft[2], 0.62],
+            &lit_s,
+            0.02,
+            sp1,
+            8.0,
+            (gb.w as f32 * 0.20).clamp(30.0, 70.0),
+            0.0,
+            0x1234_5678,
+        );
+        e.curves(
+            &tier1,
+            &gb,
+            scaled(&hand.fine, s * 0.0036),
+            [hand.ink_soft[0], hand.ink_soft[1], hand.ink_soft[2], 0.42],
             Role::Hatch,
             &pen::whisper(),
-            s * hand.term_len,
-            s * 0.03,
+            s * 0.24,
+            0.0,
+        );
+        let sp2 = (gb.w as f32 / 22.0).clamp(6.5, 11.0);
+        let tier2 = hatch_layer(
+            &gb,
+            &lit_s,
+            -0.40,
+            sp2,
+            6.0,
+            (gb.w as f32 * 0.14).clamp(22.0, 48.0),
+            std::f32::consts::FRAC_PI_2,
+            0x9abc_def0,
+        );
+        e.curves(
+            &tier2,
+            &gb,
+            scaled(&hand.fine, s * 0.0032),
+            [hand.ink_soft[0], hand.ink_soft[1], hand.ink_soft[2], 0.38],
+            Role::Hatch,
+            &pen::whisper(),
+            s * 0.30,
+            0.0,
         );
     }
     e.marks

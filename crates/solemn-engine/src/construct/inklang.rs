@@ -1021,6 +1021,37 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
                 .push(Mark::gesture(path, pen, pressure, color, role, tau, seed));
             Ok(Value::Nil)
         }
+        // A solid filled shape (hair mass, jacket, shadow shape, colour disc).
+        // `(patch role color tau pts...)` — points in page space (numbers, a
+        // flat list, or a list of projected vectors).
+        "patch" => {
+            need(a, 4, name)?;
+            let role = as_role(a.get(0).ok_or("`patch` missing role")?)?;
+            let color = fcol(1)?;
+            let tau = fnum(2)?;
+            let pts = points_from(&a[3..])?;
+            if pts.len() < 3 {
+                return Ok(Value::Nil);
+            }
+            let mut m = Mark::fill(Path::closed_spline(&pts), color);
+            m.role = role;
+            m.tau = tau;
+            ctx.marks.push(m);
+            Ok(Value::Nil)
+        }
+        // `(loop cx cy rx ry)` — page points around an ellipse (last == first),
+        // ready to feed to `patch` or `gesture`.
+        "loop" => {
+            need(a, 4, name)?;
+            let (cx, cy, r) = (fnum(0)?, fnum(1)?, fnum(2)?);
+            let n = (fnum(3)? as usize).clamp(3, 512);
+            let mut out = Vec::with_capacity(n + 1);
+            for k in 0..=n {
+                let t = k as f32 / n as f32 * std::f32::consts::TAU;
+                out.push(Value::Vec(V2::new(cx + r * t.cos(), cy + r * t.sin())));
+            }
+            Ok(Value::List(out))
+        }
 
         // ---- ink: strokes -----------------------------------------------------
         "stroke" => {
@@ -1305,8 +1336,18 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
                     None => 280,
                 },
             };
-            let hand = crate::construct::derive::Hand::default();
-            let marks = crate::construct::derive::derive(&form, cam, &hand);
+            let mut hand = crate::construct::derive::Hand::default();
+            if let Some(v) = a.get(8) {
+                hand.do_crease = as_num(v)? > 0.5;
+            }
+            if let Some(v) = a.get(9) {
+                hand.do_terminator = as_num(v)? > 0.5;
+            }
+            let fill = match a.get(10) {
+                Some(Value::Col(c)) => Some(*c),
+                _ => None,
+            };
+            let marks = crate::construct::derive::derive_with_fill(&form, cam, &hand, fill);
             ctx.marks.extend(marks);
             Ok(Value::Nil)
         }
@@ -1325,6 +1366,53 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             };
             let p = [fnum(1)?, fnum(2)?, fnum(3)?];
             Ok(Value::Vec(crate::construct::derive::project_point(&form, cam, p)))
+        }
+        // Surface-sampled projection: march along model-space -z from the front
+        // at (x, y) until the form is hit, then project that point. Authored
+        // line-art uses this so lids, lips and brows hug the actual relief.
+        "on" => {
+            need(a, 8, name)?;
+            let form = crate::construct::derive::parse_sdf(&a[0])?;
+            let (x, y) = (fnum(1)?, fnum(2)?);
+            let cam = crate::construct::derive::Camera {
+                yaw: fnum(3)?,
+                pitch: fnum(4)?,
+                light: 0.0,
+                scale: fnum(5)?,
+                cx: fnum(6)?,
+                cy: fnum(7)?,
+                res: 64,
+            };
+            let mut z = 0.9f32;
+            let mut z_prev = z;
+            let mut z_hit = 0.0f32;
+            let mut got = false;
+            while z > -1.2 {
+                let d = form.eval([x, y, z]);
+                if d < 0.0012 {
+                    let mut hi = z_prev;
+                    let mut lo = z;
+                    for _ in 0..14 {
+                        let mid = 0.5 * (lo + hi);
+                        if form.eval([x, y, mid]) < 0.0 {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    z_hit = 0.5 * (lo + hi);
+                    got = true;
+                    break;
+                }
+                z_prev = z;
+                z -= d.max(0.004);
+            }
+            let zf = if got { z_hit } else { 0.0 };
+            Ok(Value::Vec(crate::construct::derive::project_point(
+                &form,
+                cam,
+                [x, y, zf],
+            )))
         }
 
         _ => Err(format!("unknown operator `{name}`")),
