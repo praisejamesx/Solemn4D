@@ -1319,6 +1319,31 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             Ok(Value::Nil)
         }
 
+        // ---- lens: smooth deformation with Jacobian over the marks so far ----
+        // (lens cx cy rx ry sx sy [reach]) — inside the ellipse (cx cy rx ry)
+        // the page is scaled by (1+sx, 1+sy) about the centre; the effect
+        // eases to identity in a smoothstep ring out to `reach` × radius.
+        // Applied to every mark emitted before it, so derived silhouettes,
+        // fills and authored line-art stay registered and line weight follows
+        // sqrt(|det J|). A zero scale is a no-op (marks stay byte-identical).
+        "lens" => {
+            need(a, 6, name)?;
+            let reach = match a.get(6) {
+                Some(v) => as_num(v)?,
+                None => 1.6,
+            };
+            let lens = crate::construct::lens::Lens::new(
+                crate::construct::V2::new(fnum(0)?, fnum(1)?),
+                fnum(2)?,
+                fnum(3)?,
+                fnum(4)?,
+                fnum(5)?,
+                reach,
+            );
+            lens.apply_all(&mut ctx.marks);
+            Ok(Value::Nil)
+        }
+
         // ---- form: SDF program → camera → selected curves → gestures ---------
         // (derive form yaw pitch light scale cx cy [res])
         "derive" => {
@@ -1499,5 +1524,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ink_lens_builtin_scales_marks_about_its_centre() {
+        let src = "; @param k 0.0 -0.2 0.2\n(patch flat #c8402f 0.1 (loop 100 100 30 30))\n(lens 100 100 60 60 k 0.0 1.6)\n";
+        let base = run_ink_with(src, 200.0, 200.0, &[]).expect("evaluates");
+        assert_eq!(base.marks.len(), 1);
+        // k = 0 is a no-op: byte-identical to the same program without the lens.
+        let plain = run_ink_with(
+            "(patch flat #c8402f 0.1 (loop 100 100 30 30))",
+            200.0,
+            200.0,
+            &[],
+        )
+        .expect("evaluates");
+        assert_eq!(
+            serde_json::to_string(&base.marks).unwrap(),
+            serde_json::to_string(&plain.marks).unwrap()
+        );
+        // Slider k = 0.2 widens the patch 20 % about the lens centre.
+        let wide =
+            run_ink_with(src, 200.0, 200.0, &[("k".to_string(), 0.2)]).expect("evaluates");
+        let max_x = |ms: &[crate::construct::Mark]| -> f32 {
+            ms.iter()
+                .flat_map(|m| m.path.segments.iter())
+                .map(|s| match s {
+                    crate::construct::Segment::Line { from, to } => from.x.max(to.x),
+                    crate::construct::Segment::Cubic { p0, p1, p2, p3 } => {
+                        p0.x.max(p1.x).max(p2.x).max(p3.x)
+                    }
+                })
+                .fold(f32::MIN, f32::max)
+        };
+        let b = max_x(&base.marks) - 100.0;
+        let w = max_x(&wide.marks) - 100.0;
+        assert!(b > 29.0, "the patch reaches past the loop radius: {b}");
+        assert!(
+            (w / b - 1.2).abs() < 0.01,
+            "lens k=0.2 should widen the patch by 20 %, got {} %",
+            (w / b - 1.0) * 100.0
+        );
+        // Missing / malformed arguments are ordinary Ink errors.
+        assert!(run_ink_with("(lens 100 100 60)", 200.0, 200.0, &[]).is_err());
+        assert!(run_ink_with("(lens 1 2 3 4 5 6)", 200.0, 200.0, &[]).is_ok());
     }
 }

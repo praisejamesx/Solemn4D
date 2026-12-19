@@ -23,6 +23,8 @@
 ; @param brow    1.00   0.60  1.40
 ; @param eye     1.00   0.70  1.30
 ; @param socket  0.055  0.02  0.10
+; @param widen   0.00  -0.08  0.08
+; @param lengthen 0.00  -0.08  0.08
 
 (vgrad 0.00 #f8f4ec  0.55 #f4efe5  1.00 #eee8dc)
 
@@ -293,3 +295,14 @@
 (def scar-a (F 0.212 -0.115))
 (gesture scarpen accent scar 0.94 q-flick (- (vx scar-a) (* size 0.028)) (- (vy scar-a) (* size 0.018)) (+ (vx scar-a) (* size 0.004)) (+ (vy scar-a) (* size 0.026)))
 (gesture scarpen accent scar 0.945 q-flick (- (vx scar-a) (* size 0.010)) (- (vy scar-a) (* size 0.028)) (+ (vx scar-a) (* size 0.022)) (+ (vy scar-a) (* size 0.016)))
+
+; ============================================================================
+;  LENS (proportion): one smooth map with Jacobian over every mark above
+; ============================================================================
+; (lens cx cy rx ry sx sy reach): inside the ellipse the page is scaled about
+; the centre by (1+sx, 1+sy); a C1 smoothstep ring eases back to identity at
+; reach x radius. It runs last, so the derived silhouette, paper fill, hair,
+; jacket and authored line-art all pass through the same map and stay
+; registered; stroke widths follow sqrt(|det J|). widen = lengthen = 0 is the
+; exact identity (no-op).
+(lens 595 600 250 320 widen lengthen 1.8)
