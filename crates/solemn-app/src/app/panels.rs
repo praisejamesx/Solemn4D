@@ -395,7 +395,10 @@ pub fn top_bar(app: &mut SolemnApp, ctx: &egui::Context) {
                             Color32::from_rgb(255, 255, 255),
                         );
                         if resp.on_hover_text("Form → Project → Select → Hand  //  Live derivation pipeline").clicked() {
-                            app.kernel_redraw_image();
+                            app.tool = Tool::FormEdit;
+                            app.right_tab = RightTab::Form;
+                            app.show_inspector = true;
+                            app.status = "FORM // DERIVE".to_string();
                         }
                     }
                     if icon_button(ui, Icon::Settings, 24.0, false, "System").clicked() {
@@ -753,6 +756,7 @@ pub fn right_panel(app: &mut SolemnApp, ctx: &egui::Context) {
                 (RightTab::Text, Icon::Text, "TYPE", "Lettering"),
                 (RightTab::Ai, Icon::Spark, "AGENT", "AI / MCP"),
                 (RightTab::Terminal, Icon::Terminal, "TERM", "Terminal / agent CLI"),
+                (RightTab::Form, Icon::Nodes, "FORM", "Form derivation"),
             ];
             let tab_w = (rect.width() - 4.0) / tabs.len() as f32;
             ui.horizontal(|ui| {
@@ -817,6 +821,7 @@ pub fn right_panel(app: &mut SolemnApp, ctx: &egui::Context) {
                         RightTab::Text => app.text_inspector(ui),
                         RightTab::Ai => app.ai_inspector(ui),
                         RightTab::Terminal => {}
+                        RightTab::Form => app.form_inspector(ui),
                     });
             }
         });

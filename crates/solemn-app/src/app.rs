@@ -1,6 +1,7 @@
 //! Solemn4D application shell.
 
 mod canvas;
+pub mod form_derivation;
 mod panels;
 mod terminal;
 
@@ -20,6 +21,7 @@ use solemn_engine::stroke::{Point, BrushType};
 use solemn_engine::stroke::Stroke as EngineStroke;
 use solemn_engine::kernel;
 use solemn_engine::kernel::document::MarkId;
+use solemn_engine::construct::fieldlang::Backdrop;
 
 use crate::icons::{self, Icon};
 use crate::theme;
@@ -45,10 +47,12 @@ pub enum Tool {
     EffectLines,
     Eyebrow,
     Mask,
+    FormEdit,
+    FormDerive,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 17] = [
+    pub const ALL: [Tool; 19] = [
         Tool::Select,
         Tool::Hand,
         Tool::Move,
@@ -66,6 +70,8 @@ impl Tool {
         Tool::EffectLines,
         Tool::Eyebrow,
         Tool::Mask,
+        Tool::FormEdit,
+        Tool::FormDerive,
     ];
 
     pub fn label(self) -> &'static str {
@@ -87,6 +93,8 @@ impl Tool {
             Tool::EffectLines => "FX Lines",
             Tool::Eyebrow => "Eyebrow",
             Tool::Mask => "Mask",
+            Tool::FormEdit => "Form Edit",
+            Tool::FormDerive => "Derive",
         }
     }
 
@@ -109,6 +117,8 @@ impl Tool {
             Tool::EffectLines => "F",
             Tool::Eyebrow => "Y",
             Tool::Mask => "K",
+            Tool::FormEdit => "X",
+            Tool::FormDerive => "D",
         }
     }
 
@@ -132,6 +142,8 @@ impl Tool {
             Tool::EffectLines => Icon::Burst,
             Tool::Eyebrow => Icon::Pen,
             Tool::Mask => Icon::Mask,
+            Tool::FormEdit => Icon::Cursor,
+            Tool::FormDerive => Icon::Spark,
         }
     }
 }
@@ -145,6 +157,7 @@ pub enum RightTab {
     Text,
     Ai,
     Terminal,
+    Form,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -268,6 +281,8 @@ pub struct SolemnApp {
     /// Ink Studio: the editable Ink→Mark plate mode.
     pub ink: crate::ink_studio::InkStudio,
     pub ink_mode: bool,
+    /// Form Derivation: the live Form → Project → Select → Hand pipeline.
+    pub form: crate::app::form_derivation::FormDerivation,
 }
 
 /// A stroke being drawn live by an MCP agent.
@@ -421,6 +436,7 @@ impl SolemnApp {
               autorun_redraw_done: false,
               ink: crate::ink_studio::InkStudio::new(),
               ink_mode: false,
+              form: crate::app::form_derivation::FormDerivation::new(),
         };
         app.kernel_refresh_images();
         app.status = "READY // BLANK CANVAS".to_string();
@@ -618,6 +634,10 @@ impl SolemnApp {
             (p.x - origin.x) / self.zoom,
             (p.y - origin.y) / self.zoom,
         )
+    }
+
+    pub fn screen_to_form_page(&self, p: Pos2) -> solemn_engine::construct::V2 {
+        self.form.screen_to_form_page(self.page_rect(), p)
     }
 
     pub fn page_rect(&self) -> Rect {
@@ -1055,6 +1075,172 @@ impl SolemnApp {
         self.status = format!("REPLAY // {shape_count} SHAPES // {strokes} STROKES");
         self.push_log(format!("replay: {shape_count} shapes, {strokes} strokes"));
     }
+    pub fn form_inspector(&mut self, ui: &mut egui::Ui) {
+        use panels::{mini_button, section_header};
+
+        section_header(ui, icons::Icon::Nodes, "FORM DERIVATION");
+        ui.add_space(2.0);
+
+        // Live pipeline status.
+        ui.horizontal_wrapped(|ui| {
+            let tag = if self.form.error.is_some() { "ERROR" } else { "LIVE" };
+            ui.label(micro_text(tag));
+            ui.label(micro_text(&format!("· {}", self.form.status)));
+        });
+        if let Some(err) = &self.form.error {
+            ui.colored_label(theme::PRIMARY_RED, err);
+        }
+        ui.label(micro_text(&format!("SRC  {}", self.form.name)));
+        ui.add_space(4.0);
+
+        // ── form parameters (live re-derive) ──
+        ui.label(micro_text("FORM PARAMETERS"));
+        let mut changed = false;
+        for (p, v) in self.form.params.iter_mut() {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [80.0, 16.0],
+                    egui::Label::new(micro_text(&p.name.to_uppercase())),
+                );
+                let resp = ui.add(
+                    egui::Slider::new(v, p.min..=p.max)
+                        .show_value(true)
+                        .fixed_decimals(2),
+                );
+                if resp.changed() {
+                    changed = true;
+                }
+            });
+        }
+        if changed {
+            self.form.params_dirty = true;
+        }
+        if self.form.params_dirty && !ui.input(|i| i.pointer.any_down()) {
+            self.form.params_dirty = false;
+            self.form.eval();
+        }
+
+        ui.add_space(6.0);
+
+        // ── unfold / playback ──
+        ui.label(micro_text("UNFOLD"));
+        ui.horizontal(|ui| {
+            if mini_button(ui, "REPLAY", false).clicked() {
+                self.form.restart_anim();
+            }
+            let auto_on = self.form.anim;
+            if mini_button(ui, if auto_on { "AUTO ON" } else { "AUTO OFF" }, auto_on).clicked() {
+                self.form.anim = !self.form.anim;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized([80.0, 16.0], egui::Label::new(micro_text("SPEED")));
+            ui.add(
+                egui::Slider::new(&mut self.form.anim_speed, 15.0..=220.0)
+                    .show_value(true)
+                    .fixed_decimals(0),
+            );
+        });
+
+        ui.add_space(6.0);
+
+        // ── authoring tools ──
+        ui.label(micro_text("EDIT MARKS"));
+        ui.horizontal_wrapped(|ui| {
+            let erase_active =
+                self.tool == Tool::FormEdit && matches!(self.form.drag, form_derivation::FormDrag::Erase);
+            if mini_button(ui, "SELECT / DRAG", self.tool == Tool::FormEdit && !erase_active)
+                .clicked()
+            {
+                self.tool = Tool::FormEdit;
+                self.form.drag = form_derivation::FormDrag::None;
+            }
+            if mini_button(ui, "ERASE", erase_active).clicked() {
+                self.tool = Tool::FormEdit;
+                self.form.drag = form_derivation::FormDrag::Erase;
+            }
+            if mini_button(ui, "UNDO", false).clicked() {
+                self.form.undo();
+            }
+            if mini_button(ui, "REDO", false).clicked() {
+                self.form.redo();
+            }
+        });
+        if let Some(i) = self.form.sel {
+            if let Some(m) = self.form.marks.get(i) {
+                let info = format!(
+                    "SEL {:03} · {} · {}",
+                    i,
+                    format!("{:?}", m.role).to_uppercase(),
+                    if m.fill { "FILL" } else { "STROKE" }
+                );
+                ui.label(micro_text(&info));
+            }
+        } else {
+            ui.label(micro_text("NO SELECTION"));
+        }
+
+        ui.add_space(6.0);
+
+        // ── layers ──
+        ui.label(micro_text("LAYERS  ·  BOTTOM -> TOP"));
+        let names = ["FLAT", "CONSTRUCTION", "HATCH", "INTERIOR", "CONTOUR", "ACCENT"];
+        let mut mutated = false;
+        let mut toggle: Option<usize> = None;
+        let mut swap: Option<(usize, usize)> = None;
+        let mut op_changed = false;
+        for k in (0..6).rev() {
+            let l = self.form.order[k];
+            ui.horizontal(|ui| {
+                let eye = if self.form.vis[l] { Icon::Eye } else { Icon::EyeOff };
+                if panels::icon_button(ui, eye, 18.0, false, "Toggle layer visibility").clicked() {
+                    toggle = Some(l);
+                }
+                ui.add_sized([64.0, 16.0], egui::Label::new(micro_text(names[l])));
+                let resp = ui.add(
+                    egui::Slider::new(&mut self.form.op[l], 0.0..=1.0)
+                        .show_value(true)
+                        .fixed_decimals(1),
+                );
+                if resp.changed() {
+                    op_changed = true;
+                }
+                if k < 5 && mini_button(ui, "UP", false).clicked() {
+                    swap = Some((k, k + 1));
+                }
+                if k > 0 && mini_button(ui, "DN", false).clicked() {
+                    swap = Some((k, k - 1));
+                }
+            });
+        }
+        if let Some(l) = toggle {
+            self.form.push_undo();
+            self.form.vis[l] = !self.form.vis[l];
+            mutated = true;
+        }
+        if let Some((a, b)) = swap {
+            self.form.push_undo();
+            self.form.order.swap(a, b);
+            mutated = true;
+        }
+        if op_changed {
+            mutated = true;
+        }
+        if mutated {
+            self.form.invalidate_all();
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if mini_button(ui, "RELOAD INK", false).clicked() {
+                if let Some(path) = self.form.path.clone() {
+                    if let Ok(src) = std::fs::read_to_string(&path) {
+                        self.form.load("FORM: HEAD", &src, Some(path));
+                    }
+                }
+            }
+        });
+    }
+
     pub fn layer_inspector(&mut self, ui: &mut egui::Ui) {
         use panels::{icon_button, list_row, mini_button, section_header};
 
@@ -2847,6 +3033,9 @@ impl SolemnApp {
 
 impl eframe::App for SolemnApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Form Derivation: hot reload & param changes
+        self.form.maybe_hot_reload();
+
         // Ink Studio takes the whole window while active.
         if self.ink_mode {
             if self.ink.ui(ctx) {

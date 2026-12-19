@@ -3,10 +3,13 @@
 use super::*;
 
 use eframe::egui::{
-    Align2, Color32, CursorIcon, FontFamily, FontId, Pos2, Rect, Rounding, Stroke,
+    Align2, Color32, CursorIcon, FontFamily, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2,
 };
+use image::RgbaImage;
 use solemn_engine::comic::{BubbleShape, EffectLines, PAPER, ShapeKind, Screentone, PerspectiveRuler};
+use solemn_engine::construct::{Mark, Path, Role, Segment, V2};
 use solemn_engine::stroke::{Point, Stroke as InkStroke};
+use crate::app::form_derivation::{path_info, build_path, FormDrag};
 use crate::ui;
 impl SolemnApp {
     pub fn canvas(&mut self, ctx: &egui::Context) {
@@ -138,6 +141,11 @@ impl SolemnApp {
                     let uv = egui::Rect::from_x_y_ranges(0.0..=1.0, 0.0..=1.0);
                     painter.image(handle.id(), screen_rect, uv, Color32::WHITE);
                 }
+                }
+
+                // Form derivation: render derived marks on the page.
+                if !self.form.marks.is_empty() {
+                    self.draw_form(&painter, rect, ctx);
                 }
 
                 // Guides.
@@ -870,6 +878,33 @@ impl SolemnApp {
                         self.bezier_p2 = page;
                         self.drag = DragState::Shape;
                     }
+                    Tool::FormEdit => {
+                        if let Some(screen) = pointer_screen {
+                            let form_page = self.screen_to_form_page(screen);
+                            let tol = 8.0 / self.form.page_scale(self.page_rect()).max(0.01);
+                            if matches!(self.form.drag, FormDrag::Erase) {
+                                if let Some(idx) = self.form.hit(form_page, tol) {
+                                    self.form.push_undo();
+                                    self.form.erase_index(idx);
+                                    self.form.invalidate_all();
+                                }
+                            } else if ui.input(|i| i.pointer.primary_down()) {
+                                self.form.push_undo();
+                                if let Some((mark_idx, knot_idx)) = self.form.knot_near(form_page, tol) {
+                                    self.form.drag = FormDrag::Knot { mark: mark_idx, knot: knot_idx };
+                                } else if let Some(idx) = self.form.hit(form_page, tol) {
+                                    if self.form.sel != Some(idx) {
+                                        self.form.sel = Some(idx);
+                                    } else {
+                                        self.form.drag = FormDrag::Mark { mark: idx, start: form_page };
+                                    }
+                                } else {
+                                    self.form.sel = None;
+                                    self.form.drag = FormDrag::Pan;
+                                }
+                            }
+                        }
+                    }
                     Tool::Select | Tool::Move => {
                         if let Some(screen) = pointer_screen {
                             if let Some(corner) = self.handle_at(screen) {
@@ -1025,6 +1060,51 @@ impl SolemnApp {
                     }
                     DragState::None => {}
                 }
+
+                // FormDrag handling (form-page coordinates)
+                let form_pt = pointer_screen.map(|p| self.screen_to_form_page(p));
+                let form_tol = 8.0 / self.form.page_scale(self.page_rect()).max(0.01);
+                match &mut self.form.drag {
+                    FormDrag::Pan => {
+                        self.pan += ui.input(|i| i.pointer.delta());
+                    }
+                    FormDrag::Mark { mark, start } => {
+                        if let Some(page) = form_pt {
+                            let d = V2::new(page.x - start.x, page.y - start.y);
+                            if let Some(m) = self.form.marks.get_mut(*mark) {
+                                let (kind, mut knots) = path_info(&m.path);
+                                for kn in &mut knots {
+                                    *kn = kn.add(d);
+                                }
+                                m.path = build_path(kind, &knots);
+                            }
+                        }
+                    }
+                    FormDrag::Knot { mark, knot } => {
+                        if let Some(page) = form_pt {
+                            if let Some(m) = self.form.marks.get_mut(*mark) {
+                                let (kind, mut knots) = path_info(&m.path);
+                                if *knot < knots.len() {
+                                    knots[*knot] = page;
+                                    m.path = build_path(kind, &knots);
+                                }
+                            }
+                        }
+                    }
+                    FormDrag::Erase => {
+                        if let Some(page) = form_pt {
+                            for _ in 0..6 {
+                                if let Some(idx) = self.form.hit(page, form_tol) {
+                                    self.form.erase_index(idx);
+                                    self.form.invalidate_all();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    FormDrag::None => {}
+                }
             }
         }
 
@@ -1078,6 +1158,13 @@ impl SolemnApp {
                 _ => {}
             }
             self.drag = DragState::None;
+
+            // Reset form drag (erase is a sticky tool mode; keep it)
+            if matches!(self.form.drag, FormDrag::Erase) {
+                self.form.invalidate_all();
+            } else {
+                self.form.drag = FormDrag::None;
+            }
         }
 
         if response.clicked() {
@@ -1676,5 +1763,192 @@ fn render_sfx(
         sfx.rotation,
         true,
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Form Derivation: render & edit derived marks on the canvas
+// ─────────────────────────────────────────────────────────────────────────────
+
+const FORM_W: f32 = 1190.0;
+const FORM_H: f32 = 1400.0;
+
+fn layer_of(r: Role) -> usize {
+    match r {
+        Role::Flat => 0,
+        Role::Construction => 1,
+        Role::Hatch => 2,
+        Role::Interior => 3,
+        Role::Contour => 4,
+        Role::Accent => 5,
+    }
+}
+
+impl SolemnApp {
+    /// Render the form derivation raster (engine paper + pen) onto the canvas.
+    fn draw_form(&mut self, painter: &egui::Painter, _rect: Rect, ctx: &egui::Context) {
+        if self.form.marks.is_empty() {
+            return;
+        }
+        let page_rect = self.page_rect();
+        let scale_x = page_rect.width() / FORM_W;
+        let scale_y = page_rect.height() / FORM_H;
+        let scale = scale_x.min(scale_y);
+        let offset_x = page_rect.min.x + (page_rect.width() - FORM_W * scale) * 0.5;
+        let offset_y = page_rect.min.y + (page_rect.height() - FORM_H * scale) * 0.5;
+        let dst = Rect::from_min_size(
+            egui::pos2(offset_x, offset_y),
+            egui::vec2(FORM_W * scale, FORM_H * scale),
+        );
+        if let Some(tex) = self.form.texture(ctx) {
+            let uv = egui::Rect::from_x_y_ranges(0.0..=1.0, 0.0..=1.0);
+            painter.image(tex.id(), dst, uv, Color32::WHITE);
+        }
+        if let Some(i) = self.form.sel {
+            if let Some(m) = self.form.marks.get(i).cloned() {
+                self.draw_selection_outline(painter, &m, offset_x, offset_y, scale);
+            }
+        }
+    }
+
+    /// Draw a single mark at the given transform.
+    fn draw_mark(&self, painter: &egui::Painter, m: &Mark, ox: f32, oy: f32, scale: f32, op: f32) {
+        if m.fill {
+            self.draw_fill(painter, m, ox, oy, scale, op);
+        } else if let Some(g) = &m.gesture {
+            self.draw_gesture(painter, m, g, ox, oy, scale, op);
+        } else {
+            self.draw_stroke(painter, m, ox, oy, scale, op);
+        }
+    }
+
+    fn draw_fill(&self, painter: &egui::Painter, m: &Mark, ox: f32, oy: f32, scale: f32, op: f32) {
+        let mut pts = Vec::new();
+        for seg in &m.path.segments {
+            match seg {
+                Segment::Line { from, .. } => {
+                    pts.push(egui::pos2(ox + from.x * scale, oy + from.y * scale));
+                }
+                Segment::Cubic { p0, p1, p2, p3 } => {
+                    if pts.is_empty() {
+                        pts.push(egui::pos2(ox + p0.x * scale, oy + p0.y * scale));
+                    }
+                    // Subdivide cubic
+                    for k in 1..=8 {
+                        let t = k as f32 / 8.0;
+                        let u = 1.0 - t;
+                        let u2 = u * u;
+                        let u3 = u2 * u;
+                        let t2 = t * t;
+                        let t3 = t2 * t;
+                        let x = p0.x * u3 + 3.0 * p1.x * u2 * t + 3.0 * p2.x * u * t2 + p3.x * t3;
+                        let y = p0.y * u3 + 3.0 * p1.y * u2 * t + 3.0 * p2.y * u * t2 + p3.y * t3;
+                        pts.push(egui::pos2(ox + x * scale, oy + y * scale));
+                    }
+                }
+            }
+        }
+        if pts.len() >= 3 {
+            let mut color = m.color;
+            color[3] *= op;
+            let c = Color32::from_rgba_premultiplied(
+                (color[0] * 255.0) as u8,
+                (color[1] * 255.0) as u8,
+                (color[2] * 255.0) as u8,
+                (color[3] * 255.0) as u8,
+            );
+            painter.add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
+        }
+    }
+
+    fn draw_stroke(&self, painter: &egui::Painter, m: &Mark, ox: f32, oy: f32, scale: f32, op: f32) {
+        let mut pts = Vec::new();
+        for seg in &m.path.segments {
+            match seg {
+                Segment::Line { from, to } => {
+                    if pts.is_empty() {
+                        pts.push(egui::pos2(ox + from.x * scale, oy + from.y * scale));
+                    }
+                    pts.push(egui::pos2(ox + to.x * scale, oy + to.y * scale));
+                }
+                Segment::Cubic { p0, p1, p2, p3 } => {
+                    if pts.is_empty() {
+                        pts.push(egui::pos2(ox + p0.x * scale, oy + p0.y * scale));
+                    }
+                    for k in 1..=8 {
+                        let t = k as f32 / 8.0;
+                        let u = 1.0 - t;
+                        let u2 = u * u;
+                        let u3 = u2 * u;
+                        let t2 = t * t;
+                        let t3 = t2 * t;
+                        let x = p0.x * u3 + 3.0 * p1.x * u2 * t + 3.0 * p2.x * u * t2 + p3.x * t3;
+                        let y = p0.y * u3 + 3.0 * p1.y * u2 * t + 3.0 * p2.y * u * t2 + p3.y * t3;
+                        pts.push(egui::pos2(ox + x * scale, oy + y * scale));
+                    }
+                }
+            }
+        }
+        if pts.len() >= 2 {
+            let mut color = m.color;
+            color[3] *= op;
+            let width = m.width.default * scale;
+            let c = Color32::from_rgba_premultiplied(
+                (color[0] * 255.0) as u8,
+                (color[1] * 255.0) as u8,
+                (color[2] * 255.0) as u8,
+                (color[3] * 255.0) as u8,
+            );
+            painter.add(egui::Shape::line(pts, Stroke::new(width, c)));
+        }
+    }
+
+    fn draw_gesture(&self, painter: &egui::Painter, m: &Mark, g: &solemn_engine::construct::pen::Gesture, ox: f32, oy: f32, scale: f32, op: f32) {
+        // Simplified: just stroke the path with the pen's base width
+        self.draw_stroke(painter, m, ox, oy, scale, op);
+    }
+
+    /// Draw selection outline (thin red ghost) and knot handles for selected mark.
+    fn draw_selection_outline(&self, painter: &egui::Painter, m: &Mark, ox: f32, oy: f32, scale: f32) {
+        // Collect knots from path
+        let mut knots = Vec::new();
+        for seg in &m.path.segments {
+            match seg {
+                Segment::Line { from, to } => {
+                    if knots.is_empty() { knots.push(*from); }
+                    knots.push(*to);
+                }
+                Segment::Cubic { p0, p3, .. } => {
+                    if knots.is_empty() { knots.push(*p0); }
+                    knots.push(*p3);
+                }
+            }
+        }
+        // Close loop if needed
+        if knots.len() >= 3 && knots.first().unwrap().sub(*knots.last().unwrap()).len() < 0.75 {
+            knots.pop();
+        }
+
+        // Selection outline
+        let mut outline = Vec::new();
+        for kn in &knots {
+            outline.push(egui::pos2(ox + kn.x * scale, oy + kn.y * scale));
+        }
+        if outline.len() >= 2 {
+            painter.add(egui::Shape::line(outline, Stroke::new(1.5, Color32::from_rgb(224, 36, 36))));
+        }
+
+        // Knot handles
+        for kn in knots {
+            let sp = egui::pos2(ox + kn.x * scale, oy + kn.y * scale);
+            let r = 5.0;
+            let dia = vec![
+                egui::pos2(sp.x, sp.y - r),
+                egui::pos2(sp.x + r, sp.y),
+                egui::pos2(sp.x, sp.y + r),
+                egui::pos2(sp.x - r, sp.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(dia, Color32::WHITE, Stroke::new(2.0, Color32::from_rgb(224, 36, 36))));
+        }
+    }
 }
 

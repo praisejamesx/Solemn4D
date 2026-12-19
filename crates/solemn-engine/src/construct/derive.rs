@@ -553,7 +553,7 @@ fn edge_masks(gb: &GBuffer) -> Masks {
                     sil[k] = true;
                     continue;
                 }
-                if dot3(gb.nrm[k], gb.nrm[nb]) < 0.965 {
+                if dot3(gb.nrm[k], gb.nrm[nb]) < 0.90 {
                     cre[k] = true;
                 }
                 if lit_a != (dot3(gb.nrm[nb], gb.light) > 0.0) {
@@ -1003,7 +1003,7 @@ pub fn derive(form: &Sdf3, cam: Camera, hand: &Hand) -> Vec<Mark> {
         );
     }
     if hand.do_crease {
-        let curves = trace(&m.cre, gb.w, gb.h, 8);
+        let curves = trace(&m.cre, gb.w, gb.h, 14);
         e.curves(
             &curves,
             &gb,
@@ -1020,8 +1020,8 @@ pub fn derive(form: &Sdf3, cam: Camera, hand: &Hand) -> Vec<Mark> {
         e.curves(
             &curves,
             &gb,
-            scaled(&hand.fine, s * 0.0052),
-            [hand.ink_soft[0], hand.ink_soft[1], hand.ink_soft[2], 0.48],
+            scaled(&hand.fine, s * 0.0062),
+            [hand.ink_soft[0], hand.ink_soft[1], hand.ink_soft[2], 0.62],
             Role::Hatch,
             &pen::whisper(),
             s * hand.term_len,

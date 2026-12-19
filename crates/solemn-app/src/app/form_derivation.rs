@@ -1,0 +1,654 @@
+//! Form Derivation: the live Form → Project → Select → Hand pipeline.
+//!
+//! Evaluates an Ink form program into editable `Mark`s, supports live
+//! `@param` sliders, hot reload, and object-level editing (select, drag
+//! marks/knots, erase, undo).
+
+use eframe::egui::{Pos2, Rect};
+use image::RgbaImage;
+use serde::{Deserialize, Serialize};
+use solemn_engine::construct::fieldlang::Backdrop;
+use solemn_engine::construct::inklang::{parse_params, run_ink_with, InkParam};
+use solemn_engine::construct::raster::rasterize_mark_into;
+use solemn_engine::construct::{Mark, Path, Role, Segment, V2};
+
+pub const FORM_W: f32 = 1190.0;
+pub const FORM_H: f32 = 1400.0;
+
+/// How a mark's path should be rebuilt from its knots after editing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    ClosedLine,
+    OpenLine,
+    ClosedSpline,
+    OpenSpline,
+}
+
+/// Active pointer interaction in Form Edit mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FormDrag {
+    #[default]
+    None,
+    Pan,
+    Mark { mark: usize, start: V2 },
+    Knot { mark: usize, knot: usize },
+    Erase,
+}
+
+/// Undo/redo snapshot of the derived mark set.
+#[derive(Clone, Serialize, Deserialize)]
+struct FormSnapshot {
+    marks: Vec<Mark>,
+    sel: Option<usize>,
+    vis: [bool; 6],
+    op: [f32; 6],
+    order: [usize; 6],
+}
+
+/// Layer index: Flat=0, Construction=1, Hatch=2, Interior=3, Contour=4, Accent=5
+fn layer_of(r: Role) -> usize {
+    match r {
+        Role::Flat => 0,
+        Role::Construction => 1,
+        Role::Hatch => 2,
+        Role::Interior => 3,
+        Role::Contour => 4,
+        Role::Accent => 5,
+    }
+}
+
+/// Read editable knots (segment endpoints) and the path kind back out of a path.
+pub fn path_info(path: &Path) -> (PathKind, Vec<V2>) {
+    let all_lines = path.segments.iter().all(|s| matches!(s, Segment::Line { .. }));
+    let mut pts: Vec<V2> = Vec::new();
+    for s in &path.segments {
+        match s {
+            Segment::Line { from, to } => {
+                if pts.is_empty() {
+                    pts.push(*from);
+                }
+                pts.push(*to);
+            }
+            Segment::Cubic { p0, p3, .. } => {
+                if pts.is_empty() {
+                    pts.push(*p0);
+                }
+                pts.push(*p3);
+            }
+        }
+    }
+    let closed = pts.len() >= 3
+        && pts.first().unwrap().sub(*pts.last().unwrap()).len() < 0.75;
+    if closed {
+        pts.pop();
+    }
+    let kind = match (all_lines, closed) {
+        (true, true) => PathKind::ClosedLine,
+        (true, false) => PathKind::OpenLine,
+        (false, true) => PathKind::ClosedSpline,
+        (false, false) => PathKind::OpenSpline,
+    };
+    (kind, pts)
+}
+
+/// Rebuild a mark's path from edited knots, preserving its kind.
+pub fn build_path(kind: PathKind, knots: &[V2]) -> Path {
+    match kind {
+        PathKind::OpenLine => {
+            let mut p = Path::new();
+            for w in knots.windows(2) {
+                p.push(Segment::Line { from: w[0], to: w[1] });
+            }
+            p
+        }
+        PathKind::ClosedLine => Path::polygon(knots),
+        PathKind::OpenSpline => Path::open_spline(knots),
+        PathKind::ClosedSpline => Path::closed_spline(knots),
+    }
+}
+
+fn point_in_poly(p: V2, poly: &[V2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[j];
+        if ((a.y > p.y) != (b.y > p.y))
+            && (p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn dist_seg(p: V2, a: V2, b: V2) -> f32 {
+    let ab = b.sub(a);
+    let denom = ab.x * ab.x + ab.y * ab.y;
+    let t = if denom < 1e-9 {
+        0.0
+    } else {
+        ((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / denom
+    }
+    .clamp(0.0, 1.0);
+    let dx = p.x - (a.x + ab.x * t);
+    let dy = p.y - (a.y + ab.y * t);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn flatten_path(path: &Path) -> Vec<V2> {
+    let mut out = Vec::new();
+    for s in &path.segments {
+        match s {
+            Segment::Line { from, .. } => out.push(*from),
+            Segment::Cubic { .. } => {
+                for k in 0..8 {
+                    out.push(s.eval(k as f32 / 8.0));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn hit_mark(m: &Mark, p: V2, tol: f32) -> bool {
+    if m.fill {
+        let poly = flatten_path(&m.path);
+        return point_in_poly(p, &poly);
+    }
+    let w = m.gesture.as_ref().map(|g| g.pen.width).unwrap_or(m.width.default);
+    let t = tol.max(w * 0.55);
+    let samples = m.path.sample_uniform(64);
+    samples
+        .windows(2)
+        .any(|w2| dist_seg(p, w2[0].0, w2[1].0) <= t)
+}
+
+fn with_op(m: &Mark, op: f32) -> Mark {
+    if (op - 1.0).abs() < 1e-4 {
+        return m.clone();
+    }
+    let mut mm = m.clone();
+    for k in 0..4 {
+        mm.color[k] *= op;
+    }
+    mm
+}
+
+const IW: u32 = FORM_W as u32;
+const IH: u32 = FORM_H as u32;
+
+/// The live Form → Project → Select → Hand derivation state.
+pub struct FormDerivation {
+    // Source
+    pub name: String,
+    pub src: String,
+    pub path: Option<String>,
+    // Derived output
+    pub marks: Vec<Mark>,
+    pub backdrop: Backdrop,
+    // Form @params with live slider values
+    pub params: Vec<(InkParam, f32)>,
+    pub params_dirty: bool,
+    // Editing state
+    pub sel: Option<usize>,
+    pub vis: [bool; 6],
+    pub op: [f32; 6],
+    pub order: [usize; 6],
+    pub drag: FormDrag,
+    // History
+    undo: Vec<FormSnapshot>,
+    redo: Vec<FormSnapshot>,
+    // Raster cache + GPU texture
+    base: RgbaImage,
+    img: RgbaImage,
+    base_ok: bool,
+    img_ok: bool,
+    tex: Option<egui::TextureHandle>,
+    tex_ok: bool,
+    // Unfold animation (marks appear in tau order)
+    pub anim: bool,
+    pub anim_speed: f32,
+    anim_active: bool,
+    anim_cursor: usize,
+    anim_order: Vec<usize>,
+    anim_clock: f32,
+    // Status
+    pub status: String,
+    pub error: Option<String>,
+    pub eval_ms: f32,
+    pub live_reload: bool,
+    mtime: Option<std::time::SystemTime>,
+}
+
+impl FormDerivation {
+    pub fn new() -> Self {
+        let mut s = Self {
+            name: String::new(),
+            src: String::new(),
+            path: None,
+            marks: Vec::new(),
+            backdrop: Backdrop::default(),
+            params: Vec::new(),
+            params_dirty: false,
+            sel: None,
+            vis: [true; 6],
+            op: [1.0; 6],
+            order: [0, 1, 2, 3, 4, 5],
+            drag: FormDrag::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            base: RgbaImage::new(IW, IH),
+            img: RgbaImage::new(IW, IH),
+            base_ok: false,
+            img_ok: false,
+            tex: None,
+            tex_ok: false,
+            anim: true,
+            anim_speed: 70.0,
+            anim_active: false,
+            anim_cursor: 0,
+            anim_order: Vec::new(),
+            anim_clock: 0.0,
+            status: String::new(),
+            error: None,
+            eval_ms: 0.0,
+            live_reload: true,
+            mtime: None,
+        };
+        s.load(
+            "FORM: HEAD",
+            include_str!("../../../../ink/head_form.ink"),
+            Some("ink/head_form.ink".to_string()),
+        );
+        s
+    }
+
+    pub fn load(&mut self, name: &str, src: &str, path: Option<String>) {
+        self.name = name.to_string();
+        self.src = src.to_string();
+        self.path = path;
+        self.mtime = self
+            .path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        self.params = parse_params(src)
+            .into_iter()
+            .map(|p| {
+                let v = p.default;
+                (p, v)
+            })
+            .collect();
+        self.sel = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.vis = [true; 6];
+        self.op = [1.0; 6];
+        self.order = [0, 1, 2, 3, 4, 5];
+        self.drag = FormDrag::default();
+        self.invalidate_all();
+        self.eval();
+    }
+
+    pub fn eval(&mut self) {
+        let ov: Vec<(String, f32)> = self
+            .params
+            .iter()
+            .map(|(p, v)| (p.name.clone(), *v))
+            .collect();
+        let t = std::time::Instant::now();
+        match run_ink_with(&self.src, FORM_W, FORM_H, &ov) {
+            Ok(prog) => {
+                self.marks = prog.marks;
+                self.backdrop = prog.backdrop;
+                self.sel = None;
+                self.error = None;
+                self.eval_ms = t.elapsed().as_secs_f32() * 1000.0;
+                self.status = format!("{} MARKS · {:.0} MS", self.marks.len(), self.eval_ms);
+                self.start_anim();
+            }
+            Err(e) => {
+                self.status = format!("ERROR · {e}");
+                self.error = Some(e);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> FormSnapshot {
+        FormSnapshot {
+            marks: self.marks.clone(),
+            sel: self.sel,
+            vis: self.vis,
+            op: self.op,
+            order: self.order,
+        }
+    }
+
+    fn restore(&mut self, s: FormSnapshot) {
+        self.marks = s.marks;
+        self.sel = s.sel;
+        self.vis = s.vis;
+        self.op = s.op;
+        self.order = s.order;
+        self.drag = FormDrag::default();
+        self.invalidate_all();
+    }
+
+    pub fn push_undo(&mut self) {
+        self.anim_active = false;
+        self.base_ok = false;
+        self.img_ok = false;
+        if self.undo.len() >= 80 {
+            self.undo.remove(0);
+        }
+        self.undo.push(self.snapshot());
+        self.redo.clear();
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.anim_active = false;
+        self.base_ok = false;
+        self.img_ok = false;
+    }
+
+    /// (Re)start the stroke-by-stroke unfold so the drawing appears in tau order.
+    pub fn restart_anim(&mut self) {
+        self.start_anim();
+    }
+
+    fn start_anim(&mut self) {
+        if !self.anim || self.marks.is_empty() {
+            self.anim_active = false;
+            self.base_ok = false;
+            self.img_ok = false;
+            return;
+        }
+        let mut order: Vec<usize> = (0..self.marks.len()).collect();
+        order.sort_by(|&a, &b| {
+            self.marks[a]
+                .tau
+                .partial_cmp(&self.marks[b].tau)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.anim_order = order;
+        self.anim_cursor = 0;
+        self.anim_clock = 0.0;
+        self.anim_active = true;
+        let mut img = RgbaImage::new(IW, IH);
+        self.backdrop.paint(&mut img, 1.0, FORM_W, FORM_H, 1.0, 1.0);
+        self.img = img;
+        self.base_ok = false;
+        self.img_ok = false;
+        self.tex_ok = false;
+    }
+
+    fn step_anim(&mut self, ctx: &egui::Context) {
+        let dt = ctx.input(|i| i.stable_dt.min(0.1));
+        self.anim_clock += dt;
+        let want = ((self.anim_clock * self.anim_speed) as usize).min(self.anim_order.len());
+        let mut batch: Vec<Mark> = Vec::new();
+        while self.anim_cursor < want {
+            let idx = self.anim_order[self.anim_cursor];
+            self.anim_cursor += 1;
+            if let Some(m) = self.marks.get(idx) {
+                let l = layer_of(m.role);
+                if self.vis[l] {
+                    batch.push(with_op(m, self.op[l]));
+                }
+            }
+        }
+        for m in &batch {
+            rasterize_mark_into(m, &mut self.img);
+        }
+        if !batch.is_empty() {
+            self.tex_ok = false;
+        }
+        if self.anim_cursor >= self.anim_order.len() {
+            self.anim_active = false;
+            self.base_ok = false;
+            self.img_ok = false;
+        } else {
+            ctx.request_repaint();
+        }
+        if !self.tex_ok {
+            let ci = egui::ColorImage::from_rgba_unmultiplied(
+                [IW as usize, IH as usize],
+                self.img.as_raw(),
+            );
+            match &mut self.tex {
+                Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
+                None => {
+                    self.tex = Some(ctx.load_texture(
+                        "form_derivation_doc",
+                        ci,
+                        egui::TextureOptions::LINEAR,
+                    ))
+                }
+            }
+            self.tex_ok = true;
+        }
+    }
+
+    // ── engine raster rendering ─────────────────────────────────────────────
+
+    fn render_except(&self, skip: Option<usize>) -> RgbaImage {
+        let mut img = RgbaImage::new(IW, IH);
+        self.backdrop.paint(&mut img, 1.0, FORM_W, FORM_H, 1.0, 1.0);
+        for li in 0..6 {
+            let l = self.order[li];
+            if !self.vis[l] {
+                continue;
+            }
+            let op = self.op[l];
+            for (i, m) in self.marks.iter().enumerate() {
+                if Some(i) == skip || layer_of(m.role) != l {
+                    continue;
+                }
+                let mm = with_op(m, op);
+                rasterize_mark_into(&mm, &mut img);
+            }
+        }
+        img
+    }
+
+    fn draw_one(&mut self, i: usize) {
+        let Some(m) = self.marks.get(i).cloned() else {
+            return;
+        };
+        let l = layer_of(m.role);
+        if !self.vis[l] {
+            return;
+        }
+        let mm = with_op(&m, self.op[l]);
+        rasterize_mark_into(&mm, &mut self.img);
+    }
+
+    fn refresh(&mut self) {
+        if !self.base_ok {
+            self.base = self.render_except(self.sel);
+            self.base_ok = true;
+            self.img_ok = false;
+        }
+        if !self.img_ok {
+            self.img = self.base.clone();
+            if let Some(i) = self.sel {
+                self.draw_one(i);
+            }
+            self.img_ok = true;
+            self.tex_ok = false;
+        }
+    }
+
+    fn upload(&mut self, ctx: &egui::Context) {
+        if self.tex_ok {
+            return;
+        }
+        let ci = egui::ColorImage::from_rgba_unmultiplied(
+            [IW as usize, IH as usize],
+            self.img.as_raw(),
+        );
+        match &mut self.tex {
+            Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
+            None => {
+                self.tex =
+                    Some(ctx.load_texture("form_derivation_doc", ci, egui::TextureOptions::LINEAR))
+            }
+        }
+        self.tex_ok = true;
+    }
+
+    /// Ensure the raster is up to date and return its GPU texture.
+    pub fn texture(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
+        if self.anim_active {
+            self.step_anim(ctx);
+            return self.tex.as_ref();
+        }
+        self.refresh();
+        self.upload(ctx);
+        self.tex.as_ref()
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(s) = self.undo.pop() {
+            let cur = self.snapshot();
+            self.redo.push(cur);
+            self.restore(s);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(s) = self.redo.pop() {
+            let cur = self.snapshot();
+            self.undo.push(cur);
+            self.restore(s);
+        }
+    }
+
+    pub fn erase_index(&mut self, i: usize) {
+        if i >= self.marks.len() {
+            return;
+        }
+        self.marks.remove(i);
+        self.sel = match self.sel {
+            Some(s) if s == i => None,
+            Some(s) if s > i => Some(s - 1),
+            x => x,
+        };
+    }
+
+    pub fn maybe_hot_reload(&mut self) {
+        if !self.live_reload {
+            return;
+        }
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let Ok(md) = std::fs::metadata(&path) else {
+            return;
+        };
+        let Ok(mt) = md.modified() else {
+            return;
+        };
+        if self.mtime.is_some() && self.mtime != Some(mt) {
+            self.mtime = Some(mt);
+            if let Ok(src) = std::fs::read_to_string(&path) {
+                if src != self.src {
+                    self.src = src;
+                    let old = std::mem::take(&mut self.params);
+                    let fresh = parse_params(&self.src);
+                    self.params = fresh
+                        .into_iter()
+                        .map(|p| {
+                            let prev = old
+                                .iter()
+                                .find(|(o, _)| o.name == p.name)
+                                .map(|(_, v)| *v);
+                            let v = prev.unwrap_or(p.default);
+                            (p, v)
+                        })
+                        .collect();
+                    self.eval();
+                    if let Some(err) = &self.error {
+                        let e = err.clone();
+                        self.status = format!("RELOAD ERROR · {e}");
+                    } else {
+                        self.status = format!("RELOADED · {}", self.status);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Convert a screen position into form-page coordinates.
+    pub fn screen_to_form_page(&self, ui_rect: Rect, screen: Pos2) -> V2 {
+        let scale = (ui_rect.width() / FORM_W).min(ui_rect.height() / FORM_H);
+        let ox = ui_rect.min.x + (ui_rect.width() - FORM_W * scale) * 0.5;
+        let oy = ui_rect.min.y + (ui_rect.height() - FORM_H * scale) * 0.5;
+        V2::new((screen.x - ox) / scale, (screen.y - oy) / scale)
+    }
+
+    /// The form page rect letterboxed inside a UI rect.
+    pub fn page_rect_in_ui(&self, ui_rect: Rect) -> Rect {
+        let scale = (ui_rect.width() / FORM_W).min(ui_rect.height() / FORM_H);
+        let ox = ui_rect.min.x + (ui_rect.width() - FORM_W * scale) * 0.5;
+        let oy = ui_rect.min.y + (ui_rect.height() - FORM_H * scale) * 0.5;
+        Rect::from_min_size(
+            Pos2::new(ox, oy),
+            egui::vec2(FORM_W * scale, FORM_H * scale),
+        )
+    }
+
+    /// Screen-pixels-per-form-unit inside a UI rect.
+    pub fn page_scale(&self, ui_rect: Rect) -> f32 {
+        (ui_rect.width() / FORM_W).min(ui_rect.height() / FORM_H)
+    }
+
+    /// Topmost visible mark under a form-page point.
+    pub fn hit(&self, p: V2, tol: f32) -> Option<usize> {
+        for li in (0..6).rev() {
+            let l = self.order[li];
+            if !self.vis[l] {
+                continue;
+            }
+            for i in (0..self.marks.len()).rev() {
+                let m = &self.marks[i];
+                if layer_of(m.role) != l {
+                    continue;
+                }
+                if hit_mark(m, p, tol) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    /// Nearest knot of the selected mark to a form-page point.
+    pub fn knot_near(&self, p: V2, tol: f32) -> Option<(usize, usize)> {
+        let mark_idx = self.sel?;
+        let m = self.marks.get(mark_idx)?;
+        let (_, knots) = path_info(&m.path);
+        let mut best: Option<usize> = None;
+        let mut bd = tol;
+        for (k, kn) in knots.iter().enumerate() {
+            let d = kn.sub(p).len();
+            if d < bd {
+                bd = d;
+                best = Some(k);
+            }
+        }
+        best.map(|k| (mark_idx, k))
+    }
+}
+
+impl Default for FormDerivation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
