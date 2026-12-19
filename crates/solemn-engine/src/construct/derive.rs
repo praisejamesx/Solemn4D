@@ -645,12 +645,33 @@ fn thin(mask: &mut [bool], w: usize, h: usize) {
     }
 }
 
-/// Trace a binary edge mask into ordered 1-px polylines: thin to a skeleton,
-/// split into components, walk each component respecting pixel adjacency
-/// (diagonals only when no orthogonal bridge exists) and close loops.
+/// True if the mask contains a filled 2×2 block, i.e. it has thickness that a
+/// skeletonisation pass should reduce. A pure 1-pixel curve (a silhouette ring,
+/// a crease band) has no such block and is already its own skeleton.
+fn has_thick_block(mask: &[bool], w: usize, h: usize) -> bool {
+    if w < 2 || h < 2 {
+        return false;
+    }
+    for y in 0..h - 1 {
+        for x in 0..w - 1 {
+            let k = y * w + x;
+            if mask[k] && mask[k + 1] && mask[k + w] && mask[k + w + 1] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Trace a binary edge mask into ordered 1-px polylines: thin thick bands to a
+/// skeleton (leaving already-thin rings untouched so silhouettes are not
+/// eroded), split into components, walk each component respecting pixel
+/// adjacency (diagonals only when no orthogonal bridge exists) and close loops.
 fn trace(mask: &[bool], w: usize, h: usize, min_points: usize) -> Vec<Vec<(f32, f32)>> {
     let mut m = mask.to_vec();
-    thin(&mut m, w, h);
+    if has_thick_block(&m, w, h) {
+        thin(&mut m, w, h);
+    }
     let mut seen = vec![false; m.len()];
     let mut out = Vec::new();
     let mut inb = |x: i32, y: i32| -> bool {
@@ -846,42 +867,55 @@ fn trace_outline(mask: &[bool], w: usize, h: usize) -> Vec<(f32, f32)> {
     pts
 }
 
-/// Laplacian relaxation of a polyline (0.25 / 0.5 / 0.25). Endpoints of open
-/// curves stay pinned; closed loops wrap around and stay closed.
+/// Relax a polyline without shrinking it: alternating Taubin passes (a
+/// positive binomial step, then a negative one that cancels the shrinkage of
+/// the first). Plain Laplacian smoothing pulls a closed loop inward, which
+/// would leave the silhouette contour sitting inside its own fill boundary.
+/// Endpoints of open curves stay pinned; closed loops wrap and stay closed.
 fn smooth_curve(pts: &mut [(f32, f32)], closed: bool, iters: usize) {
     let n = pts.len();
     if n < 3 {
         return;
     }
+    if closed && n - 1 < 3 {
+        return;
+    }
     let mut tmp = pts.to_vec();
-    for _ in 0..iters {
-        tmp.copy_from_slice(pts);
+    let pass = |src: &[(f32, f32)], dst: &mut [(f32, f32)], lambda: f32| {
         if closed {
             let m = n - 1;
-            if m < 3 {
-                return;
-            }
             for i in 0..m {
-                let a = tmp[(i + m - 1) % m];
-                let b = tmp[i];
-                let c = tmp[(i + 1) % m];
-                pts[i] = (
-                    0.25 * a.0 + 0.5 * b.0 + 0.25 * c.0,
-                    0.25 * a.1 + 0.5 * b.1 + 0.25 * c.1,
+                let a = src[(i + m - 1) % m];
+                let b = src[i];
+                let c = src[(i + 1) % m];
+                dst[i] = (
+                    b.0 + lambda * (0.5 * (a.0 + c.0) - b.0),
+                    b.1 + lambda * (0.5 * (a.1 + c.1) - b.1),
                 );
             }
-            pts[n - 1] = pts[0];
+            dst[n - 1] = dst[0];
         } else {
+            dst[0] = src[0];
+            dst[n - 1] = src[n - 1];
             for i in 1..n - 1 {
-                let a = tmp[i - 1];
-                let b = tmp[i];
-                let c = tmp[i + 1];
-                pts[i] = (
-                    0.25 * a.0 + 0.5 * b.0 + 0.25 * c.0,
-                    0.25 * a.1 + 0.5 * b.1 + 0.25 * c.1,
+                let a = src[i - 1];
+                let b = src[i];
+                let c = src[i + 1];
+                dst[i] = (
+                    b.0 + lambda * (0.5 * (a.0 + c.0) - b.0),
+                    b.1 + lambda * (0.5 * (a.1 + c.1) - b.1),
                 );
             }
         }
+    };
+    // Taubin: lambda in (0, 1), mu = -lambda / (1 - k_pb * lambda) with the
+    // pass-band k_pb ~ 0.1; the pair removes high-frequency stair steps while
+    // leaving the curve's extent intact.
+    for _ in 0..iters {
+        tmp.copy_from_slice(pts);
+        pass(&tmp, pts, 0.50);
+        tmp.copy_from_slice(pts);
+        pass(&tmp, pts, -0.53);
     }
 }
 
@@ -1575,5 +1609,179 @@ pub fn paper() -> Backdrop {
             (1.0, [0.933, 0.910, 0.863]),
         ],
         halos: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::construct::Segment;
+
+    fn sphere() -> Sdf3 {
+        Sdf3::Sphere { c: [0.0, 0.0, 0.0], r: 0.5 }
+    }
+
+    fn cam() -> Camera {
+        Camera {
+            yaw: 0.30,
+            pitch: -0.10,
+            scale: 300.0,
+            cx: 400.0,
+            cy: 500.0,
+            light: -0.75,
+            res: 160,
+        }
+    }
+
+    fn points(path: &Path) -> Vec<V2> {
+        let mut out = Vec::new();
+        for s in &path.segments {
+            match s {
+                Segment::Line { from, to } => out.extend_from_slice(&[*from, *to]),
+                Segment::Cubic { p0, p1, p2, p3 } => out.extend_from_slice(&[*p0, *p1, *p2, *p3]),
+            }
+        }
+        out
+    }
+
+    fn bounds(path: &Path) -> (f32, f32, f32, f32) {
+        let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for p in points(path) {
+            b.0 = b.0.min(p.x);
+            b.1 = b.1.min(p.y);
+            b.2 = b.2.max(p.x);
+            b.3 = b.3.max(p.y);
+        }
+        b
+    }
+
+    fn all_finite(marks: &[Mark]) -> bool {
+        marks.iter().all(|m| {
+            m.color.iter().all(|c| c.is_finite())
+                && m.path.segments.iter().all(|s| match s {
+                    Segment::Line { from, to } => {
+                        from.x.is_finite() && from.y.is_finite() && to.x.is_finite() && to.y.is_finite()
+                    }
+                    Segment::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3]
+                        .iter()
+                        .all(|p| p.x.is_finite() && p.y.is_finite()),
+                })
+        })
+    }
+
+    #[test]
+    fn derive_is_deterministic() {
+        let a = derive(&sphere(), cam(), &Hand::default());
+        let b = derive(&sphere(), cam(), &Hand::default());
+        assert!(!a.is_empty());
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.role, y.role);
+            assert_eq!(
+                serde_json::to_string(x).unwrap(),
+                serde_json::to_string(y).unwrap(),
+                "marks must be byte-identical across runs"
+            );
+        }
+    }
+
+    #[test]
+    fn derive_marks_are_finite_and_near_the_page() {
+        let marks = derive(&sphere(), cam(), &Hand::default());
+        assert!(all_finite(&marks));
+        assert!(
+            marks.iter().any(|m| m.role == Role::Contour),
+            "a sphere has a silhouette contour"
+        );
+        for m in &marks {
+            for p in points(&m.path) {
+                assert!(
+                    p.x > -200.0 && p.x < 1000.0 && p.y > -200.0 && p.y < 1200.0,
+                    "mark escaped the page: {p:?} (role {:?})",
+                    m.role
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn derive_with_fill_lays_one_silhouette_fill_under_the_contour() {
+        let plain = derive(&sphere(), cam(), &Hand::default());
+        let filled = derive_with_fill(
+            &sphere(),
+            cam(),
+            &Hand::default(),
+            Some([0.97, 0.95, 0.92, 1.0]),
+        );
+        assert_eq!(filled.len(), plain.len() + 1);
+        let fill = &filled[0];
+        assert!(fill.fill);
+        assert_eq!(fill.role, Role::Flat);
+        assert!(fill.path.segments.len() >= 8, "fill keeps a smooth closed spline");
+
+        // The fill boundary tracks the silhouette contour within a few pixels,
+        // so the contour stroke hides the fill edge.
+        let fb = bounds(&fill.path);
+        let mut cb = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for m in filled.iter().filter(|m| m.role == Role::Contour) {
+            let b = bounds(&m.path);
+            cb.0 = cb.0.min(b.0);
+            cb.1 = cb.1.min(b.1);
+            cb.2 = cb.2.max(b.2);
+            cb.3 = cb.3.max(b.3);
+        }
+        for (f, c, what) in [
+            (fb.0, cb.0, "left"),
+            (fb.1, cb.1, "top"),
+            (fb.2, cb.2, "right"),
+            (fb.3, cb.3, "bottom"),
+        ] {
+            assert!(
+                (f - c).abs() < 12.0,
+                "fill {what} edge ({f:.1}) should track the silhouette ({c:.1})"
+            );
+        }
+    }
+
+    #[test]
+    fn crease_flag_gates_interior_contours() {
+        // Two overlapping spheres: the front one occludes the back one, so the
+        // G-buffer has interior depth jumps. The outer silhouette must not
+        // change with the flag; only the interior structure appears.
+        let form = Sdf3::Union(vec![
+            Sdf3::Sphere { c: [-0.12, 0.0, 0.0], r: 0.42 },
+            Sdf3::Sphere { c: [0.26, 0.0, -0.10], r: 0.36 },
+        ]);
+        let mut hand = Hand::default();
+        hand.do_terminator = false;
+        hand.do_crease = true;
+        let with_crease = derive(&form, cam(), &hand);
+        hand.do_crease = false;
+        let without = derive(&form, cam(), &hand);
+        assert!(
+            with_crease.len() > without.len(),
+            "interior occlusion / crease contours are gated by do_crease"
+        );
+        // The silhouette is emitted first and is byte-identical either way;
+        // turning creases off only removes the interior structure after it.
+        for (a, b) in with_crease.iter().zip(without.iter()) {
+            assert_eq!(
+                serde_json::to_string(a).unwrap(),
+                serde_json::to_string(b).unwrap(),
+                "outer silhouette pulls are unchanged by do_crease"
+            );
+        }
+    }
+
+    #[test]
+    fn projecting_the_form_centre_is_stable() {
+        let form = sphere();
+        let c = cam();
+        let p = project_point(&form, c, [0.0, 0.0, 0.0]);
+        assert!(p.x.is_finite() && p.y.is_finite());
+        // A yaw rotation moves the projected centre, a scale change does not
+        // move it sideways much (orthographic around the view centre).
+        let q = project_point(&form, Camera { yaw: 0.0, ..c }, [0.0, 0.0, 0.0]);
+        assert!((p.x - q.x).abs() < 60.0);
     }
 }

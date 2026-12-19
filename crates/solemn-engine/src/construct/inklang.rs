@@ -1419,3 +1419,85 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SRC: &str = r#"
+; @param r 30 10 50
+(vgrad 0.0 #ffffff 1.0 #000000)
+(def pen1 (pen 5 0.2 0.7 10 2 0.95 0.6 0.03 0.01))
+(patch flat #c8402f 0.1 (loop 100 100 r r))
+(gesture pen1 contour #101014 0.2 (quote (q 0 0.2  0.5 1.0  1.0 0.1)) 40 40 120 80 160 60)
+"#;
+
+    #[test]
+    fn ink_eval_is_deterministic() {
+        let a = run_ink_with(SRC, 200.0, 200.0, &[]).expect("evaluates");
+        let b = run_ink_with(SRC, 200.0, 200.0, &[]).expect("evaluates");
+        assert_eq!(a.marks.len(), 2);
+        assert_eq!(a.backdrop.vstops.len(), 2);
+        for (x, y) in a.marks.iter().zip(b.marks.iter()) {
+            assert_eq!(
+                serde_json::to_string(x).unwrap(),
+                serde_json::to_string(y).unwrap(),
+                "Ink evaluation is deterministic"
+            );
+        }
+    }
+
+    #[test]
+    fn ink_param_override_changes_geometry() {
+        let base = run_ink_with(SRC, 200.0, 200.0, &[]).expect("evaluates");
+        let over = run_ink_with(SRC, 200.0, 200.0, &[("r".to_string(), 45.0)])
+            .expect("evaluates");
+        assert_ne!(
+            serde_json::to_string(&base.marks).unwrap(),
+            serde_json::to_string(&over.marks).unwrap(),
+            "a declared parameter changes the derived geometry"
+        );
+        // Last override wins (the app sends exactly one value per param).
+        let twice = run_ink_with(
+            SRC,
+            200.0,
+            200.0,
+            &[("r".to_string(), 12.0), ("r".to_string(), 45.0)],
+        )
+        .expect("evaluates");
+        assert_eq!(
+            serde_json::to_string(&over.marks).unwrap(),
+            serde_json::to_string(&twice.marks).unwrap()
+        );
+    }
+
+    #[test]
+    fn ink_errors_are_returned_not_panicked() {
+        assert!(run_ink_with("(gesture nope 1 2)", 10.0, 10.0, &[]).is_err());
+        assert!(run_ink_with("(def x (", 10.0, 10.0, &[]).is_err());
+        assert!(run_ink_with("(patch flat #000000 0.1 (loop 0 0 1 1))", 10.0, 10.0, &[]).is_ok());
+    }
+
+    #[test]
+    fn ink_clamps_offscreen_but_keeps_finite_geometry() {
+        // Nothing in the language should produce NaN/Inf coordinates.
+        let prog = run_ink_with(
+            "(patch flat #000000 0.1 (loop 0 0 1 1))\n(gesture (pen 2 0.2 0.7 0 0 1 0.5 0 0) accent #000000 0.1 (quote (q 0 1 1 1)) -50 -50 250 250)",
+            100.0,
+            100.0,
+            &[],
+        )
+        .expect("evaluates");
+        for m in &prog.marks {
+            for s in &m.path.segments {
+                let pts = match s {
+                    crate::construct::Segment::Line { from, to } => vec![*from, *to],
+                    crate::construct::Segment::Cubic { p0, p1, p2, p3 } => vec![*p0, *p1, *p2, *p3],
+                };
+                for p in pts {
+                    assert!(p.x.is_finite() && p.y.is_finite());
+                }
+            }
+        }
+    }
+}
