@@ -766,6 +766,7 @@ pub mod shade;
 pub mod relief;
 pub mod derive;
 pub mod svg;
+pub mod plate;
 
 pub use raster::{composite, rasterize_mark};
 pub use constraint::{ResolvedMark, Solver};

@@ -6,8 +6,10 @@
 //!   ... --example head_derive -- --yaw 0.6 --out export/head_form_yaw.png
 //!   ... --example head_derive -- --pitch -0.2 --jaw 0.82 --out export/head_jaw.png
 //!
-//! Outputs `export/head_form.png` (2x supersampled plate) and
-//! `export/head_form_raw.png` (1x render).
+//! Outputs `export/head_form.png` (2x supersampled plate), `export/head_form_raw.png`
+//! (1x render), `export/head_form.svg` (vector backend) and
+//! `export/head_form.plate.json` (re-openable plate: source + params + marks),
+//! and verifies that the saved plate re-renders bit-identically.
 
 use image::imageops::FilterType;
 use image::RgbaImage;
@@ -154,7 +156,33 @@ fn main() {
     // Vector backend: the same Mark IR as an SVG file next to the raster.
     let svg = solemn_engine::construct::svg::marks_to_svg(&prog.marks, Some(&prog.backdrop), W, H);
     let svg_path = out.replace(".png", ".svg");
-    std::fs::write(&svg_path, svg).ok();
+    std::fs::write(&svg_path, svg.clone()).ok();
+
+    // Persistence self-check on the real plate: save the plate (source +
+    // params + Mark IR + layer state), load it back, and confirm the raster
+    // and SVG are bit-identical to the live derivation.
+    let plate = solemn_engine::construct::plate::Plate {
+        version: solemn_engine::construct::plate::PLATE_VERSION,
+        name: "FORM: HEAD".to_string(),
+        src: src.clone(),
+        params: overrides.clone(),
+        marks: prog.marks.clone(),
+        backdrop: prog.backdrop.clone(),
+        vis: [true; 6],
+        op: [1.0; 6],
+        order: [0, 1, 2, 3, 4, 5],
+    };
+    let plate_path = out.replace(".png", ".plate.json");
+    let roundtrip = (|| -> Result<(bool, bool), String> {
+        let json = plate.to_json().map_err(|e| e.to_string())?;
+        let back = solemn_engine::construct::plate::Plate::from_json(&json)?;
+        std::fs::write(&plate_path, back.to_json_pretty().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let again = render(&back.visible_marks(), &back.backdrop, 1.0);
+        let raster_ok = again.as_raw() == raw.as_raw();
+        let svg_ok = back.to_svg(W, H) == svg;
+        Ok((raster_ok, svg_ok))
+    })();
 
     println!(
         "{}: {} marks ({} gestures) eval {:?} | 1x {:?} | 2x {:?}",
@@ -175,6 +203,14 @@ fn main() {
     }
     println!();
     println!("params: {}", params.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", "));
+    match roundtrip {
+        Ok((raster_ok, svg_ok)) => println!(
+            "plate roundtrip: raster {} · svg {} · {plate_path}",
+            if raster_ok { "IDENTICAL" } else { "DIFFERS" },
+            if svg_ok { "IDENTICAL" } else { "DIFFERS" }
+        ),
+        Err(e) => println!("plate roundtrip FAILED: {e}"),
+    }
     println!("saved {out}, {raw_path} and {svg_path}");
 
     // Silence unused warnings if derive types are not referenced in a build.

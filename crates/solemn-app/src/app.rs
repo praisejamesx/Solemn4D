@@ -22,11 +22,15 @@ use solemn_engine::stroke::Stroke as EngineStroke;
 use solemn_engine::kernel;
 use solemn_engine::kernel::document::MarkId;
 use solemn_engine::construct::fieldlang::Backdrop;
+use solemn_engine::construct::plate::{Plate, PLATE_VERSION};
 
 use crate::icons::{self, Icon};
 use crate::theme;
 use panels::{top_bar, bottom_bar, left_panel, right_panel};
 use serde_json;
+
+/// Key of the Form plate inside the project's `snapshots` map.
+const FORM_PLATE_KEY: &str = "construct.plate";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -557,15 +561,57 @@ impl SolemnApp {
                 self.library = self.doc.library.clone();
                 self.selection = Selection::None;
                 self.centered = false;
-                self.status = format!("OPENED // {}", self.project_path);
+                // The Form plate travels with the document in `snapshots`.
+                let mut note = String::new();
+                if let Some(v) = self.doc.snapshots.get(FORM_PLATE_KEY) {
+                    match serde_json::from_value::<Plate>(v.clone()) {
+                        Ok(plate) if plate.version <= PLATE_VERSION => {
+                            self.form.restore_plate(&plate);
+                            note = format!(" · FORM {} MARKS", self.form.marks.len());
+                        }
+                        Ok(plate) => {
+                            self.status = format!(
+                                "OPENED // {} · FORM FORMAT {} UNSUPPORTED",
+                                self.project_path, plate.version
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            self.status = format!(
+                                "OPENED // {} · FORM RESTORE FAILED // {err}",
+                                self.project_path
+                            );
+                            return;
+                        }
+                    }
+                }
+                self.status = format!("OPENED // {}{note}", self.project_path);
             }
             Err(err) => self.status = format!("OPEN FAILED // {err}"),
         }
     }
 
     pub fn save_project(&mut self) {
+        // Persist the Form plate (source + params + marks + layer state) in
+        // the project file alongside the document.
+        let plate = self.form.to_plate();
+        match serde_json::to_value(&plate) {
+            Ok(v) => {
+                self.doc.snapshots.insert(FORM_PLATE_KEY.to_string(), v);
+            }
+            Err(err) => {
+                self.status = format!("SAVE FAILED // {err}");
+                return;
+            }
+        }
         match self.doc.save(&self.project_path) {
-            Ok(()) => self.status = format!("SAVED // {}", self.project_path),
+            Ok(()) => {
+                self.status = format!(
+                    "SAVED // {} ({} form marks)",
+                    self.project_path,
+                    plate.marks.len()
+                )
+            }
             Err(err) => self.status = format!("SAVE FAILED // {err}"),
         }
     }

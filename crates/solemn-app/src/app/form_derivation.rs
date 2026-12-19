@@ -9,6 +9,7 @@ use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use solemn_engine::construct::fieldlang::Backdrop;
 use solemn_engine::construct::inklang::{parse_params, run_ink_with, InkParam};
+use solemn_engine::construct::plate::{Plate, PLATE_VERSION};
 use solemn_engine::construct::raster::rasterize_mark_into;
 use solemn_engine::construct::{Mark, Path, Role, Segment, V2};
 
@@ -227,8 +228,9 @@ pub struct FormDerivation {
 }
 
 impl FormDerivation {
-    pub fn new() -> Self {
-        let mut s = Self {
+    /// An empty derivation: no source evaluated, default layer state.
+    fn blank() -> Self {
+        Self {
             name: String::new(),
             src: String::new(),
             path: None,
@@ -260,13 +262,77 @@ impl FormDerivation {
             eval_ms: 0.0,
             live_reload: true,
             mtime: None,
-        };
+        }
+    }
+
+    pub fn new() -> Self {
+        let mut s = Self::blank();
         s.load(
             "FORM: HEAD",
             include_str!("../../../../ink/head_form.ink"),
             Some("ink/head_form.ink".to_string()),
         );
         s
+    }
+
+    /// Snapshot the whole editable plate for project persistence: source,
+    /// parameter values, derived marks (with manual edits) and layer state.
+    pub fn to_plate(&self) -> Plate {
+        Plate {
+            version: PLATE_VERSION,
+            name: self.name.clone(),
+            src: self.src.clone(),
+            params: self
+                .params
+                .iter()
+                .map(|(p, v)| (p.name.clone(), *v))
+                .collect(),
+            marks: self.marks.clone(),
+            backdrop: self.backdrop.clone(),
+            vis: self.vis,
+            op: self.op,
+            order: self.order,
+        }
+    }
+
+    /// Restore a saved plate exactly. Marks are used as saved (manual edits
+    /// included) and are never re-evaluated; sliders are rebuilt from the
+    /// source declarations and the saved values.
+    pub fn from_plate(plate: &Plate) -> Self {
+        let mut s = Self::blank();
+        s.name = plate.name.clone();
+        s.src = plate.src.clone();
+        s.marks = plate.marks.clone();
+        s.backdrop = plate.backdrop.clone();
+        s.params = parse_params(&plate.src)
+            .into_iter()
+            .map(|p| {
+                let v = plate
+                    .params
+                    .iter()
+                    .find(|(n, _)| *n == p.name)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(p.default);
+                (p, v)
+            })
+            .collect();
+        s.vis = plate.vis;
+        s.op = plate.op;
+        s.order = plate.order;
+        s.sel = None;
+        s.drag = FormDrag::default();
+        s.undo.clear();
+        s.redo.clear();
+        s.error = None;
+        s.status = format!("{} MARKS · RESTORED", s.marks.len());
+        s.invalidate_all();
+        s.start_anim();
+        s
+    }
+
+    /// Replace the current derivation with a saved plate.
+    pub fn restore_plate(&mut self, plate: &Plate) {
+        *self = Self::from_plate(plate);
     }
 
     pub fn load(&mut self, name: &str, src: &str, path: Option<String>) {

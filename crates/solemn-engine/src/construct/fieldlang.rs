@@ -906,7 +906,7 @@ pub fn radial_hatch(
 
 /// A continuous color field behind the ink: vertical gradient stops plus
 /// additive radial halos. Painted per pixel, still part of the Ink program.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Backdrop {
     pub vstops: Vec<(f32, [f32; 3])>,
     pub halos: Vec<(f32, f32, f32, [f32; 3], f32)>,
