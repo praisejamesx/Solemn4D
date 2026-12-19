@@ -278,6 +278,11 @@
 (gesture strandpen accent sheen 0.79 q-sheen (P 0.080 0.420 -0.010) (P 0.170 0.330 0.070) (F 0.230 0.200))
 (gesture strandpen accent (alpha paper 0.84) 0.81 q-flick (F -0.105 0.258) (P -0.085 0.320 0.160) (P -0.045 0.375 0.120))
 
+; crimson stud in the earlobe (a small, deliberate colour accent)
+(def lobe (P 0.318 -0.045 0.030))
+(patch accent crimson 0.49 (loop (vx lobe) (vy lobe) (* size 0.0090) (* size 0.0090)))
+(gesture gleampen accent paper 0.492 q-even (- (vx lobe) (* size 0.0025)) (- (vy lobe) (* size 0.0025)) (- (vx lobe) (* size 0.0025)) (+ (vy lobe) (* size 0.0005)))
+
 ; jacket: V seam, centre seam, shoulder seam, red stripe
 (gesture jacketpen accent paper 0.70 q-line (K -0.165 -0.720) (K 0.000 -0.845) (K 0.165 -0.720))
 (gesture seamfine accent paper 0.71 q-fine (K 0.000 -0.845) (K 0.000 -1.235))
