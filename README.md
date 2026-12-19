@@ -9,6 +9,69 @@ Solemn4D is a Rust comic/drawing studio built to be **fully operable by AI agent
 - **Threading**: the UI thread owns the document. The MCP server never touches the document directly — it forwards tool calls over a `Job { name, args, reply }` channel and the UI thread applies them and replies with the real result.
 - **Minimal dependencies**: native `std::net` HTTP/MCP server. No `reqwest`, `tiny_http`, or `rfd`.
 
+## Drawing compiler (Form -> Project -> Select -> Hand)
+
+The drawing core is a compiler, not a pixel generator:
+
+```
+Ink source  ->  Mark IR  ->  raster (app preview)  /  SVG (vector export)
+(form + design)  (editable primitives)
+```
+
+- **Ink** (`ink/*.ink`) is the authoring layer: a small Lisp with SDF forms,
+  camera projections (`F`, `P`, `K`, `on`), pens and gestures, patches, loops,
+  parameters (`; @param name default min max`), `derive` and `lens`. No anatomy
+  lives in Rust; `ink/head_form.ink` *is* the plate.
+- **Form** is a signed-distance expression (sphere, ellipsoid, capsule, box,
+  half-space; union, smooth union, subtract, intersect, translate, rotate,
+  mirror). The engine sphere-traces it through an orthographic camera into a
+  depth / normal / visibility G-buffer.
+- **Select** differentiates the G-buffer into the curves a draughtsman keeps:
+  silhouette, interior occlusion and crease (gated by `do_crease`), and the
+  light terminator. Curves are traced, simplified and relaxed without shrinking
+  (Taubin), so the contour tracks its own fill boundary instead of sitting
+  inside it.
+- **Hand** cuts curves into hand-sized overlapping pulls and gives each one a
+  pen gesture (pressure envelope, elliptical nib, flow, dry brush), producing
+  ordinary `Mark`s: exact fills, plain strokes, pen gestures.
+- **Lens** is one smooth anisotropic map with a Jacobian applied to every mark,
+  so a proportion change (`widen`, `lengthen`) keeps derived silhouettes, fills
+  and authored line-art registered and scales line weight by `sqrt(|det J|)`.
+
+Everything downstream is deterministic: the same source and parameters produce
+byte-identical marks, raster and SVG. The engine knows nothing about heads.
+
+### Plates and export
+
+- A **plate** is the persistence unit: Ink source, parameter values, the
+  derived Mark IR *including manual edits*, backdrop and layer state
+  (visibility, opacity, order). `Ctrl+S` embeds the live plate in the project
+  file; `Ctrl+O` restores it exactly without re-running Ink.
+- `Ctrl+E` exports the plate as SVG through the vector backend: fills keep
+  their exact cubic splines, plain strokes reuse the raster outline polygon,
+  and pen gestures become variable-width ribbons from the same pressure
+  envelope and nib. Layer order, visibility and opacity are honoured.
+- The FORM panel (`FORM /` in the top bar, or the FORM tab) exposes the
+  `@param` sliders, replay/speed for the stroke-order unfold, object-level mark
+  editing (select/drag knots, erase, undo/redo) and layer controls.
+
+### Headless
+
+```powershell
+cargo run -p solemn-engine --example head_derive -- --out export/head_test.png
+cargo run -p solemn-engine --example head_derive -- --widen 0.07 --lengthen -0.05 --out export/head_lens.png
+```
+
+Writes `head_test.png` (2x), `head_test_raw.png` (1x), `head_test.svg` and
+`head_test.plate.json`, and self-checks that the saved plate re-renders a
+bit-identical raster and SVG.
+
+### Shortcuts
+
+`Ctrl+S` save project, `Ctrl+O` open project, `Ctrl+E` export SVG,
+`Ctrl+Z`/`Ctrl+Y` undo/redo, `Ctrl+N` new page, `Tab` cycle tools,
+`Esc` deselect, `Delete` delete selection.
+
 ## Build
 
 ```powershell
@@ -76,4 +139,4 @@ See `bridge/README.md` for full bridge usage.
 
 ## Status
 
-Working core: undo/redo, layers, panels/bubbles/SFX/text, SVG export, save/load, demo content, 26-tool MCP server, stdio bridge. This is a from-scratch vector studio; there are no raster brushes yet. The goal is agent-driven structured comic production, not text-to-image output.
+Working core: undo/redo, layers, panels/bubbles/SFX/text, SVG export, save/load, demo content, 26-tool MCP server, stdio bridge, and the drawing compiler above (Ink -> Mark IR -> raster/SVG, derive, lens, plates). The comic studio and the plate studio share one canvas and one document; the plate is drawn over the page whenever a Form derivation is present. This is a from-scratch vector studio; there are no raster brushes yet. The goal is specified, editable, deterministic drawing, not text-to-image output.
