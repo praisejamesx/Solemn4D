@@ -571,6 +571,56 @@ impl SolemnApp {
     }
 
     pub fn export_svg(&mut self) {
+        // When a Form derivation is on the canvas it is the content of the
+        // page, so export the plate through the engine's vector backend,
+        // respecting the FORM panel's layer visibility / opacity / order.
+        if !self.form.marks.is_empty() {
+            let marks: Vec<solemn_engine::construct::Mark> = self
+                .form
+                .marks
+                .iter()
+                .filter_map(|m| {
+                    let li = form_derivation::layer_of(m.role);
+                    if !self.form.vis[li] {
+                        return None;
+                    }
+                    let mut m = m.clone();
+                    m.color[3] *= self.form.op[li].clamp(0.0, 1.0);
+                    Some(m)
+                })
+                .collect();
+            let order: Vec<solemn_engine::construct::Role> = self
+                .form
+                .order
+                .iter()
+                .map(|&l| match l {
+                    0 => solemn_engine::construct::Role::Flat,
+                    1 => solemn_engine::construct::Role::Construction,
+                    2 => solemn_engine::construct::Role::Hatch,
+                    3 => solemn_engine::construct::Role::Interior,
+                    4 => solemn_engine::construct::Role::Contour,
+                    _ => solemn_engine::construct::Role::Accent,
+                })
+                .collect();
+            let svg = solemn_engine::construct::svg::marks_to_svg_ordered(
+                &marks,
+                Some(&self.form.backdrop),
+                form_derivation::FORM_W,
+                form_derivation::FORM_H,
+                &order,
+            );
+            let res = std::path::Path::new(&self.export_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(std::fs::create_dir_all)
+                .unwrap_or(Ok(()))
+                .and_then(|_| std::fs::write(&self.export_path, svg));
+            match res {
+                Ok(()) => self.status = format!("EXPORTED // {} (form plate)", self.export_path),
+                Err(err) => self.status = format!("EXPORT FAILED // {err}"),
+            }
+            return;
+        }
         match self.doc.export_svg(&self.export_path) {
             Ok(()) => self.status = format!("EXPORTED // {}", self.export_path),
             Err(err) => self.status = format!("EXPORT FAILED // {err}"),

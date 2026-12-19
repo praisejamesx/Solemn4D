@@ -238,7 +238,7 @@ fn stroke_outline(pts: &[(V2, f32)], nib: Option<V2>) -> Vec<V2> {
 // Public API
 // ────────────────────────────────────────────────────────────────────────────
 
-fn role_alpha(role: Role) -> f32 {
+pub(crate) fn role_alpha(role: Role) -> f32 {
     match role {
         Role::Flat => 1.0,
         Role::Contour => 1.0,
@@ -266,6 +266,19 @@ fn flatten_polygon(path: &Path) -> Vec<V2> {
     out
 }
 
+/// Closed outline polygon of a non-gesture, non-fill stroke mark. Shared by the
+/// rasterizer and the SVG backend so both draw the same geometry.
+pub(crate) fn stroke_polygon(mark: &Mark) -> Vec<V2> {
+    let n = ((mark.path.length() / 1.5).ceil() as usize).clamp(48, 1600);
+    let pts = sample_stroke(&mark.path, &mark.width, mark.brush, n);
+    stroke_outline(&pts, mark.brush.and_then(|b| b.nib))
+}
+
+/// Exact polygon vertices of a fill path (cubics sampled lightly).
+pub(crate) fn fill_polygon(path: &Path) -> Vec<V2> {
+    flatten_polygon(path)
+}
+
 /// Rasterize a single mark into an existing image.
 pub fn rasterize_mark_into(mark: &Mark, img: &mut RgbaImage) {
     if let Some(g) = &mark.gesture {
@@ -277,9 +290,7 @@ pub fn rasterize_mark_into(mark: &Mark, img: &mut RgbaImage) {
     let poly = if mark.fill {
         flatten_polygon(&mark.path)
     } else {
-        let n = ((mark.path.length() / 1.5).ceil() as usize).clamp(48, 1600);
-        let pts = sample_stroke(&mark.path, &mark.width, mark.brush, n);
-        stroke_outline(&pts, mark.brush.and_then(|b| b.nib))
+        stroke_polygon(mark)
     };
 
     fill_polygon_aa(img, &poly, mark.color, alpha);

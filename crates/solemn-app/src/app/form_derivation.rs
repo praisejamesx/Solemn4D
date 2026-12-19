@@ -46,7 +46,7 @@ struct FormSnapshot {
 }
 
 /// Layer index: Flat=0, Construction=1, Hatch=2, Interior=3, Contour=4, Accent=5
-fn layer_of(r: Role) -> usize {
+pub fn layer_of(r: Role) -> usize {
     match r {
         Role::Flat => 0,
         Role::Construction => 1,

@@ -151,6 +151,11 @@ fn main() {
     finish(&mut plate);
     plate.save(&out).ok();
 
+    // Vector backend: the same Mark IR as an SVG file next to the raster.
+    let svg = solemn_engine::construct::svg::marks_to_svg(&prog.marks, Some(&prog.backdrop), W, H);
+    let svg_path = out.replace(".png", ".svg");
+    std::fs::write(&svg_path, svg).ok();
+
     println!(
         "{}: {} marks ({} gestures) eval {:?} | 1x {:?} | 2x {:?}",
         src_path,
@@ -170,7 +175,7 @@ fn main() {
     }
     println!();
     println!("params: {}", params.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", "));
-    println!("saved {out} and {raw_path}");
+    println!("saved {out}, {raw_path} and {svg_path}");
 
     // Silence unused warnings if derive types are not referenced in a build.
     let _ = std::any::type_name::<(Sdf3, Camera, Hand)>();
