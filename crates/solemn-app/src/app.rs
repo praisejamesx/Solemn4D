@@ -1210,33 +1210,13 @@ impl SolemnApp {
         }
         if changed {
             self.form.params_dirty = true;
+            // Non-blocking: a draft streams in while dragging, full quality
+            // follows automatically once the drag settles.
+            self.form.mark_dirty();
         }
-        if self.form.params_dirty && !ui.input(|i| i.pointer.any_down()) {
+        if !ui.input(|i| i.pointer.any_down()) {
             self.form.params_dirty = false;
-            self.form.eval();
         }
-
-        ui.add_space(6.0);
-
-        // ── unfold / playback ──
-        ui.label(micro_text("UNFOLD"));
-        ui.horizontal(|ui| {
-            if mini_button(ui, "REPLAY", false).clicked() {
-                self.form.restart_anim();
-            }
-            let auto_on = self.form.anim;
-            if mini_button(ui, if auto_on { "AUTO ON" } else { "AUTO OFF" }, auto_on).clicked() {
-                self.form.anim = !self.form.anim;
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add_sized([80.0, 16.0], egui::Label::new(micro_text("SPEED")));
-            ui.add(
-                egui::Slider::new(&mut self.form.anim_speed, 15.0..=220.0)
-                    .show_value(true)
-                    .fixed_decimals(0),
-            );
-        });
 
         ui.add_space(6.0);
 
@@ -3129,8 +3109,9 @@ impl SolemnApp {
 
 impl eframe::App for SolemnApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Form Derivation: hot reload & param changes
+        // Form Derivation: hot reload, worker pump, draft/full scheduling
         self.form.maybe_hot_reload();
+        self.form.tick(ctx);
 
         // Ink Studio takes the whole window while active.
         if self.ink_mode {

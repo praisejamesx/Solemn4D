@@ -14,6 +14,8 @@ use crate::construct::{Color, Mark, Path, Role, Segment, V2};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 // ── AST ─────────────────────────────────────────────────────────────────────
 
@@ -182,6 +184,18 @@ pub struct InkCtx {
     pub backdrop: Backdrop,
     pub w: f32,
     pub h: f32,
+    /// Draft quality: coarser fill steps and lower derive resolution.
+    pub draft: bool,
+    /// Bumped whenever existing marks are transformed in place (lens).
+    pub lens_epoch: u32,
+}
+
+/// Evaluation options for live editing: draft quality, cancellation and
+/// incremental mark streaming.
+#[derive(Clone, Default)]
+pub struct InkOpts {
+    pub draft: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 pub struct InkProgram {
@@ -236,6 +250,20 @@ pub fn run_ink_with(
     h: f32,
     overrides: &[(String, f32)],
 ) -> Result<InkProgram, String> {
+    run_ink_stream(src, w, h, overrides, &InkOpts::default(), &mut |_, _| {})
+}
+
+/// Evaluate an Ink program and stream the marks after every top-level form
+/// that produced or changed marks. `on_marks` always receives the complete
+/// mark list so far, so a live viewer can simply replace its preview.
+pub fn run_ink_stream(
+    src: &str,
+    w: f32,
+    h: f32,
+    overrides: &[(String, f32)],
+    opts: &InkOpts,
+    on_marks: &mut dyn FnMut(&[Mark], &Backdrop),
+) -> Result<InkProgram, String> {
     let forms = parse_all(src)?;
     let root = Env::new(None);
     Env::set(&root, "W", Value::Num(w));
@@ -253,9 +281,28 @@ pub fn run_ink_with(
             .unwrap_or(p.default);
         Env::set(&root, &p.name, Value::Num(v));
     }
-    let mut ctx = InkCtx { marks: Vec::new(), backdrop: Backdrop::default(), w, h };
+    let mut ctx = InkCtx {
+        marks: Vec::new(),
+        backdrop: Backdrop::default(),
+        w,
+        h,
+        draft: opts.draft,
+        lens_epoch: 0,
+    };
+    let mut last_len = 0usize;
+    let mut last_epoch = 0u32;
     for form in &forms {
+        if let Some(c) = &opts.cancel {
+            if c.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+        }
         eval(form, &root, &mut ctx)?;
+        if ctx.marks.len() != last_len || ctx.lens_epoch != last_epoch {
+            last_len = ctx.marks.len();
+            last_epoch = ctx.lens_epoch;
+            on_marks(&ctx.marks, &ctx.backdrop);
+        }
     }
     Ok(InkProgram { marks: ctx.marks, backdrop: ctx.backdrop, w, h })
 }
@@ -943,6 +990,7 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let f = ffield(0)?;
             let color = fcol(1)?;
             let step = fnum(2)?;
+            let step = if ctx.draft { (step * 2.6).max(2.4) } else { step };
             let tau = fnum(3)?;
             let b = (fnum(4)?, fnum(5)?, fnum(6)?, fnum(7)?);
             let ms = fill_field(&f, b, step, color, Role::Flat, tau);
@@ -955,6 +1003,7 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let f = ffield(1)?;
             let color = fcol(2)?;
             let step = fnum(3)?;
+            let step = if ctx.draft { (step * 2.6).max(2.4) } else { step };
             let tau = fnum(4)?;
             let b = (fnum(5)?, fnum(6)?, fnum(7)?, fnum(8)?);
             let ms = fill_field(&f, b, step, color, role, tau);
@@ -1341,6 +1390,7 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
                 reach,
             );
             lens.apply_all(&mut ctx.marks);
+    ctx.lens_epoch = ctx.lens_epoch.wrapping_add(1);
             Ok(Value::Nil)
         }
 
@@ -1357,7 +1407,14 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
                 cx: fnum(5)?,
                 cy: fnum(6)?,
                 res: match a.get(7) {
-                    Some(v) => as_num(v)?.round().max(48.0) as usize,
+                    Some(v) => {
+                        let r = as_num(v)?.round().max(48.0);
+                        if ctx.draft {
+                            (r * 0.55).round().max(96.0) as usize
+                        } else {
+                            r as usize
+                        }
+                    }
                     None => 280,
                 },
             };

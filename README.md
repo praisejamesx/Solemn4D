@@ -52,19 +52,32 @@ byte-identical marks, raster and SVG. The engine knows nothing about heads.
   and pen gestures become variable-width ribbons from the same pressure
   envelope and nib. Layer order, visibility and opacity are honoured.
 - The FORM panel (`FORM /` in the top bar, or the FORM tab) exposes the
-  `@param` sliders, replay/speed for the stroke-order unfold, object-level mark
-  editing (select/drag knots, erase, undo/redo) and layer controls.
+  `@param` sliders, object-level mark editing (select/drag knots, erase,
+  undo/redo) and layer controls.
+- **Live evaluation.** Derivation runs on a worker thread and streams marks:
+  the canvas repaints as the interpreter emits each form (no replay or
+  stroke-order animation). Edits — slider drags or a saved Ink file — run a
+  coarse draft pass immediately (coarser fill steps, lower derive resolution)
+  and a full-quality pass automatically once editing settles. The Ink source
+  is read from disk at runtime (`SOLEMN_INK` overrides `ink/head_form.ink`), so
+  editing Ink never requires rebuilding the app: save the file and the plate
+  updates in place.
 
 ### Headless
 
 ```powershell
 cargo run -p solemn-engine --example head_derive -- --out export/head_test.png
+cargo run -p solemn-engine --example head_derive -- --draft --out export/preview.png
+cargo run -p solemn-engine --example head_derive -- --draft --watch --out export/live.png
 cargo run -p solemn-engine --example head_derive -- --widen 0.07 --lengthen -0.05 --out export/head_lens.png
+cargo run -p solemn-engine --example head_derive -- --check --out export/head_test.png
 ```
 
-Writes `head_test.png` (2x), `head_test_raw.png` (1x), `head_test.svg` and
-`head_test.plate.json`, and self-checks that the saved plate re-renders a
-bit-identical raster and SVG.
+`--draft` writes a half-resolution preview in about half a second; `--watch`
+re-renders whenever the Ink file changes; `--check` additionally writes
+`head_test.plate.json` and self-checks that the saved plate re-renders a
+bit-identical raster and SVG. A full run writes `<out>` (2x supersampled),
+`<out>_raw.png` (1x) and `<out>.svg`.
 
 ### Shortcuts
 

@@ -26,7 +26,7 @@ pub enum F {
     Inter(Box<F>, Box<F>),
     Shift(Box<F>, V2),
     Scale(Box<F>, f32),
-    Map(std::rc::Rc<dyn Fn(V2) -> V2>, Box<F>),
+    Map(std::sync::Arc<dyn Fn(V2) -> V2 + Send + Sync>, Box<F>),
 }
 
 impl F {
@@ -67,8 +67,8 @@ impl F {
         F::Scale(Box::new(f), s)
     }
     /// Pullback by a point map: the new field evaluates the old one at g(p).
-    pub fn new_map(f: F, g: impl Fn(V2) -> V2 + 'static) -> F {
-        F::Map(std::rc::Rc::new(g), Box::new(f))
+    pub fn new_map(f: F, g: impl Fn(V2) -> V2 + Send + Sync + 'static) -> F {
+        F::Map(std::sync::Arc::new(g), Box::new(f))
     }
 
     /// Signed field: negative inside.
@@ -297,12 +297,34 @@ pub fn contours(f: &F, b: (f32, f32, f32, f32), step: f32) -> Vec<Vec<V2>> {
     }
     let gw = nx + 1;
     let mut vals = vec![0.0f32; (nx + 1) * (ny + 1)];
-    for j in 0..=ny {
-        let y = y0 + j as f32 * step;
-        for i in 0..=nx {
-            let x = x0 + i as f32 * step;
-            vals[j * gw + i] = f.eval(V2::new(x, y));
+    // Sample the field on the grid. Rows are independent, so large grids are
+    // split across threads; the result is bit-identical to the sequential loop.
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    if threads <= 1 || (nx + 1) * (ny + 1) < 16_000 {
+        for j in 0..=ny {
+            let y = y0 + j as f32 * step;
+            for i in 0..=nx {
+                let x = x0 + i as f32 * step;
+                vals[j * gw + i] = f.eval(V2::new(x, y));
+            }
         }
+    } else {
+        let rows = ny + 1;
+        let per = (rows + threads - 1) / threads;
+        std::thread::scope(|scope| {
+            for (ci, chunk) in vals.chunks_mut(per * gw).enumerate() {
+                let j0 = ci * per;
+                scope.spawn(move || {
+                    for (r, row) in chunk.chunks_mut(gw).enumerate() {
+                        let y = y0 + (j0 + r) as f32 * step;
+                        for (i, cell) in row.iter_mut().enumerate() {
+                            let x = x0 + i as f32 * step;
+                            *cell = f.eval(V2::new(x, y));
+                        }
+                    }
+                });
+            }
+        });
     }
     let mut adj: BTreeMap<EdgeId, Vec<EdgeId>> = BTreeMap::new();
     let mut pos: BTreeMap<EdgeId, V2> = BTreeMap::new();

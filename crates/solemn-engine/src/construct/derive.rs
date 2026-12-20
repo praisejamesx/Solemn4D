@@ -491,10 +491,13 @@ fn build_gbuffer(form: &Sdf3, cam: Camera) -> GBuffer {
     // March from far toward the camera: view z from +z_far down.
     let z_far = 4.0f32;
 
-    for j in 0..gh {
+    // Each row of the G-buffer is independent: march rows in parallel and
+    // write straight into disjoint row slices (deterministic, no merge step).
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    let row = |j: usize, drow: &mut [f32], nrow: &mut [V3], hrow: &mut [bool]| {
+        let vy = view.vy1 - (j as f32 + 0.5) / gh as f32 * vh;
         for i in 0..gw {
             let vx = view.vx0 + (i as f32 + 0.5) / gw as f32 * vw;
-            let vy = view.vy1 - (j as f32 + 0.5) / gh as f32 * vh;
             let mut t = 0.0f32;
             let mut found = false;
             while t < 8.0 {
@@ -513,11 +516,35 @@ fn build_gbuffer(form: &Sdf3, cam: Camera) -> GBuffer {
             let vz = z_far - t;
             let ph = view_to_head(v3(vx, vy, vz), cam.yaw, cam.pitch);
             let g = head_to_view(form.grad(ph), cam.yaw, cam.pitch);
-            let k = j * gw + i;
-            hit[k] = true;
-            depth[k] = vz;
-            nrm[k] = g;
+            hrow[i] = true;
+            drow[i] = vz;
+            nrow[i] = g;
         }
+    };
+    if threads <= 1 || gh < 8 {
+        for j in 0..gh {
+            let k = j * gw;
+            row(j, &mut depth[k..k + gw], &mut nrm[k..k + gw], &mut hit[k..k + gw]);
+        }
+    } else {
+        let per = (gh + threads - 1) / threads;
+        std::thread::scope(|scope| {
+            for (ci, ((dchunk, nchunk), hchunk)) in depth
+                .chunks_mut(per * gw)
+                .zip(nrm.chunks_mut(per * gw))
+                .zip(hit.chunks_mut(per * gw))
+                .enumerate()
+            {
+                let j0 = ci * per;
+                let rows = dchunk.len() / gw;
+                scope.spawn(move || {
+                    for r in 0..rows {
+                        let k = r * gw;
+                        row(j0 + r, &mut dchunk[k..k + gw], &mut nchunk[k..k + gw], &mut hchunk[k..k + gw]);
+                    }
+                });
+            }
+        });
     }
 
     GBuffer { w: gw, h: gh, depth, nrm, hit, view, light }

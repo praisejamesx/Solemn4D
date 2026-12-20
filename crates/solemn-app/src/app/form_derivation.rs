@@ -8,10 +8,14 @@ use eframe::egui::{Pos2, Rect};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use solemn_engine::construct::fieldlang::Backdrop;
-use solemn_engine::construct::inklang::{parse_params, run_ink_with, InkParam};
+use solemn_engine::construct::inklang::{parse_params, run_ink_stream, InkOpts, InkParam};
 use solemn_engine::construct::plate::{Plate, PLATE_VERSION};
 use solemn_engine::construct::raster::rasterize_mark_into;
 use solemn_engine::construct::{Mark, Path, Role, Segment, V2};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const FORM_W: f32 = 1190.0;
 pub const FORM_H: f32 = 1400.0;
@@ -184,6 +188,158 @@ fn with_op(m: &Mark, op: f32) -> Mark {
 const IW: u32 = FORM_W as u32;
 const IH: u32 = FORM_H as u32;
 
+/// Layer state handed to the background renderer.
+#[derive(Clone, Copy)]
+struct LayerState {
+    vis: [bool; 6],
+    op: [f32; 6],
+    order: [usize; 6],
+}
+
+/// Messages sent from the evaluation worker to the UI thread.
+enum EvalMsg {
+    /// Incremental preview while the interpreter is still running.
+    Preview { gen: u64, marks: Vec<Mark>, backdrop: Backdrop, img: RgbaImage },
+    /// Final, role-ordered render of the completed derivation.
+    Done { gen: u64, marks: Vec<Mark>, backdrop: Backdrop, img: RgbaImage, ms: f32, draft: bool },
+    Failed { gen: u64, err: String, draft: bool },
+}
+
+/// Cheap fingerprint of a mark prefix, used to notice in-place transforms
+/// (the lens rewrites every mark emitted before it).
+fn marks_fingerprint(ms: &[Mark]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    for m in ms {
+        mix(m.tau.to_bits() as u64);
+        mix(layer_of(m.role) as u64);
+        mix(m.fill as u64);
+        mix(m.path.segments.len() as u64);
+        for c in m.color {
+            mix(c.to_bits() as u64);
+        }
+        if let Some(s) = m.path.segments.first() {
+            let p = match s {
+                Segment::Line { from, .. } => *from,
+                Segment::Cubic { p0, .. } => *p0,
+            };
+            mix(p.x.to_bits() as u64);
+            mix(p.y.to_bits() as u64);
+        }
+    }
+    h
+}
+
+fn render_layered(marks: &[Mark], backdrop: &Backdrop, ls: &LayerState) -> RgbaImage {
+    let mut img = RgbaImage::new(IW, IH);
+    backdrop.paint(&mut img, 1.0, FORM_W, FORM_H, 1.0, 1.0);
+    for li in 0..6 {
+        let l = ls.order[li];
+        if !ls.vis[l] {
+            continue;
+        }
+        let op = ls.op[l];
+        for m in marks {
+            if layer_of(m.role) != l {
+                continue;
+            }
+            if (op - 1.0).abs() < 1e-4 {
+                rasterize_mark_into(m, &mut img);
+            } else {
+                rasterize_mark_into(&with_op(m, op), &mut img);
+            }
+        }
+    }
+    img
+}
+
+/// Background derivation: evaluate Ink (streaming marks as the interpreter
+/// emits them), paint a live preview incrementally, then produce the final
+/// role-ordered raster. Nothing here touches the UI thread.
+fn eval_worker(
+    gen: u64,
+    src: String,
+    ov: Vec<(String, f32)>,
+    draft: bool,
+    ls: LayerState,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<EvalMsg>,
+) {
+    let t0 = Instant::now();
+    let opts = InkOpts { draft, cancel: Some(cancel.clone()) };
+    let mut img = RgbaImage::new(IW, IH);
+    let mut painted = 0usize;
+    let mut painted_fp: u64 = 0;
+    let mut bg_done = false;
+    let mut last_send = Instant::now() - Duration::from_millis(500);
+    let res = run_ink_stream(&src, FORM_W, FORM_H, &ov, &opts, &mut |marks, bd| {
+        // Only the draft pass streams previews; the full pass just produces
+        // the final image so the canvas never drops back to a partial frame.
+        if !draft || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        // In-place transforms (lens) rewrite the already-painted prefix; if it
+        // changed, restart the preview image from the backdrop.
+        let prefix = painted.min(marks.len());
+        let fp = marks_fingerprint(&marks[..prefix]);
+        if marks.len() < painted || fp != painted_fp {
+            img = RgbaImage::new(IW, IH);
+            bd.paint(&mut img, 1.0, FORM_W, FORM_H, 1.0, 1.0);
+            bg_done = true;
+            painted = 0;
+        } else if !bg_done {
+            bd.paint(&mut img, 1.0, FORM_W, FORM_H, 1.0, 1.0);
+            bg_done = true;
+        }
+        for m in &marks[painted..] {
+            let l = layer_of(m.role);
+            if ls.vis[l] {
+                rasterize_mark_into(&with_op(m, ls.op[l]), &mut img);
+            }
+        }
+        painted = marks.len();
+        painted_fp = marks_fingerprint(marks);
+        if last_send.elapsed() >= Duration::from_millis(45) {
+            tx.send(EvalMsg::Preview {
+                gen,
+                marks: marks.to_vec(),
+                backdrop: bd.clone(),
+                img: img.clone(),
+            })
+            .ok();
+            last_send = Instant::now();
+        }
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    match res {
+        Ok(prog) => {
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let final_img = render_layered(&prog.marks, &prog.backdrop, &ls);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            tx.send(EvalMsg::Done {
+                gen,
+                marks: prog.marks,
+                backdrop: prog.backdrop,
+                img: final_img,
+                ms,
+                draft,
+            })
+            .ok();
+        }
+        Err(e) if e == "cancelled" => {}
+        Err(e) => {
+            tx.send(EvalMsg::Failed { gen, err: e, draft }).ok();
+        }
+    }
+}
+
 /// The live Form → Project → Select → Hand derivation state.
 pub struct FormDerivation {
     // Source
@@ -212,19 +368,20 @@ pub struct FormDerivation {
     img_ok: bool,
     tex: Option<egui::TextureHandle>,
     tex_ok: bool,
-    // Unfold animation (marks appear in tau order)
-    pub anim: bool,
-    pub anim_speed: f32,
-    anim_active: bool,
-    anim_cursor: usize,
-    anim_order: Vec<usize>,
-    anim_clock: f32,
     // Status
     pub status: String,
     pub error: Option<String>,
     pub eval_ms: f32,
     pub live_reload: bool,
     mtime: Option<std::time::SystemTime>,
+    // Async live evaluation (worker thread: streaming preview → draft → full)
+    eval_gen: u64,
+    eval_rx: Option<Receiver<EvalMsg>>,
+    eval_cancel: Option<Arc<AtomicBool>>,
+    eval_busy: bool,
+    eval_pending: Option<bool>,
+    eval_want_full: bool,
+    eval_dirty_at: Option<Instant>,
 }
 
 impl FormDerivation {
@@ -251,27 +408,38 @@ impl FormDerivation {
             img_ok: false,
             tex: None,
             tex_ok: false,
-            anim: true,
-            anim_speed: 70.0,
-            anim_active: false,
-            anim_cursor: 0,
-            anim_order: Vec::new(),
-            anim_clock: 0.0,
             status: String::new(),
             error: None,
             eval_ms: 0.0,
             live_reload: true,
             mtime: None,
+            eval_gen: 0,
+            eval_rx: None,
+            eval_cancel: None,
+            eval_busy: false,
+            eval_pending: None,
+            eval_want_full: false,
+            eval_dirty_at: None,
         }
     }
 
     pub fn new() -> Self {
         let mut s = Self::blank();
-        s.load(
-            "FORM: HEAD",
-            include_str!("../../../../ink/head_form.ink"),
-            Some("ink/head_form.ink".to_string()),
-        );
+        // Read the Ink source from disk at runtime (SOLEMN_INK overrides the
+        // path). No compile-time embedding: editing ink never rebuilds the app,
+        // and `maybe_hot_reload` picks up every save.
+        let path = std::env::var("SOLEMN_INK").unwrap_or_else(|_| "ink/head_form.ink".to_string());
+        match std::fs::read_to_string(&path) {
+            Ok(src) => s.load("FORM: HEAD", &src, Some(path)),
+            Err(e) => {
+                s.name = "FORM: HEAD".to_string();
+                s.path = Some(path.clone());
+                s.status = "NO SOURCE".to_string();
+                s.error = Some(format!(
+                    "cannot read {path}: {e} (run from the repo root or set SOLEMN_INK)"
+                ));
+            }
+        }
         s
     }
 
@@ -326,7 +494,6 @@ impl FormDerivation {
         s.error = None;
         s.status = format!("{} MARKS · RESTORED", s.marks.len());
         s.invalidate_all();
-        s.start_anim();
         s
     }
 
@@ -359,29 +526,148 @@ impl FormDerivation {
         self.order = [0, 1, 2, 3, 4, 5];
         self.drag = FormDrag::default();
         self.invalidate_all();
-        self.eval();
+        self.error = None;
+        self.mark_dirty();
     }
 
-    pub fn eval(&mut self) {
+    fn layer_state(&self) -> LayerState {
+        LayerState { vis: self.vis, op: self.op, order: self.order }
+    }
+
+    fn cancel_eval(&mut self) {
+        if let Some(c) = &self.eval_cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.eval_gen = self.eval_gen.wrapping_add(1);
+        self.eval_rx = None;
+        self.eval_busy = false;
+        self.eval_pending = None;
+    }
+
+    /// Mark the source/params as changed: stream a draft derivation right away
+    /// and schedule a full-quality pass once editing settles. Never blocks.
+    pub fn mark_dirty(&mut self) {
+        self.eval_dirty_at = Some(Instant::now());
+        self.eval_want_full = true;
+        self.eval_pending = Some(true);
+    }
+
+    fn spawn_eval(&mut self, draft: bool) {
+        let gen = self.eval_gen.wrapping_add(1);
+        self.eval_gen = gen;
+        if let Some(c) = &self.eval_cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.eval_cancel = Some(cancel.clone());
+        let (tx, rx) = channel();
+        self.eval_rx = Some(rx);
+        self.eval_busy = true;
+        self.error = None;
+        if draft {
+            self.status = "DERIVING…".to_string();
+        }
         let ov: Vec<(String, f32)> = self
             .params
             .iter()
             .map(|(p, v)| (p.name.clone(), *v))
             .collect();
-        let t = std::time::Instant::now();
-        match run_ink_with(&self.src, FORM_W, FORM_H, &ov) {
-            Ok(prog) => {
-                self.marks = prog.marks;
-                self.backdrop = prog.backdrop;
+        let src = self.src.clone();
+        let ls = self.layer_state();
+        std::thread::spawn(move || eval_worker(gen, src, ov, draft, ls, cancel, tx));
+    }
+
+    /// Pump the evaluation worker and schedule draft/full passes. Call once
+    /// per frame from the app update; never blocks the UI thread.
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        let mut disconnected = false;
+        if let Some(rx) = self.eval_rx.take() {
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => self.apply_msg(msg),
+                    Err(TryRecvError::Empty) => {
+                        self.eval_rx = Some(rx);
+                        break;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.eval_busy = false;
+        }
+        if self.eval_busy {
+            if self.eval_pending.is_some() {
+                // A newer change arrived while the worker is busy: cancel it
+                // so the queued pass starts promptly.
+                if let Some(c) = &self.eval_cancel {
+                    c.store(true, Ordering::Relaxed);
+                }
+            }
+        } else if let Some(draft) = self.eval_pending.take() {
+            self.spawn_eval(draft);
+        } else if self.eval_want_full
+            && self
+                .eval_dirty_at
+                .map(|t| t.elapsed() >= Duration::from_millis(260))
+                .unwrap_or(false)
+        {
+            self.eval_want_full = false;
+            self.spawn_eval(false);
+        }
+        if self.eval_busy || self.eval_pending.is_some() || self.eval_want_full || self.live_reload {
+            ctx.request_repaint_after(Duration::from_millis(if self.eval_busy { 16 } else { 90 }));
+        }
+    }
+
+    fn apply_msg(&mut self, msg: EvalMsg) {
+        match msg {
+            EvalMsg::Preview { gen, marks, backdrop, img } => {
+                if gen != self.eval_gen {
+                    return;
+                }
+                self.marks = marks;
+                self.backdrop = backdrop;
+                self.img = img;
+                self.img_ok = true;
+                self.base_ok = false;
+                self.tex_ok = false;
+                self.sel = None;
+            }
+            EvalMsg::Done { gen, marks, backdrop, img, ms, draft } => {
+                if gen != self.eval_gen {
+                    return;
+                }
+                self.marks = marks;
+                self.backdrop = backdrop;
+                self.img = img;
+                self.img_ok = true;
+                self.base_ok = false;
+                self.tex_ok = false;
+                self.eval_busy = false;
                 self.sel = None;
                 self.error = None;
-                self.eval_ms = t.elapsed().as_secs_f32() * 1000.0;
-                self.status = format!("{} MARKS · {:.0} MS", self.marks.len(), self.eval_ms);
-                self.start_anim();
+                self.eval_ms = ms;
+                self.status = format!(
+                    "{}{} MARKS · {:.0} MS",
+                    if draft { "DRAFT · " } else { "" },
+                    self.marks.len(),
+                    ms
+                );
             }
-            Err(e) => {
-                self.status = format!("ERROR · {e}");
-                self.error = Some(e);
+            EvalMsg::Failed { gen, err, draft } => {
+                if gen != self.eval_gen {
+                    return;
+                }
+                self.eval_busy = false;
+                if err == "cancelled" {
+                    return;
+                }
+                self.status = format!("{}ERROR · {err}", if draft { "DRAFT · " } else { "" });
+                self.error = Some(err);
             }
         }
     }
@@ -407,7 +693,6 @@ impl FormDerivation {
     }
 
     pub fn push_undo(&mut self) {
-        self.anim_active = false;
         self.base_ok = false;
         self.img_ok = false;
         if self.undo.len() >= 80 {
@@ -418,87 +703,8 @@ impl FormDerivation {
     }
 
     pub fn invalidate_all(&mut self) {
-        self.anim_active = false;
         self.base_ok = false;
         self.img_ok = false;
-    }
-
-    /// (Re)start the stroke-by-stroke unfold so the drawing appears in tau order.
-    pub fn restart_anim(&mut self) {
-        self.start_anim();
-    }
-
-    fn start_anim(&mut self) {
-        if !self.anim || self.marks.is_empty() {
-            self.anim_active = false;
-            self.base_ok = false;
-            self.img_ok = false;
-            return;
-        }
-        let mut order: Vec<usize> = (0..self.marks.len()).collect();
-        order.sort_by(|&a, &b| {
-            self.marks[a]
-                .tau
-                .partial_cmp(&self.marks[b].tau)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        self.anim_order = order;
-        self.anim_cursor = 0;
-        self.anim_clock = 0.0;
-        self.anim_active = true;
-        let mut img = RgbaImage::new(IW, IH);
-        self.backdrop.paint(&mut img, 1.0, FORM_W, FORM_H, 1.0, 1.0);
-        self.img = img;
-        self.base_ok = false;
-        self.img_ok = false;
-        self.tex_ok = false;
-    }
-
-    fn step_anim(&mut self, ctx: &egui::Context) {
-        let dt = ctx.input(|i| i.stable_dt.min(0.1));
-        self.anim_clock += dt;
-        let want = ((self.anim_clock * self.anim_speed) as usize).min(self.anim_order.len());
-        let mut batch: Vec<Mark> = Vec::new();
-        while self.anim_cursor < want {
-            let idx = self.anim_order[self.anim_cursor];
-            self.anim_cursor += 1;
-            if let Some(m) = self.marks.get(idx) {
-                let l = layer_of(m.role);
-                if self.vis[l] {
-                    batch.push(with_op(m, self.op[l]));
-                }
-            }
-        }
-        for m in &batch {
-            rasterize_mark_into(m, &mut self.img);
-        }
-        if !batch.is_empty() {
-            self.tex_ok = false;
-        }
-        if self.anim_cursor >= self.anim_order.len() {
-            self.anim_active = false;
-            self.base_ok = false;
-            self.img_ok = false;
-        } else {
-            ctx.request_repaint();
-        }
-        if !self.tex_ok {
-            let ci = egui::ColorImage::from_rgba_unmultiplied(
-                [IW as usize, IH as usize],
-                self.img.as_raw(),
-            );
-            match &mut self.tex {
-                Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
-                None => {
-                    self.tex = Some(ctx.load_texture(
-                        "form_derivation_doc",
-                        ci,
-                        egui::TextureOptions::LINEAR,
-                    ))
-                }
-            }
-            self.tex_ok = true;
-        }
     }
 
     // ── engine raster rendering ─────────────────────────────────────────────
@@ -535,20 +741,22 @@ impl FormDerivation {
         rasterize_mark_into(&mm, &mut self.img);
     }
 
+    /// Synchronous raster for manual mark edits (worker images arrive with
+    /// `img_ok` already set and skip this path).
     fn refresh(&mut self) {
+        if self.img_ok {
+            return;
+        }
         if !self.base_ok {
             self.base = self.render_except(self.sel);
             self.base_ok = true;
-            self.img_ok = false;
         }
-        if !self.img_ok {
-            self.img = self.base.clone();
-            if let Some(i) = self.sel {
-                self.draw_one(i);
-            }
-            self.img_ok = true;
-            self.tex_ok = false;
+        self.img = self.base.clone();
+        if let Some(i) = self.sel {
+            self.draw_one(i);
         }
+        self.img_ok = true;
+        self.tex_ok = false;
     }
 
     fn upload(&mut self, ctx: &egui::Context) {
@@ -571,10 +779,6 @@ impl FormDerivation {
 
     /// Ensure the raster is up to date and return its GPU texture.
     pub fn texture(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        if self.anim_active {
-            self.step_anim(ctx);
-            return self.tex.as_ref();
-        }
         self.refresh();
         self.upload(ctx);
         self.tex.as_ref()
@@ -639,13 +843,9 @@ impl FormDerivation {
                             (p, v)
                         })
                         .collect();
-                    self.eval();
-                    if let Some(err) = &self.error {
-                        let e = err.clone();
-                        self.status = format!("RELOAD ERROR · {e}");
-                    } else {
-                        self.status = format!("RELOADED · {}", self.status);
-                    }
+                    self.error = None;
+                    self.status = "RELOADED · DERIVING…".to_string();
+                    self.mark_dirty();
                 }
             }
         }
