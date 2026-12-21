@@ -445,6 +445,14 @@ impl SolemnApp {
         app.kernel_refresh_images();
         app.status = "READY // BLANK CANVAS".to_string();
         if std::env::var_os("SOLEMN_INK").is_some() {
+            // Live drawing demo: land directly on the FORM plate with the
+            // select tool armed, not inside the legacy Ink Studio.
+            app.tool = Tool::FormEdit;
+            app.right_tab = RightTab::Form;
+            app.show_inspector = true;
+            app.status = "FORM // LIVE INK".to_string();
+        }
+        if std::env::var_os("SOLEMN_STUDIO").is_some() {
             app.ink_mode = true;
         }
         if std::env::var_os("SOLEMN4D_TERM").is_some() {
@@ -733,7 +741,7 @@ impl SolemnApp {
     }
 
     pub fn screen_to_form_page(&self, p: Pos2) -> solemn_engine::construct::V2 {
-        self.form.screen_to_form_page(self.page_rect(), p)
+        self.form.screen_to_form_page(self.canvas_rect, p)
     }
 
     pub fn page_rect(&self) -> Rect {
@@ -1225,11 +1233,20 @@ impl SolemnApp {
         ui.horizontal_wrapped(|ui| {
             let erase_active =
                 self.tool == Tool::FormEdit && matches!(self.form.drag, form_derivation::FormDrag::Erase);
-            if mini_button(ui, "SELECT / DRAG", self.tool == Tool::FormEdit && !erase_active)
+            let brush_active =
+                self.tool == Tool::FormEdit && matches!(self.form.drag, form_derivation::FormDrag::Brush);
+            if mini_button(ui, "SELECT / DRAG", self.tool == Tool::FormEdit && !erase_active && !brush_active)
                 .clicked()
             {
                 self.tool = Tool::FormEdit;
                 self.form.drag = form_derivation::FormDrag::None;
+            }
+            if mini_button(ui, "BRUSH", brush_active)
+                .on_hover_text("Draw on the plate: the stroke is appended to the Ink source as a (gesture ...) form and re-evaluated")
+                .clicked()
+            {
+                self.tool = Tool::FormEdit;
+                self.form.drag = form_derivation::FormDrag::Brush;
             }
             if mini_button(ui, "ERASE", erase_active).clicked() {
                 self.tool = Tool::FormEdit;
@@ -1240,6 +1257,19 @@ impl SolemnApp {
             }
             if mini_button(ui, "REDO", false).clicked() {
                 self.form.redo();
+            }
+            if mini_button(ui, "CLEAR", false)
+                .on_hover_text("Blank the canvas: drops marks and writes a blank Ink source")
+                .clicked()
+            {
+                self.form.clear_canvas();
+                self.tool = Tool::FormEdit;
+            }
+            if mini_button(ui, "DELETE", self.form.sel.is_some())
+                .on_hover_text("Delete the selected mark")
+                .clicked()
+            {
+                self.form.delete_selected();
             }
         });
         if let Some(i) = self.form.sel {

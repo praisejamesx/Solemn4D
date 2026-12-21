@@ -757,6 +757,7 @@ pub mod constraint;
 pub mod field;
 pub mod fieldlang;
 pub mod inklang;
+pub mod inkout;
 pub mod figure;
 pub mod line_select;
 pub mod skeleton;

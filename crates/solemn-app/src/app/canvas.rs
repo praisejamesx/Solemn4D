@@ -143,11 +143,6 @@ impl SolemnApp {
                 }
                 }
 
-                // Form derivation: render derived marks on the page.
-                if !self.form.marks.is_empty() {
-                    self.draw_form(&painter, rect, ctx);
-                }
-
                 // Guides.
                 let page_rect = self.page_rect();
                 if !self.redraw_focus && self.show_grid {
@@ -781,6 +776,14 @@ impl SolemnApp {
                 if matches!(self.drag, DragState::Pan) {
                     ui.ctx().output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
                 }
+
+                // FORM plate owns the canvas in live drawing mode: cover the
+                // legacy comic page and draw the derived plate centered on the
+                // workspace, even with zero marks (CLEAR leaves clean paper).
+                if !self.form.marks.is_empty() || self.tool == Tool::FormEdit {
+                    self.draw_form(&painter, rect, ctx);
+                    self.form_toolbar(ctx, rect.left_top() + egui::vec2(12.0, 12.0));
+                }
             });
     }
 
@@ -881,8 +884,14 @@ impl SolemnApp {
                     Tool::FormEdit => {
                         if let Some(screen) = pointer_screen {
                             let form_page = self.screen_to_form_page(screen);
-                            let tol = 8.0 / self.form.page_scale(self.page_rect()).max(0.01);
-                            if matches!(self.form.drag, FormDrag::Erase) {
+                            let tol = 8.0 / self.form.page_scale(self.canvas_rect).max(0.01);
+                            if matches!(self.form.drag, FormDrag::Brush) {
+                                // Hand → Ink: collect the stroke in form-page
+                                // coordinates; it becomes a `(gesture …)` form
+                                // on release.
+                                self.form.hand_stroke.clear();
+                                self.form.hand_stroke.push(form_page);
+                            } else if matches!(self.form.drag, FormDrag::Erase) {
                                 if let Some(idx) = self.form.hit(form_page, tol) {
                                     self.form.push_undo();
                                     self.form.erase_index(idx);
@@ -1063,7 +1072,7 @@ impl SolemnApp {
 
                 // FormDrag handling (form-page coordinates)
                 let form_pt = pointer_screen.map(|p| self.screen_to_form_page(p));
-                let form_tol = 8.0 / self.form.page_scale(self.page_rect()).max(0.01);
+                let form_tol = 8.0 / self.form.page_scale(self.canvas_rect).max(0.01);
                 match &mut self.form.drag {
                     FormDrag::Pan => {
                         self.pan += ui.input(|i| i.pointer.delta());
@@ -1100,6 +1109,19 @@ impl SolemnApp {
                                 } else {
                                     break;
                                 }
+                            }
+                        }
+                    }
+                    FormDrag::Brush => {
+                        if let Some(page) = form_pt {
+                            let far = self
+                                .form
+                                .hand_stroke
+                                .last()
+                                .map(|l| l.sub(page).len() >= 2.0)
+                                .unwrap_or(true);
+                            if far && self.form.hand_stroke.len() < 512 {
+                                self.form.hand_stroke.push(page);
                             }
                         }
                     }
@@ -1159,8 +1181,16 @@ impl SolemnApp {
             }
             self.drag = DragState::None;
 
-            // Reset form drag (erase is a sticky tool mode; keep it)
-            if matches!(self.form.drag, FormDrag::Erase) {
+            // Hand → Ink: a stroke drawn on the plate is appended to the Ink
+            // source and re-evaluated like any other edit.
+            if matches!(self.form.drag, FormDrag::Brush) {
+                if let Some(line) = self.form.commit_hand_stroke() {
+                    self.status = format!("HAND → INK · {} CHARS", line.len());
+                }
+            }
+
+            // Reset form drag (erase and brush are sticky tool modes; keep them)
+            if matches!(self.form.drag, FormDrag::Erase | FormDrag::Brush) {
                 self.form.invalidate_all();
             } else {
                 self.form.drag = FormDrag::None;
@@ -1168,6 +1198,21 @@ impl SolemnApp {
         }
 
         if response.clicked() {
+            if self.tool == Tool::FormEdit
+                && !matches!(self.form.drag, FormDrag::Brush | FormDrag::Erase)
+            {
+                if let Some(screen) = pointer_screen {
+                    let form_page = self.screen_to_form_page(screen);
+                    let tol = 8.0 / self.form.page_scale(self.canvas_rect).max(0.01);
+                    self.form.sel = self.form.hit(form_page, tol);
+                    self.form.drag = FormDrag::None;
+                    self.form.invalidate_all();
+                    self.status = match self.form.sel {
+                        Some(i) => format!("SELECT MARK {i}"),
+                        None => "DESELECT".to_string(),
+                    };
+                }
+            }
             if let Some(page) = pointer_page {
                 match self.tool {
                     Tool::Select | Tool::Move => {
@@ -1785,11 +1830,66 @@ fn layer_of(r: Role) -> usize {
 
 impl SolemnApp {
     /// Render the form derivation raster (engine paper + pen) onto the canvas.
-    fn draw_form(&mut self, painter: &egui::Painter, _rect: Rect, ctx: &egui::Context) {
-        if self.form.marks.is_empty() {
-            return;
-        }
-        let page_rect = self.page_rect();
+    fn form_toolbar(&mut self, ctx: &egui::Context, pos: Pos2) {
+        egui::Area::new(egui::Id::new("form_toolbar"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(theme::SURFACE)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::PRIMARY_RED))
+                    .inner_margin(egui::Margin::symmetric(5.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let erase_active = self.tool == Tool::FormEdit
+                                && matches!(self.form.drag, FormDrag::Erase);
+                            let brush_active = self.tool == Tool::FormEdit
+                                && matches!(self.form.drag, FormDrag::Brush);
+                            if crate::app::panels::mini_button(
+                                ui,
+                                "SELECT",
+                                self.tool == Tool::FormEdit && !erase_active && !brush_active,
+                            )
+                            .clicked()
+                            {
+                                self.tool = Tool::FormEdit;
+                                self.form.drag = FormDrag::None;
+                            }
+                            if crate::app::panels::mini_button(ui, "BRUSH", brush_active).clicked()
+                            {
+                                self.tool = Tool::FormEdit;
+                                self.form.drag = FormDrag::Brush;
+                            }
+                            if crate::app::panels::mini_button(ui, "ERASE", erase_active).clicked()
+                            {
+                                self.tool = Tool::FormEdit;
+                                self.form.drag = FormDrag::Erase;
+                            }
+                            if crate::app::panels::mini_button(ui, "CLEAR", false).clicked() {
+                                self.form.clear_canvas();
+                                self.tool = Tool::FormEdit;
+                                self.form.drag = FormDrag::None;
+                                self.status = "CANVAS CLEARED".to_string();
+                            }
+                            let has_sel = self.form.sel.is_some();
+                            if crate::app::panels::mini_button(ui, "DELETE", has_sel).clicked()
+                                && has_sel
+                            {
+                                self.form.delete_selected();
+                            }
+                            let guides_on = self.form.vis[1];
+                            if crate::app::panels::mini_button(ui, "GUIDES", guides_on).clicked() {
+                                self.form.vis[1] = !guides_on;
+                                self.form.invalidate_all();
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn draw_form(&mut self, painter: &egui::Painter, rect: Rect, ctx: &egui::Context) {
+        painter.rect_filled(rect, Rounding::ZERO, theme::CANVAS_BG);
+        let page_rect = rect;
         let scale_x = page_rect.width() / FORM_W;
         let scale_y = page_rect.height() / FORM_H;
         let scale = scale_x.min(scale_y);
@@ -1802,6 +1902,24 @@ impl SolemnApp {
         if let Some(tex) = self.form.texture(ctx) {
             let uv = egui::Rect::from_x_y_ranges(0.0..=1.0, 0.0..=1.0);
             painter.image(tex.id(), dst, uv, Color32::WHITE);
+        }
+        // Live overlay for the hand stroke being drawn in FORM mode.
+        if !self.form.hand_stroke.is_empty() {
+            let pts: Vec<Pos2> = self
+                .form
+                .hand_stroke
+                .iter()
+                .map(|p| egui::pos2(offset_x + p.x * scale, offset_y + p.y * scale))
+                .collect();
+            if pts.len() >= 2 {
+                painter.add(egui::Shape::line(
+                    pts.clone(),
+                    Stroke::new(5.0 * scale, Color32::from_rgb(20, 20, 26)),
+                ));
+            }
+            if let Some(&p) = pts.last() {
+                painter.circle_filled(p, 2.6 * scale, Color32::from_rgb(207, 69, 49));
+            }
         }
         if let Some(i) = self.form.sel {
             if let Some(m) = self.form.marks.get(i).cloned() {

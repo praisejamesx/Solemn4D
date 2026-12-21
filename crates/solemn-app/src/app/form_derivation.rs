@@ -38,6 +38,9 @@ pub enum FormDrag {
     Mark { mark: usize, start: V2 },
     Knot { mark: usize, knot: usize },
     Erase,
+    /// Draw a hand stroke on the plate; on release it is appended to the Ink
+    /// source as an ordinary `(gesture …)` form and re-evaluated.
+    Brush,
 }
 
 /// Undo/redo snapshot of the derived mark set.
@@ -109,6 +112,26 @@ pub fn build_path(kind: PathKind, knots: &[V2]) -> Path {
         PathKind::ClosedLine => Path::polygon(knots),
         PathKind::OpenSpline => Path::open_spline(knots),
         PathKind::ClosedSpline => Path::closed_spline(knots),
+    }
+}
+
+/// Ink colour of a hand-drawn stroke (the plate's `ink`).
+const HAND_INK: [f32; 4] = [0.078, 0.078, 0.102, 1.0];
+
+/// Pen used for strokes drawn directly on the plate in FORM mode. Every
+/// parameter is serialized into the `(gesture …)` form, so the Ink file —
+/// not the app — owns the look.
+fn hand_pen() -> solemn_engine::construct::pen::Pen {
+    solemn_engine::construct::pen::Pen {
+        width: 5.0,
+        min_ratio: 0.22,
+        aspect: 0.88,
+        angle: 35f32.to_radians(),
+        drift: 8f32.to_radians(),
+        flow: 0.95,
+        soft: 0.75,
+        wobble: 0.10,
+        dry: 0.02,
     }
 }
 
@@ -358,6 +381,9 @@ pub struct FormDerivation {
     pub op: [f32; 6],
     pub order: [usize; 6],
     pub drag: FormDrag,
+    /// Points of the hand stroke currently being drawn in FORM mode
+    /// (form-page coordinates). Becomes Ink on release.
+    pub hand_stroke: Vec<V2>,
     // History
     undo: Vec<FormSnapshot>,
     redo: Vec<FormSnapshot>,
@@ -400,6 +426,7 @@ impl FormDerivation {
             op: [1.0; 6],
             order: [0, 1, 2, 3, 4, 5],
             drag: FormDrag::default(),
+            hand_stroke: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             base: RgbaImage::new(IW, IH),
@@ -525,6 +552,7 @@ impl FormDerivation {
         self.op = [1.0; 6];
         self.order = [0, 1, 2, 3, 4, 5];
         self.drag = FormDrag::default();
+        self.hand_stroke.clear();
         self.invalidate_all();
         self.error = None;
         self.mark_dirty();
@@ -784,6 +812,68 @@ impl FormDerivation {
         self.tex.as_ref()
     }
 
+    /// Append the in-progress hand stroke to the Ink source as an ordinary
+    /// `(gesture …)` form under the `; @hand` section, write the source back
+    /// to its file, and schedule re-evaluation. Returns the appended form.
+    pub fn commit_hand_stroke(&mut self) -> Option<String> {
+        let raw = std::mem::take(&mut self.hand_stroke);
+        if raw.len() < 2 {
+            return None;
+        }
+        // Keep the source compact: drop points closer than 2.5 units, and cap
+        // the knot count (the spline is smooth; 96 knots already read as one
+        // continuous pull).
+        let mut thin: Vec<V2> = Vec::with_capacity(raw.len());
+        for p in raw {
+            if thin.last().map(|l| l.sub(p).len() >= 2.5).unwrap_or(true) {
+                thin.push(p);
+            }
+        }
+        if thin.len() > 96 {
+            let step = (thin.len() - 1) as f32 / 95.0;
+            let last = *thin.last().unwrap();
+            let mut sampled: Vec<V2> = (0..96)
+                .map(|i| thin[((i as f32 * step).round() as usize).min(thin.len() - 1)])
+                .collect();
+            *sampled.last_mut().unwrap() = last;
+            thin = sampled;
+        }
+        if thin.len() < 2 {
+            return None;
+        }
+        let m = Mark::gesture(
+            Path::open_spline(&thin),
+            hand_pen(),
+            solemn_engine::construct::pen::pull(),
+            HAND_INK,
+            Role::Contour,
+            0.9,
+            0,
+        );
+        let line = solemn_engine::construct::inkout::mark_to_ink(&m)?;
+        let mut src = self.src.clone();
+        if !src.ends_with('\n') {
+            src.push('\n');
+        }
+        if !src.contains("; @hand") {
+            src.push_str("\n; @hand - drawn on the canvas in FORM mode; each line is ordinary Ink\n");
+        }
+        src.push_str(&line);
+        src.push('\n');
+        if let Some(path) = &self.path {
+            if let Err(e) = std::fs::write(path, &src) {
+                self.error = Some(format!("cannot write {path}: {e}"));
+                return None;
+            }
+            // Keep hot reload in sync with our own write.
+            self.mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        }
+        self.src = src;
+        self.status = "HAND · APPENDED TO INK".to_string();
+        self.mark_dirty();
+        Some(line)
+    }
+
     pub fn undo(&mut self) {
         if let Some(s) = self.undo.pop() {
             let cur = self.snapshot();
@@ -810,6 +900,44 @@ impl FormDerivation {
             Some(s) if s > i => Some(s - 1),
             x => x,
         };
+    }
+
+    /// Clear the canvas at the source level: blank the watched Ink file,
+    /// drop the derived marks, and re-derive the paper backdrop. The canvas,
+    /// IR, and source stay consistent, so a hot reload cannot resurrect the
+    /// old drawing.
+    pub fn clear_canvas(&mut self) {
+        let blank = "; canvas cleared\n(vgrad 0.00 #f8f4ec 0.55 #f4efe5 1.00 #ece5d8)\n";
+        self.marks.clear();
+        self.sel = None;
+        self.drag = FormDrag::default();
+        self.hand_stroke.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.src = blank.to_string();
+        self.params.clear();
+        self.error = None;
+        self.invalidate_all();
+        if let Some(path) = self.path.clone() {
+            if std::fs::write(&path, blank).is_ok() {
+                self.mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+            }
+        }
+        self.status = "CLEARED".to_string();
+        self.mark_dirty();
+    }
+
+    /// Delete the selected derived mark. This is an immediate plate edit; a
+    /// later source reload re-derives from Ink until mark→form provenance
+    /// lands and the deletion can be written back to the source form.
+    pub fn delete_selected(&mut self) {
+        let Some(i) = self.sel else {
+            return;
+        };
+        self.push_undo();
+        self.erase_index(i);
+        self.invalidate_all();
+        self.status = "MARK DELETED".to_string();
     }
 
     pub fn maybe_hot_reload(&mut self) {

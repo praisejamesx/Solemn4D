@@ -607,6 +607,205 @@ fn ctl3_from(nums: &[f32]) -> Result<Vec<(f32, f32, f32)>, String> {
     Ok(nums.chunks(3).map(|c| (c[0], c[1], c[2])).collect())
 }
 
+// ── Pure heavy-builtin memo cache ───────────────────────────────────────────
+//
+// `derive`, `fill`, `fill-role`, `contour-ink`, `halftone-ink`, `hatch-ink`,
+// `skeleton-ink` and `rim` are pure functions of their evaluated arguments and
+// the draft flag, and take almost all of the evaluation time. A structural
+// hash of the arguments keys a process-wide cache of the marks they emitted,
+// so an append-only edit (a hand stroke, an LLM patch at the end of a file)
+// only pays for the new forms. A miss recomputes exactly what a hit returns;
+// fields built from `map`/`rotate`/`mirror-x` are not hashable and skip the
+// cache.
+
+fn hash_bytes(h: &mut u64, b: &[u8]) {
+    for &x in b {
+        *h ^= x as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+fn hash_u64(h: &mut u64, n: u64) {
+    hash_bytes(h, &n.to_le_bytes());
+}
+fn hash_f32(h: &mut u64, x: f32) {
+    // Equal numbers must hash equally: fold -0.0 into 0.0, normalise NaN.
+    let x = if x == 0.0 { 0.0 } else if x.is_nan() { f32::NAN } else { x };
+    hash_u64(h, x.to_bits() as u64);
+}
+fn hash_v2(h: &mut u64, p: V2) {
+    hash_f32(h, p.x);
+    hash_f32(h, p.y);
+}
+fn hash_field(h: &mut u64, f: &F) -> bool {
+    match f {
+        F::Circle { c, r } => {
+            hash_bytes(h, b"ci");
+            hash_v2(h, *c);
+            hash_f32(h, *r);
+        }
+        F::Ellipse { c, rx, ry, cos, sin } => {
+            hash_bytes(h, b"el");
+            hash_v2(h, *c);
+            hash_f32(h, *rx);
+            hash_f32(h, *ry);
+            hash_f32(h, *cos);
+            hash_f32(h, *sin);
+        }
+        F::Capsule { a, b, r } => {
+            hash_bytes(h, b"ca");
+            hash_v2(h, *a);
+            hash_v2(h, *b);
+            hash_f32(h, *r);
+        }
+        F::Taper { a, b, ra, rb } => {
+            hash_bytes(h, b"ta");
+            hash_v2(h, *a);
+            hash_v2(h, *b);
+            hash_f32(h, *ra);
+            hash_f32(h, *rb);
+        }
+        F::Poly(pts) => {
+            hash_bytes(h, b"po");
+            hash_u64(h, pts.len() as u64);
+            for p in pts {
+                hash_v2(h, *p);
+            }
+        }
+        F::Union(fs) => {
+            hash_bytes(h, b"un");
+            hash_u64(h, fs.len() as u64);
+            for x in fs {
+                if !hash_field(h, x) {
+                    return false;
+                }
+            }
+        }
+        F::Smooth(fs, k) => {
+            hash_bytes(h, b"sm");
+            hash_f32(h, *k);
+            hash_u64(h, fs.len() as u64);
+            for x in fs {
+                if !hash_field(h, x) {
+                    return false;
+                }
+            }
+        }
+        F::Sub(a, b) => {
+            hash_bytes(h, b"su");
+            if !hash_field(h, a) || !hash_field(h, b) {
+                return false;
+            }
+        }
+        F::Inter(a, b) => {
+            hash_bytes(h, b"in");
+            if !hash_field(h, a) || !hash_field(h, b) {
+                return false;
+            }
+        }
+        F::Shift(a, o) => {
+            hash_bytes(h, b"sh");
+            hash_v2(h, *o);
+            if !hash_field(h, a) {
+                return false;
+            }
+        }
+        F::Scale(a, s) => {
+            hash_bytes(h, b"sc");
+            hash_f32(h, *s);
+            if !hash_field(h, a) {
+                return false;
+            }
+        }
+        F::Map(_, _) => return false,
+    }
+    true
+}
+fn hash_value(h: &mut u64, v: &Value) -> bool {
+    match v {
+        Value::Num(n) => {
+            hash_bytes(h, b"n");
+            hash_f32(h, *n);
+        }
+        Value::Vec(p) => {
+            hash_bytes(h, b"v");
+            hash_v2(h, *p);
+        }
+        Value::Col(c) => {
+            hash_bytes(h, b"c");
+            for x in c {
+                hash_f32(h, *x);
+            }
+        }
+        Value::Sym(s) => {
+            hash_bytes(h, b"s");
+            hash_u64(h, s.len() as u64);
+            hash_bytes(h, s.as_bytes());
+        }
+        Value::List(items) => {
+            hash_bytes(h, b"l");
+            hash_u64(h, items.len() as u64);
+            for it in items {
+                if !hash_value(h, it) {
+                    return false;
+                }
+            }
+        }
+        Value::Field(f) => {
+            hash_bytes(h, b"f");
+            if !hash_field(h, f) {
+                return false;
+            }
+        }
+        Value::Fn(_) => return false,
+        Value::Nil => hash_bytes(h, b"0"),
+    }
+    true
+}
+fn heavy_key(name: &str, args: &[Value], draft: bool) -> Option<u64> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_bytes(&mut h, name.as_bytes());
+    hash_bytes(&mut h, &[draft as u8]);
+    hash_u64(&mut h, args.len() as u64);
+    for a in args {
+        if !hash_value(&mut h, a) {
+            return None;
+        }
+    }
+    Some(h)
+}
+
+type HeavyCache = std::sync::Mutex<HashMap<u64, Arc<Vec<Mark>>>>;
+fn heavy_cache() -> &'static HeavyCache {
+    static CACHE: std::sync::OnceLock<HeavyCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Run `compute` unless an identical call (same builtin, same evaluated
+/// arguments, same draft flag) is already cached; store and return its marks.
+fn cached_marks(
+    name: &str,
+    args: &[Value],
+    draft: bool,
+    compute: impl FnOnce() -> Vec<Mark>,
+) -> Vec<Mark> {
+    let Some(key) = heavy_key(name, args, draft) else {
+        return compute();
+    };
+    if let Ok(c) = heavy_cache().lock() {
+        if let Some(hit) = c.get(&key) {
+            return (**hit).clone();
+        }
+    }
+    let ms = compute();
+    if let Ok(mut c) = heavy_cache().lock() {
+        if c.len() >= 2048 {
+            c.clear();
+        }
+        c.insert(key, Arc::new(ms.clone()));
+    }
+    ms
+}
+
 // ── Builtins ────────────────────────────────────────────────────────────────
 
 fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
@@ -993,7 +1192,9 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let step = if ctx.draft { (step * 2.6).max(2.4) } else { step };
             let tau = fnum(3)?;
             let b = (fnum(4)?, fnum(5)?, fnum(6)?, fnum(7)?);
-            let ms = fill_field(&f, b, step, color, Role::Flat, tau);
+            let ms = cached_marks(name, a, ctx.draft, || {
+                fill_field(&f, b, step, color, Role::Flat, tau)
+            });
             ctx.marks.extend(ms);
             Ok(Value::Nil)
         }
@@ -1006,7 +1207,9 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let step = if ctx.draft { (step * 2.6).max(2.4) } else { step };
             let tau = fnum(4)?;
             let b = (fnum(5)?, fnum(6)?, fnum(7)?, fnum(8)?);
-            let ms = fill_field(&f, b, step, color, role, tau);
+            let ms = cached_marks(name, a, ctx.draft, || {
+                fill_field(&f, b, step, color, role, tau)
+            });
             ctx.marks.extend(ms);
             Ok(Value::Nil)
         }
@@ -1232,7 +1435,10 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let width = fnum(7)?;
             let role = as_role(a.get(8).ok_or("`contour-ink` missing role")?)?;
             let tau = fnum(9)?;
-            ctx.marks.extend(contour_ink(&f, b, step, color, width, role, tau));
+            let ms = cached_marks(name, a, ctx.draft, || {
+                contour_ink(&f, b, step, color, width, role, tau)
+            });
+            ctx.marks.extend(ms);
             Ok(Value::Nil)
         }
         "halftone-ink" => {
@@ -1246,8 +1452,10 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let color = fcol(9)?;
             let role = as_role(a.get(10).ok_or("`halftone-ink` missing role")?)?;
             let tau = fnum(11)?;
-            ctx.marks
-                .extend(halftone_ink(&f, b, spacing, angle, r_max, fade, color, role, tau));
+            let ms = cached_marks(name, a, ctx.draft, || {
+                halftone_ink(&f, b, spacing, angle, r_max, fade, color, role, tau)
+            });
+            ctx.marks.extend(ms);
             Ok(Value::Nil)
         }
         "hatch-ink" => {
@@ -1260,7 +1468,10 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let color = fcol(8)?;
             let role = as_role(a.get(9).ok_or("`hatch-ink` missing role")?)?;
             let tau = fnum(10)?;
-            ctx.marks.extend(hatch_ink(&f, b, angle, spacing, width, color, role, tau));
+            let ms = cached_marks(name, a, ctx.draft, || {
+                hatch_ink(&f, b, angle, spacing, width, color, role, tau)
+            });
+            ctx.marks.extend(ms);
             Ok(Value::Nil)
         }
         "skeleton-ink" => {
@@ -1272,18 +1483,23 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             let width = fnum(7)?;
             let role = as_role(a.get(8).ok_or("`skeleton-ink` missing role")?)?;
             let tau = fnum(9)?;
-            let sk = skeleton_from_field(&f, b, step);
-            for bone in &sk.bones {
-                if let Some(m) = stroke(bone, width, color, 0.18, 0.22, role, tau) {
-                    ctx.marks.push(m);
+            let ms = cached_marks(name, a, ctx.draft, || {
+                let sk = skeleton_from_field(&f, b, step);
+                let mut out = Vec::new();
+                for bone in &sk.bones {
+                    if let Some(m) = stroke(bone, width, color, 0.18, 0.22, role, tau) {
+                        out.push(m);
+                    }
                 }
-            }
-            for (i, j) in sk.joints.iter().enumerate() {
-                ctx.marks.push(disc(*j, width * 1.15, color, role, tau + 0.0015 * i as f32));
-            }
-            for (i, e) in sk.endpoints.iter().enumerate() {
-                ctx.marks.push(disc(*e, width * 0.85, color, role, tau + 0.0015 * (i + 8) as f32));
-            }
+                for (i, j) in sk.joints.iter().enumerate() {
+                    out.push(disc(*j, width * 1.15, color, role, tau + 0.0015 * i as f32));
+                }
+                for (i, e) in sk.endpoints.iter().enumerate() {
+                    out.push(disc(*e, width * 0.85, color, role, tau + 0.0015 * (i + 8) as f32));
+                }
+                out
+            });
+            ctx.marks.extend(ms);
             Ok(Value::Nil)
         }
 
@@ -1321,7 +1537,9 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             for c in rest.chunks(3) {
                 levels.push((as_num(&c[0])?, as_col(&c[1])?, as_num(&c[2])?));
             }
-            let ms = rim_strokes(&f, b, step, light, &levels, inset, tau0, tauspan);
+            let ms = cached_marks(name, a, ctx.draft, || {
+                rim_strokes(&f, b, step, light, &levels, inset, tau0, tauspan)
+            });
             ctx.marks.extend(ms);
             Ok(Value::Nil)
         }
@@ -1429,7 +1647,9 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
                 Some(Value::Col(c)) => Some(*c),
                 _ => None,
             };
-            let marks = crate::construct::derive::derive_with_fill(&form, cam, &hand, fill);
+            let marks = cached_marks(name, a, ctx.draft, || {
+                crate::construct::derive::derive_with_fill(&form, cam, &hand, fill)
+            });
             ctx.marks.extend(marks);
             Ok(Value::Nil)
         }
@@ -1625,5 +1845,45 @@ mod tests {
         // Missing / malformed arguments are ordinary Ink errors.
         assert!(run_ink_with("(lens 100 100 60)", 200.0, 200.0, &[]).is_err());
         assert!(run_ink_with("(lens 1 2 3 4 5 6)", 200.0, 200.0, &[]).is_ok());
+    }
+
+    #[test]
+    fn heavy_builtins_are_memoized_without_changing_output() {
+        let src = r#"
+(vgrad 0.0 #ffffff 1.0 #000000)
+(fill (circle 100 100 40) #b23a2e 6.0 0.1 0 0 200 200)
+(derive (list (quote sphere) 0 0 0 0.5) 0.3 0.1 0.5 1.0 100 100 140 0 0)
+"#;
+        let full1 = run_ink_with(src, 200.0, 200.0, &[]).expect("evaluates");
+        assert!(full1.marks.len() > 2, "fill + derive emit marks");
+        let full2 = run_ink_with(src, 200.0, 200.0, &[]).expect("evaluates (cached)");
+        assert_eq!(
+            serde_json::to_string(&full1.marks).unwrap(),
+            serde_json::to_string(&full2.marks).unwrap(),
+            "a cache hit returns exactly what a miss computes"
+        );
+        // Draft is part of the cache key: it must never reuse full-resolution marks.
+        let draft = run_ink_stream(
+            src,
+            200.0,
+            200.0,
+            &[],
+            &InkOpts { draft: true, cancel: None },
+            &mut |_, _| {},
+        )
+        .expect("draft evaluates");
+        assert_ne!(
+            serde_json::to_string(&full1.marks).unwrap(),
+            serde_json::to_string(&draft.marks).unwrap()
+        );
+        // Fields with closures (rotate / mirror-x) are unhashable: no cache, still correct.
+        let rot = "(fill (rotate (circle 100 100 30) 20 100 100) #b23a2e 6.0 0.1 0 0 200 200)\n(fill (mirror-x (circle 40 100 20) 100) #14141a 6.0 0.2 0 0 200 200)";
+        let a = run_ink_with(rot, 200.0, 200.0, &[]).expect("evaluates");
+        let b = run_ink_with(rot, 200.0, 200.0, &[]).expect("evaluates");
+        assert!(!a.marks.is_empty());
+        assert_eq!(
+            serde_json::to_string(&a.marks).unwrap(),
+            serde_json::to_string(&b.marks).unwrap()
+        );
     }
 }

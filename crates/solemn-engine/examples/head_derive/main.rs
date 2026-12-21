@@ -95,6 +95,7 @@ fn main() {
     let mut draft = false;
     let mut watch = false;
     let mut check = false;
+    let mut bench_append = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -116,6 +117,10 @@ fn main() {
             }
             "--check" => {
                 check = true;
+                i += 1;
+            }
+            "--bench-append" => {
+                bench_append = true;
                 i += 1;
             }
             flag if flag.starts_with("--") => {
@@ -153,7 +158,7 @@ fn main() {
         }
         first = false;
         last_mtime = mtime;
-        let ok = render_once(&src_path, &out, &overrides, draft, check);
+        let ok = render_once(&src_path, &out, &overrides, draft, check, bench_append);
         if !watch {
             if !ok {
                 std::process::exit(1);
@@ -170,6 +175,7 @@ fn render_once(
     overrides: &[(String, f32)],
     draft: bool,
     check: bool,
+    bench_append: bool,
 ) -> bool {
     let t_all = Instant::now();
     let src = match std::fs::read_to_string(src_path) {
@@ -192,6 +198,83 @@ fn render_once(
     };
     let t_eval = t0.elapsed();
     let n_gest = prog.marks.iter().filter(|m| m.gesture.is_some()).count();
+
+    // `--bench-append`: simulate the Hand → Ink path. Serialize a fresh hand
+    // gesture, append it to the source, and re-evaluate in this process (the
+    // heavy-builtin cache is warm, exactly like the app's next edit).
+    if bench_append && !draft {
+        use solemn_engine::construct::inkout::mark_to_ink;
+        use solemn_engine::construct::pen::{pull, Pen};
+        use solemn_engine::construct::{Path, V2};
+        let pts: Vec<V2> = (0..=24)
+            .map(|k| {
+                let t = k as f32 / 24.0;
+                V2::new(
+                    220.0 + t * 320.0,
+                    820.0 - (t * std::f32::consts::PI).sin() * 120.0,
+                )
+            })
+            .collect();
+        let pen = Pen {
+            width: 5.0,
+            min_ratio: 0.22,
+            aspect: 0.88,
+            angle: 35f32.to_radians(),
+            drift: 8f32.to_radians(),
+            flow: 0.95,
+            soft: 0.75,
+            wobble: 0.10,
+            dry: 0.02,
+        };
+        let g = Mark::gesture(
+            Path::open_spline(&pts),
+            pen,
+            pull(),
+            [0.078, 0.078, 0.102, 1.0],
+            Role::Contour,
+            0.9,
+            0,
+        );
+        let line = mark_to_ink(&g).expect("hand gesture serializes to Ink");
+        let mut src2 = src.clone();
+        if !src2.ends_with('\n') {
+            src2.push('\n');
+        }
+        src2.push_str("\n; @hand - drawn on the canvas in FORM mode; each line is ordinary Ink\n");
+        src2.push_str(&line);
+        src2.push('\n');
+        let t = Instant::now();
+        match run_ink_stream(&src2, W, H, overrides, &opts, &mut |_, _| {}) {
+            Ok(p2) => {
+                let warm = t.elapsed();
+                // The appended stroke must be the only change: identical prefix.
+                let prefix_same = serde_json::to_string(&prog.marks).ok()
+                    == p2.marks.get(..prog.marks.len())
+                        .and_then(|m| serde_json::to_string(m).ok());
+                println!(
+                    "bench append: warm eval {:?} | marks {} -> {} (+{}) | prefix identical: {} | ink line {} chars",
+                    warm,
+                    prog.marks.len(),
+                    p2.marks.len(),
+                    p2.marks.len() as i64 - prog.marks.len() as i64,
+                    prefix_same,
+                    line.len()
+                );
+            }
+            Err(e) => println!("bench append FAILED: {e}"),
+        }
+        // Same edit with a cold cache key (draft quality) for comparison.
+        let t = Instant::now();
+        let dopts = InkOpts { draft: true, cancel: None };
+        match run_ink_stream(&src2, W, H, overrides, &dopts, &mut |_, _| {}) {
+            Ok(p3) => println!(
+                "bench append: draft (cold key) eval {:?} | marks {}",
+                t.elapsed(),
+                p3.marks.len()
+            ),
+            Err(e) => println!("bench append draft FAILED: {e}"),
+        }
+    }
 
     if std::env::var("DERIVE_DEBUG").is_ok() {
         for m in &prog.marks {
