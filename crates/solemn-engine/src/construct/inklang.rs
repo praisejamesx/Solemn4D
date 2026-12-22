@@ -307,6 +307,200 @@ pub fn run_ink_stream(
     Ok(InkProgram { marks: ctx.marks, backdrop: ctx.backdrop, w, h })
 }
 
+/// Result of evaluating one Ink form (or a small group of forms) inside a
+/// persistent [`InkSession`].
+pub struct FormEval {
+    /// Marks appended by this form. If `full_rewrite` is true this is the
+    /// complete mark list after the rewrite (`lens` and friends).
+    pub marks: Vec<Mark>,
+    /// The form rewrote or removed marks that already existed.
+    pub full_rewrite: bool,
+    /// The form changed the backdrop (`vgrad`, `halo`).
+    pub backdrop_changed: bool,
+    /// Total number of marks held by the session after evaluation.
+    pub total: usize,
+}
+
+/// A persistent Ink evaluation session: root environment, params, backdrop
+/// and marks survive across forms, so a live editor can evaluate one form at
+/// a time in O(form) instead of re-parsing the whole program.
+pub struct InkSession {
+    root: Rc<RefCell<Env>>,
+    ctx: InkCtx,
+}
+
+impl InkSession {
+    pub fn new(
+        w: f32,
+        h: f32,
+        params_src: &str,
+        overrides: &[(String, f32)],
+        draft: bool,
+    ) -> Self {
+        let root = Env::new(None);
+        Env::set(&root, "W", Value::Num(w));
+        Env::set(&root, "H", Value::Num(h));
+        Env::set(&root, "nil", Value::Nil);
+        for role in ["flat", "contour", "interior", "hatch", "accent", "construction"] {
+            Env::set(&root, role, Value::Sym(role.to_string()));
+        }
+        for p in parse_params(params_src) {
+            let v = overrides
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == p.name)
+                .map(|(_, v)| *v)
+                .unwrap_or(p.default);
+            Env::set(&root, &p.name, Value::Num(v));
+        }
+        let ctx = InkCtx {
+            marks: Vec::new(),
+            backdrop: Backdrop::default(),
+            w,
+            h,
+            draft,
+            lens_epoch: 0,
+        };
+        Self { root, ctx }
+    }
+
+    /// Evaluate new top-level form(s) in the live environment. On error the
+    /// session rolls back marks appended by the failing form, the backdrop,
+    /// and the lens epoch. Environment bindings already defined by earlier
+    /// forms stay live (definitions are transactional per form).
+    pub fn eval_form(&mut self, src: &str) -> Result<FormEval, String> {
+        let forms = parse_all(src)?;
+        if forms.is_empty() {
+            if src.trim().is_empty() {
+                return Ok(FormEval {
+                    marks: Vec::new(),
+                    full_rewrite: false,
+                    backdrop_changed: false,
+                    total: self.ctx.marks.len(),
+                });
+            }
+            // Non-empty text that parses to zero forms is almost always a
+            // comment-gluing bug; fail loudly instead of silently no-opping.
+            return Err("no forms parsed (all comments or stray text)".into());
+        }
+        let before_len = self.ctx.marks.len();
+        let before_epoch = self.ctx.lens_epoch;
+        let before_bd = self.ctx.backdrop.clone();
+        let mut rewrote_prefix = false;
+        for form in &forms {
+            if let Err(e) = eval(form, &self.root, &mut self.ctx) {
+                if self.ctx.marks.len() > before_len {
+                    self.ctx.marks.truncate(before_len);
+                }
+                self.ctx.backdrop = before_bd;
+                self.ctx.lens_epoch = before_epoch;
+                return Err(e);
+            }
+            if self.ctx.marks.len() < before_len || self.ctx.lens_epoch != before_epoch {
+                rewrote_prefix = true;
+            }
+        }
+        let marks = if rewrote_prefix {
+            self.ctx.marks.clone()
+        } else {
+            self.ctx.marks[before_len..].to_vec()
+        };
+        let backdrop_changed = self.ctx.backdrop.vstops != before_bd.vstops
+            || self.ctx.backdrop.halos != before_bd.halos;
+        Ok(FormEval {
+            marks,
+            full_rewrite: rewrote_prefix,
+            backdrop_changed,
+            total: self.ctx.marks.len(),
+        })
+    }
+
+    pub fn marks(&self) -> &[Mark] {
+        &self.ctx.marks
+    }
+
+    pub fn backdrop(&self) -> &Backdrop {
+        &self.ctx.backdrop
+    }
+
+    pub fn total_marks(&self) -> usize {
+        self.ctx.marks.len()
+    }
+}
+
+/// Split a program into top-level parenthesised forms, keeping leading
+/// comments attached to the form that follows them. Comments inside a form
+/// are preserved. This is the unit of the live form log.
+pub fn split_top_level(src: &str) -> Vec<String> {
+    let mut forms = Vec::new();
+    let mut cur = String::new();
+    let mut pending = String::new();
+    let mut depth = 0i32;
+    for line in src.lines() {
+        let mut in_comment = false;
+        for ch in line.chars() {
+            if in_comment {
+                if depth > 0 {
+                    cur.push(ch);
+                } else {
+                    pending.push(ch);
+                }
+                continue;
+            }
+            match ch {
+                ';' => {
+                    in_comment = true;
+                    if depth > 0 {
+                        cur.push(ch);
+                    } else {
+                        pending.push(ch);
+                    }
+                }
+                '(' => {
+                    if depth == 0 && !pending.is_empty() {
+                        cur.push_str(&pending);
+                        pending.clear();
+                    }
+                    depth += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    if depth > 0 {
+                        depth -= 1;
+                        cur.push(ch);
+                        if depth == 0 {
+                            forms.push(cur.trim().to_string());
+                            cur.clear();
+                        }
+                    }
+                }
+                _ => {
+                    if depth > 0 {
+                        cur.push(ch);
+                    } else if pending.is_empty() && !cur.is_empty() {
+                        // Top-level atom outside parentheses (rare): keep it
+                        // only when it is not comment whitespace.
+                        if !ch.is_whitespace() {
+                            cur.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+        if depth > 0 {
+            cur.push('\n');
+        } else if !pending.is_empty() {
+            // Leading comments keep their line structure: glued comments
+            // would comment out the form they precede once re-joined.
+            pending.push('\n');
+        }
+    }
+    if !cur.trim().is_empty() {
+        forms.push(cur.trim().to_string());
+    }
+    forms
+}
+
 fn truthy(v: &Value) -> bool {
     match v {
         Value::Num(n) => *n != 0.0,
@@ -1572,6 +1766,10 @@ fn builtin(name: &str, a: &[Value], ctx: &mut InkCtx) -> Result<Value, String> {
             if a.len() % 2 != 0 || a.is_empty() {
                 return Err("`vgrad` needs (y color) pairs".into());
             }
+            // The backdrop is a single authored gradient: a later `vgrad`
+            // REPLACES the stop list. (Halos still accumulate — they're
+            // independent glow layers.)
+            ctx.backdrop.vstops.clear();
             for c in a.chunks(2) {
                 let y = as_num(&c[0])?;
                 let col = as_col(&c[1])?;
@@ -1885,5 +2083,50 @@ mod tests {
             serde_json::to_string(&a.marks).unwrap(),
             serde_json::to_string(&b.marks).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod live_session_tests {
+    use super::*;
+
+    #[test]
+    fn session_evaluates_one_form_at_a_time_with_env() {
+        let mut s = InkSession::new(400.0, 400.0, "", &[], false);
+        // Definitions persist across forms and emit no marks.
+        let d = s.eval_form("(def r 20)").unwrap();
+        assert_eq!(d.marks.len(), 0);
+        assert_eq!(d.total, 0);
+        let f = s.eval_form("(stroke-role contour #2b1710 6 0.1 0.1 0.1 (vec 10 10) (vec (+ 10 r) 100))").unwrap();
+        assert_eq!(f.marks.len(), 1);
+        assert_eq!(f.total, 1);
+        let f2 = s.eval_form("(patch interior #c4803f 0.5 (ring 200 200 r r 0 24))").unwrap();
+        assert_eq!(f2.marks.len(), 1);
+        assert_eq!(f2.total, 2);
+        // A failing form leaves the session intact.
+        let before = s.total_marks();
+        assert!(s.eval_form("(stroke-role contour #2b1710 6 0.1 0.1 0.1 (vec 1 2) (vec)").is_err());
+        assert_eq!(s.total_marks(), before);
+        let f3 = s.eval_form("(vgrad 0.0 #000000 1.0 #ffffff)").unwrap();
+        assert!(f3.backdrop_changed);
+        assert_eq!(f3.marks.len(), 0);
+    }
+
+    #[test]
+    fn split_top_level_keeps_comments_and_nesting() {
+        let src = "; header\n(vgrad 0.0 #000000 1.0 #ffffff)\n; guide\n(stroke-role\n  contour #2b1710 4 0.1 0.1 0.1 (vec 1 2) (vec 3 4))\n(patch flat #ff0000 0.2 (ring 5 5 3 3 0 8))(mark)\n";
+        let ch = split_top_level(src);
+        assert_eq!(ch.len(), 4);
+        assert!(ch[0].contains("; header") && ch[0].contains("(vgrad"));
+        assert!(ch[1].contains("; guide") && ch[1].contains("(stroke-role"));
+        assert!(ch[2].starts_with("(patch"));
+        assert_eq!(ch[3], "(mark)");
+        // Round-trip: re-splitting a journal built from these chunks must be
+        // stable, and leading comments must never swallow the form they
+        // precede (the form must still parse).
+        let rt = format!("{}\n", ch.join("\n"));
+        let rt_forms = split_top_level(&rt);
+        assert_eq!(rt_forms.len(), ch.len());
+        assert_eq!(parse_all(&rt_forms[0]).unwrap().len(), 1);
     }
 }

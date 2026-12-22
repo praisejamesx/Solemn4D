@@ -23,6 +23,10 @@ debug = false        # dependencies ship no debug info (this is the big win)
 [profile.dev.package.solemn-engine]
 opt-level = 2
 
+# The app's live compositing loop is per-pixel; unoptimized it is ~50x slower.
+[profile.dev.package.solemn-app]
+opt-level = 2
+
 # `cargo build --profile dev-fast` skips even line tables for the fastest loop.
 [profile.dev-fast]
 inherits = "dev"

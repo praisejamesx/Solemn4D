@@ -498,7 +498,11 @@ impl SolemnApp {
             match self.job_rx.try_recv() {
                 Ok(job) => {
                     let name = job.name.clone();
-                    let result = command::dispatch(&mut self.doc, &job.name, &job.args);
+                    let result = if name.starts_with("ink_") {
+                        self.dispatch_ink(&name, &job.args)
+                    } else {
+                        command::dispatch(&mut self.doc, &job.name, &job.args)
+                    };
                     let ok = result
                         .get("ok")
                         .and_then(|v| v.as_bool())
@@ -526,6 +530,65 @@ impl SolemnApp {
         *self.doc_server.lock().unwrap() = self.doc.clone();
     }
 
+    /// Synchronous live Ink ops handled on the UI thread. Every op mutates the
+    /// structured form log, draws only its delta, and journals the source.
+    fn dispatch_ink(&mut self, name: &str, args: &serde_json::Value) -> serde_json::Value {
+        let res = match name {
+            "ink_append" => args
+                .get("form")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "ink_append needs `form`".to_string())
+                .and_then(|form| self.form.ink_append(form)),
+            "ink_replace" => {
+                let id = args.get("id").and_then(|v| v.as_u64());
+                let form = args.get("form").and_then(|v| v.as_str());
+                match (id, form) {
+                    (Some(id), Some(form)) => self.form.ink_replace(id, form),
+                    _ => Err("ink_replace needs `id` and `form`".into()),
+                }
+            }
+            "ink_erase" => {
+                let id = args.get("id").and_then(|v| v.as_u64());
+                let mark = args.get("mark").and_then(|v| v.as_u64()).map(|v| v as usize);
+                self.form.ink_erase(id, mark)
+            }
+            "ink_undo" => {
+                self.form.undo();
+                Ok(serde_json::json!({"ok": true, "total": self.form.marks.len()}))
+            }
+            "ink_redo" => {
+                self.form.redo();
+                Ok(serde_json::json!({"ok": true, "total": self.form.marks.len()}))
+            }
+            "ink_clear" => {
+                self.form.clear_canvas();
+                Ok(serde_json::json!({"ok": true, "total": 0}))
+            }
+            "ink_state" => Ok(self.form.ink_state()),
+            "ink_forms" => Ok(self.form.ink_forms()),
+            "ink_export" => {
+                let path = args.get("path").and_then(|v| v.as_str());
+                self.form.ink_export(path)
+            }
+            "ink_ping" => Ok(serde_json::json!({"ok": true, "pong": true})),
+            _ => Err(format!("unknown ink op {name}")),
+        };
+        match res {
+            Ok(mut v) => {
+                if v.get("ok").is_none() {
+                    v["ok"] = serde_json::json!(true);
+                }
+                self.ctx.request_repaint();
+                v
+            }
+            Err(e) => {
+                self.form.error = Some(e.clone());
+                self.ctx.request_repaint();
+                serde_json::json!({"ok": false, "error": e})
+            }
+        }
+    }
+
     pub fn push_log(&mut self, line: String) {
         self.mcp_log.push(line);
         if self.mcp_log.len() > 40 {
@@ -536,6 +599,12 @@ impl SolemnApp {
     // ── history ─────────────────────────────────────────────────────
 
     pub fn undo(&mut self) {
+        if self.form_view_active() {
+            self.form.undo();
+            self.form.invalidate_all();
+            self.status = "FORM UNDO".to_string();
+            return;
+        }
         if self.doc.undo() {
             self.selection = Selection::None;
             self.status = "UNDO".to_string();
@@ -545,6 +614,12 @@ impl SolemnApp {
     }
 
     pub fn redo(&mut self) {
+        if self.form_view_active() {
+            self.form.redo();
+            self.form.invalidate_all();
+            self.status = "FORM REDO".to_string();
+            return;
+        }
         if self.doc.redo() {
             self.selection = Selection::None;
             self.status = "REDO".to_string();
@@ -1095,7 +1170,12 @@ impl SolemnApp {
             self.show_command = false;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !ctx.wants_keyboard_input() {
-            self.delete_selection();
+            if self.form_view_active() {
+                self.form.delete_selected();
+                self.form.invalidate_all();
+            } else {
+                self.delete_selection();
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.wants_keyboard_input() {
             self.show_inspector = !self.show_inspector;
@@ -3203,7 +3283,7 @@ impl eframe::App for SolemnApp {
         self.canvas(ctx);
         self.command_palette(ctx);
 
-        let frame_ms = if self.terminal.is_some() { 16 } else { 60 };
+        let frame_ms = 16;
         ctx.request_repaint_after(std::time::Duration::from_millis(frame_ms));
     }
 }

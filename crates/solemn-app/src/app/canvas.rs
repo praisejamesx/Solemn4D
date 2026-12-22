@@ -11,6 +11,15 @@ use solemn_engine::construct::{Mark, Path, Role, Segment, V2};
 use solemn_engine::stroke::{Point, Stroke as InkStroke};
 use crate::app::form_derivation::{path_info, build_path, FormDrag};
 use crate::ui;
+
+/// Pen pressure for a live hand stroke, 0.2..1.0. egui 0.27's PointerState
+/// does not expose stylus pressure, so this falls back to speed (slower =
+/// heavier) until raw pen pressure is wired through the window layer.
+fn stylus_pressure(ui: &egui::Ui) -> f32 {
+    let v = ui.input(|i| i.pointer.velocity().length());
+    (1.0 - (v / 700.0)).clamp(0.2, 1.0)
+}
+
 impl SolemnApp {
     pub fn canvas(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
@@ -37,22 +46,33 @@ impl SolemnApp {
                 }
 
                 // Wheel zooms around the pointer; Shift+wheel pans horizontally.
+                // In FORM mode the wheel drives the plate viewport instead.
                 if response.hovered() {
                     let (scroll, shift) =
                         ui.input(|i| (i.raw_scroll_delta.y, i.modifiers.shift));
+                    let form_view = self.form_view_active();
                     if shift && scroll.abs() > 0.01 {
-                        self.pan.x += scroll;
+                        if form_view {
+                            self.form.view_pan.x += scroll;
+                        } else {
+                            self.pan.x += scroll;
+                        }
                     } else if scroll.abs() > 0.01 {
-                        let old = self.zoom;
-                        let new = (old * (1.0 + scroll * 0.0018)).clamp(0.05, 8.0);
                         if let Some(pointer) = response.hover_pos() {
-                            let page = self.screen_to_page(pointer);
-                            self.zoom = new;
-                            self.pan = egui::vec2(
-                                pointer.x - rect.min.x - page.x * new,
-                                pointer.y - rect.min.y - page.y * new,
-                            );
-                            self.centered = true;
+                            if form_view {
+                                let factor = (1.0 + scroll * 0.0018).clamp(0.5, 2.0);
+                                self.form.zoom_at(factor, pointer, rect);
+                            } else {
+                                let old = self.zoom;
+                                let new = (old * (1.0 + scroll * 0.0018)).clamp(0.05, 8.0);
+                                let page = self.screen_to_page(pointer);
+                                self.zoom = new;
+                                self.pan = egui::vec2(
+                                    pointer.x - rect.min.x - page.x * new,
+                                    pointer.y - rect.min.y - page.y * new,
+                                );
+                                self.centered = true;
+                            }
                         }
                     }
                 }
@@ -60,7 +80,12 @@ impl SolemnApp {
                 // Middle-mouse pan works regardless of the active tool.
                 let middle = ui.input(|i| i.pointer.middle_down());
                 if middle && response.hovered() {
-                    self.pan += ui.input(|i| i.pointer.delta());
+                    let d = ui.input(|i| i.pointer.delta());
+                    if self.form_view_active() {
+                        self.form.view_pan += d;
+                    } else {
+                        self.pan += d;
+                    }
                 }
                 if response.hovered() {
                     if let Some(p) = response.hover_pos() {
@@ -782,7 +807,7 @@ impl SolemnApp {
                 // workspace, even with zero marks (CLEAR leaves clean paper).
                 if !self.form.marks.is_empty() || self.tool == Tool::FormEdit {
                     self.draw_form(&painter, rect, ctx);
-                    self.form_toolbar(ctx, rect.left_top() + egui::vec2(12.0, 12.0));
+                    self.form_toolbar(ctx, rect.left_bottom() + egui::vec2(12.0, -38.0));
                 }
             });
     }
@@ -836,7 +861,11 @@ impl SolemnApp {
         if response.drag_started() {
             let secondary = ui.input(|i| i.pointer.secondary_down());
             if middle || secondary || space || self.tool == Tool::Hand {
-                self.drag = DragState::Pan;
+                if self.form_view_active() {
+                    self.form.drag = FormDrag::Pan;
+                } else {
+                    self.drag = DragState::Pan;
+                }
             } else if let Some(page) = pointer_page {
                 match self.tool {
                     Tool::Pen | Tool::Eraser => {
@@ -889,8 +918,9 @@ impl SolemnApp {
                                 // Hand → Ink: collect the stroke in form-page
                                 // coordinates; it becomes a `(gesture …)` form
                                 // on release.
+                                let press = stylus_pressure(ui);
                                 self.form.hand_stroke.clear();
-                                self.form.hand_stroke.push(form_page);
+                                self.form.hand_stroke.push((form_page, press));
                             } else if matches!(self.form.drag, FormDrag::Erase) {
                                 if let Some(idx) = self.form.hit(form_page, tol) {
                                     self.form.push_undo();
@@ -1075,7 +1105,7 @@ impl SolemnApp {
                 let form_tol = 8.0 / self.form.page_scale(self.canvas_rect).max(0.01);
                 match &mut self.form.drag {
                     FormDrag::Pan => {
-                        self.pan += ui.input(|i| i.pointer.delta());
+                        self.form.view_pan += ui.input(|i| i.pointer.delta());
                     }
                     FormDrag::Mark { mark, start } => {
                         if let Some(page) = form_pt {
@@ -1087,6 +1117,9 @@ impl SolemnApp {
                                 }
                                 m.path = build_path(kind, &knots);
                             }
+                            // Live raster feedback: the base excludes the
+                            // selected mark, so only the moved mark redraws.
+                            self.form.invalidate_img();
                         }
                     }
                     FormDrag::Knot { mark, knot } => {
@@ -1098,6 +1131,7 @@ impl SolemnApp {
                                     m.path = build_path(kind, &knots);
                                 }
                             }
+                            self.form.invalidate_img();
                         }
                     }
                     FormDrag::Erase => {
@@ -1118,10 +1152,11 @@ impl SolemnApp {
                                 .form
                                 .hand_stroke
                                 .last()
-                                .map(|l| l.sub(page).len() >= 2.0)
+                                .map(|l| l.0.sub(page).len() >= 2.0)
                                 .unwrap_or(true);
                             if far && self.form.hand_stroke.len() < 512 {
-                                self.form.hand_stroke.push(page);
+                                let press = stylus_pressure(ui);
+                                self.form.hand_stroke.push((page, press));
                             }
                         }
                     }
@@ -1189,11 +1224,23 @@ impl SolemnApp {
                 }
             }
 
-            // Reset form drag (erase and brush are sticky tool modes; keep them)
-            if matches!(self.form.drag, FormDrag::Erase | FormDrag::Brush) {
-                self.form.invalidate_all();
-            } else {
-                self.form.drag = FormDrag::None;
+            // Persist drag edits: rewrite the owning form so the edit survives
+            // reload. (Erase and brush are sticky tool modes; keep them.)
+            match self.form.drag {
+                FormDrag::Mark { mark, .. } | FormDrag::Knot { mark, .. } => {
+                    if self.form.persist_mark_edit(mark) {
+                        self.status = "EDIT PERSISTED · OWNING FORM REWRITTEN".to_string();
+                    } else {
+                        self.status = "EDIT IN MEMORY (GENERATOR FORM)".to_string();
+                    }
+                    self.form.drag = FormDrag::None;
+                }
+                FormDrag::Erase | FormDrag::Brush => {
+                    self.form.invalidate_all();
+                }
+                _ => {
+                    self.form.drag = FormDrag::None;
+                }
             }
         }
 
@@ -1882,44 +1929,53 @@ impl SolemnApp {
                                 self.form.vis[1] = !guides_on;
                                 self.form.invalidate_all();
                             }
+                            ui.separator();
+                            if crate::app::panels::mini_button(ui, "FIT", false).clicked() {
+                                self.form.fit_view();
+                            }
+                            ui.label(micro_text(&format!(
+                                "{:.0}%",
+                                self.form.view_zoom * 100.0
+                            )));
                         });
                     });
             });
     }
 
+    /// True while the canvas is showing the live FORM plate (Ink document)
+    /// rather than the legacy comic page.
+    pub(crate) fn form_view_active(&self) -> bool {
+        !self.form.marks.is_empty() || self.tool == Tool::FormEdit
+    }
+
     fn draw_form(&mut self, painter: &egui::Painter, rect: Rect, ctx: &egui::Context) {
         painter.rect_filled(rect, Rounding::ZERO, theme::CANVAS_BG);
-        let page_rect = rect;
-        let scale_x = page_rect.width() / FORM_W;
-        let scale_y = page_rect.height() / FORM_H;
-        let scale = scale_x.min(scale_y);
-        let offset_x = page_rect.min.x + (page_rect.width() - FORM_W * scale) * 0.5;
-        let offset_y = page_rect.min.y + (page_rect.height() - FORM_H * scale) * 0.5;
-        let dst = Rect::from_min_size(
-            egui::pos2(offset_x, offset_y),
-            egui::vec2(FORM_W * scale, FORM_H * scale),
-        );
+        let (scale, origin) = self.form.viewport_transform(rect);
+        let offset_x = origin.x;
+        let offset_y = origin.y;
+        let dst = Rect::from_min_size(origin, egui::vec2(FORM_W * scale, FORM_H * scale));
         if let Some(tex) = self.form.texture(ctx) {
             let uv = egui::Rect::from_x_y_ranges(0.0..=1.0, 0.0..=1.0);
             painter.image(tex.id(), dst, uv, Color32::WHITE);
         }
-        // Live overlay for the hand stroke being drawn in FORM mode.
-        if !self.form.hand_stroke.is_empty() {
-            let pts: Vec<Pos2> = self
-                .form
-                .hand_stroke
-                .iter()
-                .map(|p| egui::pos2(offset_x + p.x * scale, offset_y + p.y * scale))
-                .collect();
-            if pts.len() >= 2 {
-                painter.add(egui::Shape::line(
-                    pts.clone(),
-                    Stroke::new(5.0 * scale, Color32::from_rgb(20, 20, 26)),
-                ));
+        // Live overlay for the hand stroke being drawn in FORM mode: each
+        // segment is drawn at the stylus pressure it was captured with, so the
+        // preview matches the ink that lands on release.
+        if self.form.hand_stroke.len() >= 2 {
+            let stroke = &self.form.hand_stroke;
+            for w in stroke.windows(2) {
+                let a = egui::pos2(offset_x + w[0].0.x * scale, offset_y + w[0].0.y * scale);
+                let b = egui::pos2(offset_x + w[1].0.x * scale, offset_y + w[1].0.y * scale);
+                let pr = (w[0].1 + w[1].1) * 0.5;
+                let width = (5.0 * scale * (0.35 + 1.3 * pr)).max(1.0);
+                painter.line_segment([a, b], Stroke::new(width, Color32::from_rgb(20, 20, 26)));
             }
-            if let Some(&p) = pts.last() {
-                painter.circle_filled(p, 2.6 * scale, Color32::from_rgb(207, 69, 49));
-            }
+            let tip = &stroke[stroke.len() - 1];
+            let p = egui::pos2(offset_x + tip.0.x * scale, offset_y + tip.0.y * scale);
+            painter.circle_filled(p, 2.6 * scale, Color32::from_rgb(207, 69, 49));
+        } else if let Some(tip) = self.form.hand_stroke.first() {
+            let p = egui::pos2(offset_x + tip.0.x * scale, offset_y + tip.0.y * scale);
+            painter.circle_filled(p, 2.6 * scale, Color32::from_rgb(207, 69, 49));
         }
         if let Some(i) = self.form.sel {
             if let Some(m) = self.form.marks.get(i).cloned() {

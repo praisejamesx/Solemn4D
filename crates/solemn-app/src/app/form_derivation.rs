@@ -4,14 +4,17 @@
 //! `@param` sliders, hot reload, and object-level editing (select, drag
 //! marks/knots, erase, undo).
 
-use eframe::egui::{Pos2, Rect};
+use eframe::egui::{Pos2, Rect, Vec2};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use solemn_engine::construct::fieldlang::Backdrop;
-use solemn_engine::construct::inklang::{parse_params, run_ink_stream, InkOpts, InkParam};
+use solemn_engine::construct::inklang::{
+    parse_params, run_ink_stream, split_top_level, InkOpts, InkParam, InkSession,
+};
 use solemn_engine::construct::plate::{Plate, PLATE_VERSION};
 use solemn_engine::construct::raster::rasterize_mark_into;
 use solemn_engine::construct::{Mark, Path, Role, Segment, V2};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -51,6 +54,32 @@ struct FormSnapshot {
     vis: [bool; 6],
     op: [f32; 6],
     order: [usize; 6],
+    /// Structured live document state (forms + mark→form provenance).
+    src: String,
+    forms: Vec<LiveForm>,
+    mark_form: Vec<u64>,
+    next_form_id: u64,
+}
+
+/// One top-level Ink form in the live document. The id is stable for the
+/// lifetime of the session and is the target of replace/erase/undo ops.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveForm {
+    pub id: u64,
+    pub src: String,
+}
+
+/// Structured live document: ordered forms, mark provenance, and the
+/// persistent evaluation session. Text is a journal/export; this state is
+/// what edits and rendering operate on.
+#[derive(Default)]
+struct LiveState {
+    forms: Vec<LiveForm>,
+    /// Parallel to `FormDerivation::marks`; 0 means untracked.
+    mark_form: Vec<u64>,
+    next_id: u64,
+    session: Option<InkSession>,
+    valid: bool,
 }
 
 /// Layer index: Flat=0, Construction=1, Hatch=2, Interior=3, Contour=4, Accent=5
@@ -206,6 +235,115 @@ fn with_op(m: &Mark, op: f32) -> Mark {
         mm.color[k] *= op;
     }
     mm
+}
+
+/// Pixel bounds of a mark (path + brush width), clamped to the plate.
+fn mark_bounds(m: &Mark) -> (u32, u32, u32, u32) {
+    let mut minx = f32::INFINITY;
+    let mut miny = f32::INFINITY;
+    let mut maxx = f32::NEG_INFINITY;
+    let mut maxy = f32::NEG_INFINITY;
+    let mut add = |p: V2| {
+        minx = minx.min(p.x);
+        miny = miny.min(p.y);
+        maxx = maxx.max(p.x);
+        maxy = maxy.max(p.y);
+    };
+    for s in &m.path.segments {
+        match s {
+            Segment::Line { from, to } => {
+                add(*from);
+                add(*to);
+            }
+            Segment::Cubic { .. } => {
+                for k in 0..=8 {
+                    add(s.eval(k as f32 / 8.0));
+                }
+            }
+        }
+    }
+    if !minx.is_finite() {
+        return (0, 0, 0, 0);
+    }
+    let width = if let Some(g) = &m.gesture {
+        g.pen.width
+    } else if let Some(b) = &m.brush {
+        b.width
+    } else {
+        m.width.knots.iter().map(|k| k.1).fold(0.0f32, f32::max)
+    };
+    let pad = if m.fill { 2.0 } else { width * 0.5 + 3.0 };
+    let x0 = (minx - pad).floor().clamp(0.0, IW as f32) as u32;
+    let y0 = (miny - pad).floor().clamp(0.0, IH as f32) as u32;
+    let x1 = (maxx + pad).ceil().clamp(0.0, IW as f32) as u32;
+    let y1 = (maxy + pad).ceil().clamp(0.0, IH as f32) as u32;
+    (x0, y0, x1, y1)
+}
+
+fn union_bounds(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    if a.2 <= a.0 || a.3 <= a.1 {
+        return b;
+    }
+    if b.2 <= b.0 || b.3 <= b.1 {
+        return a;
+    }
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+/// Composite the cached layer buffers into the final image over `rect`.
+/// Layer buffers store marks with the current layer opacity already applied;
+/// compositing is straight-alpha, matching `rasterize_mark_into`.
+fn compose_region(
+    dst: &mut RgbaImage,
+    bg: &RgbaImage,
+    layers: &[RgbaImage],
+    order: &[usize; 6],
+    vis: &[bool; 6],
+    rect: (u32, u32, u32, u32),
+) {
+    let (x0, y0, x1, y1) = rect;
+    let w = dst.width() as usize;
+    if x0 >= x1 || y0 >= y1 || w == 0 {
+        return;
+    }
+    let stride = w * 4;
+    let bg_raw = bg.as_raw();
+    let layer_raw: Vec<&[u8]> = layers.iter().map(|l| l.as_raw().as_slice()).collect();
+    let dst_raw = dst.as_mut();
+    for y in y0..y1 {
+        let row = y as usize * stride;
+        for x in x0..x1 {
+            let i = row + x as usize * 4;
+            let mut r = bg_raw[i] as f32;
+            let mut g = bg_raw[i + 1] as f32;
+            let mut b = bg_raw[i + 2] as f32;
+            let mut a = bg_raw[i + 3] as f32 / 255.0;
+            for li in 0..6 {
+                let l = order[li];
+                if !vis[l] {
+                    continue;
+                }
+                let s = layer_raw[l];
+                let sa = s[i + 3] as f32 / 255.0;
+                if sa <= 0.0 {
+                    continue;
+                }
+                let inv = a * (1.0 - sa);
+                let oa = sa + inv;
+                if oa <= 1e-6 {
+                    continue;
+                }
+                r = (s[i] as f32 * sa + r * inv) / oa;
+                g = (s[i + 1] as f32 * sa + g * inv) / oa;
+                b = (s[i + 2] as f32 * sa + b * inv) / oa;
+                a = oa;
+            }
+            dst_raw[i] = r.clamp(0.0, 255.0) as u8;
+            dst_raw[i + 1] = g.clamp(0.0, 255.0) as u8;
+            dst_raw[i + 2] = b.clamp(0.0, 255.0) as u8;
+            dst_raw[i + 3] = (a * 255.0).clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 const IW: u32 = FORM_W as u32;
@@ -381,9 +519,18 @@ pub struct FormDerivation {
     pub op: [f32; 6],
     pub order: [usize; 6],
     pub drag: FormDrag,
-    /// Points of the hand stroke currently being drawn in FORM mode
-    /// (form-page coordinates). Becomes Ink on release.
-    pub hand_stroke: Vec<V2>,
+    /// Points of the hand stroke currently being drawn in FORM mode:
+    /// (form-page position, stylus pressure 0..1). Becomes Ink on release.
+    pub hand_stroke: Vec<(V2, f32)>,
+    /// Form-view zoom (1.0 = fit), with pan in screen px relative to fit.
+    pub view_zoom: f32,
+    pub view_pan: Vec2,
+    // Structured live document (forms, provenance, persistent Ink session)
+    live: LiveState,
+    // Incremental raster cache: one RGBA buffer per role layer + backdrop.
+    layers: Vec<RgbaImage>,
+    bg: RgbaImage,
+    layers_ok: bool,
     // History
     undo: Vec<FormSnapshot>,
     redo: Vec<FormSnapshot>,
@@ -427,6 +574,12 @@ impl FormDerivation {
             order: [0, 1, 2, 3, 4, 5],
             drag: FormDrag::default(),
             hand_stroke: Vec::new(),
+            view_zoom: 1.0,
+            view_pan: Vec2::ZERO,
+            live: LiveState::default(),
+            layers: (0..6).map(|_| RgbaImage::new(IW, IH)).collect(),
+            bg: RgbaImage::new(IW, IH),
+            layers_ok: false,
             undo: Vec::new(),
             redo: Vec::new(),
             base: RgbaImage::new(IW, IH),
@@ -518,6 +671,8 @@ impl FormDerivation {
         s.drag = FormDrag::default();
         s.undo.clear();
         s.redo.clear();
+        s.live = LiveState::default();
+        s.layers_ok = false;
         s.error = None;
         s.status = format!("{} MARKS · RESTORED", s.marks.len());
         s.invalidate_all();
@@ -553,6 +708,8 @@ impl FormDerivation {
         self.order = [0, 1, 2, 3, 4, 5];
         self.drag = FormDrag::default();
         self.hand_stroke.clear();
+        self.live = LiveState::default();
+        self.layers_ok = false;
         self.invalidate_all();
         self.error = None;
         self.mark_dirty();
@@ -663,6 +820,9 @@ impl FormDerivation {
                 self.img_ok = true;
                 self.base_ok = false;
                 self.tex_ok = false;
+                self.layers_ok = false;
+                self.live.session = None;
+                self.live.valid = false;
                 self.sel = None;
             }
             EvalMsg::Done { gen, marks, backdrop, img, ms, draft } => {
@@ -675,6 +835,9 @@ impl FormDerivation {
                 self.img_ok = true;
                 self.base_ok = false;
                 self.tex_ok = false;
+                self.layers_ok = false;
+                self.live.session = None;
+                self.live.valid = false;
                 self.eval_busy = false;
                 self.sel = None;
                 self.error = None;
@@ -707,6 +870,10 @@ impl FormDerivation {
             vis: self.vis,
             op: self.op,
             order: self.order,
+            src: self.src.clone(),
+            forms: self.live.forms.clone(),
+            mark_form: self.live.mark_form.clone(),
+            next_form_id: self.live.next_id,
         }
     }
 
@@ -716,7 +883,17 @@ impl FormDerivation {
         self.vis = s.vis;
         self.op = s.op;
         self.order = s.order;
+        self.src = s.src;
+        self.live = LiveState {
+            forms: s.forms,
+            mark_form: s.mark_form,
+            next_id: s.next_form_id,
+            session: None,
+            valid: false,
+        };
+        self.layers_ok = false;
         self.drag = FormDrag::default();
+        self.write_src();
         self.invalidate_all();
     }
 
@@ -733,6 +910,410 @@ impl FormDerivation {
     pub fn invalidate_all(&mut self) {
         self.base_ok = false;
         self.img_ok = false;
+        self.layers_ok = false;
+    }
+
+    /// Persist the structured form log to the watched `.ink` journal.
+    fn write_src(&mut self) {
+        if let Some(path) = &self.path {
+            if std::fs::write(path, &self.src).is_ok() {
+                self.mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+            }
+        }
+    }
+
+    fn regen_src(&mut self) {
+        self.src = self
+            .live
+            .forms
+            .iter()
+            .map(|f| f.src.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !self.src.ends_with('\n') {
+            self.src.push('\n');
+        }
+        self.write_src();
+    }
+
+    fn param_overrides(&self) -> Vec<(String, f32)> {
+        self.params
+            .iter()
+            .map(|(p, v)| (p.name.clone(), *v))
+            .collect()
+    }
+
+    /// Rebuild the structured live document from `src` if needed. This is the
+    /// only place a full program pass runs on the live path; it happens once
+    /// after load/undo and then per-form ops stay incremental.
+    fn ensure_live(&mut self) -> Result<(), String> {
+        if self.live.valid && self.live.session.is_some() {
+            return Ok(());
+        }
+        let chunks = split_top_level(&self.src);
+        let reuse = !self.live.forms.is_empty() && {
+            let mut joined = self
+                .live
+                .forms
+                .iter()
+                .map(|f| f.src.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            joined.push('\n');
+            joined == self.src
+        };
+        let forms: Vec<LiveForm> = if reuse {
+            self.live.forms.clone()
+        } else {
+            chunks
+                .into_iter()
+                .enumerate()
+                .map(|(i, src)| LiveForm { id: i as u64 + 1, src })
+                .collect()
+        };
+        let mut session =
+            InkSession::new(FORM_W, FORM_H, &self.src, &self.param_overrides(), false);
+        let mut mark_form: Vec<u64> = Vec::with_capacity(self.marks.len());
+        for f in &forms {
+            let out = session.eval_form(&f.src)?;
+            if out.full_rewrite {
+                return Err("form rewrites earlier marks; live provenance unavailable".into());
+            }
+            for _ in 0..out.marks.len() {
+                mark_form.push(f.id);
+            }
+        }
+        if session.total_marks() != self.marks.len() {
+            // The session is the structured truth. Adopt its marks (this also
+            // resolves draft/full mismatches from the async loader).
+            self.marks = session.marks().to_vec();
+            self.backdrop = session.backdrop().clone();
+            self.invalidate_all();
+        }
+        self.live.forms = forms;
+        self.live.next_id = if reuse {
+            self.live.next_id
+        } else {
+            self.live.forms.last().map(|f| f.id + 1).unwrap_or(1)
+        };
+        self.live.mark_form = mark_form;
+        self.live.session = Some(session);
+        self.live.valid = true;
+        Ok(())
+    }
+
+    // ── incremental raster cache ────────────────────────────────────────────
+
+    /// Build per-layer buffers from the current mark list. Called once after a
+    /// load or a non-incremental change; subsequent live ops draw only deltas.
+    fn ensure_layers(&mut self) {
+        if self.layers_ok {
+            return;
+        }
+        if self.layers.len() != 6 {
+            self.layers = (0..6).map(|_| RgbaImage::new(IW, IH)).collect();
+        }
+        for l in self.layers.iter_mut() {
+            l.fill(0);
+        }
+        self.bg = RgbaImage::new(IW, IH);
+        self.backdrop.paint(&mut self.bg, 1.0, FORM_W, FORM_H, 1.0, 1.0);
+        for li in 0..6 {
+            let l = self.order[li];
+            if !self.vis[l] {
+                continue;
+            }
+            let op = self.op[l];
+            for m in &self.marks {
+                if layer_of(m.role) == l {
+                    rasterize_mark_into(&with_op(m, op), &mut self.layers[l]);
+                }
+            }
+        }
+        self.compose((0, 0, IW, IH));
+        self.layers_ok = true;
+        self.img_ok = true;
+        self.tex_ok = false;
+    }
+
+    fn compose(&mut self, rect: (u32, u32, u32, u32)) {
+        let order = self.order;
+        let vis = self.vis;
+        let bg = &self.bg;
+        let layers = &self.layers;
+        let dst = &mut self.img;
+        compose_region(dst, bg, layers, &order, &vis, rect);
+        self.img_ok = true;
+        self.tex_ok = false;
+    }
+
+    fn draw_incremental(&mut self, new: &[Mark]) -> (u32, u32, u32, u32) {
+        self.ensure_layers();
+        let mut bb = (0, 0, 0, 0);
+        for m in new {
+            let l = layer_of(m.role);
+            if !self.vis[l] {
+                continue;
+            }
+            rasterize_mark_into(&with_op(m, self.op[l]), &mut self.layers[l]);
+            bb = union_bounds(bb, mark_bounds(m));
+        }
+        if bb.2 > bb.0 && bb.3 > bb.1 {
+            self.compose(bb);
+        }
+        bb
+    }
+
+    fn rebuild_layers_for(&mut self, layers: &[usize]) {
+        self.ensure_layers();
+        for &l in layers {
+            self.layers[l].fill(0);
+            if !self.vis[l] {
+                continue;
+            }
+            let op = self.op[l];
+            for m in &self.marks {
+                if layer_of(m.role) == l {
+                    rasterize_mark_into(&with_op(m, op), &mut self.layers[l]);
+                }
+            }
+        }
+    }
+
+    /// Erase a form from the structured document and redraw only its dirty
+    /// region. Returns (removed marks, form id).
+    fn erase_form_inner(&mut self, id: u64) -> (usize, u64, (u32, u32, u32, u32)) {
+        let mut removed = 0usize;
+        let mut bb = (0, 0, 0, 0);
+        let mut affected = [false; 6];
+        let mut i = self.marks.len();
+        while i > 0 {
+            i -= 1;
+            if self.live.mark_form.get(i).copied() == Some(id) {
+                affected[layer_of(self.marks[i].role)] = true;
+                bb = union_bounds(bb, mark_bounds(&self.marks[i]));
+                self.marks.remove(i);
+                self.live.mark_form.remove(i);
+                removed += 1;
+            }
+        }
+        self.live.forms.retain(|f| f.id != id);
+        self.sel = None;
+        self.live.session = None;
+        self.live.valid = false;
+        let layers: Vec<usize> = (0..6).filter(|&l| affected[l]).collect();
+        if !layers.is_empty() {
+            self.rebuild_layers_for(&layers);
+        }
+        if bb.2 > bb.0 && bb.3 > bb.1 {
+            self.compose(bb);
+        }
+        (removed, id, bb)
+    }
+
+    // ── live Ink protocol ───────────────────────────────────────────────────
+
+    pub fn ink_append(&mut self, src: &str) -> Result<Value, String> {
+        let t0 = Instant::now();
+        self.ensure_live()?;
+        self.ensure_layers();
+        let (out, backdrop, eval_us) = {
+            let session = self.live.session.as_mut().ok_or("no live session")?;
+            let out = session.eval_form(src)?;
+            (out, session.backdrop().clone(), t0.elapsed().as_secs_f64() * 1e6)
+        };
+        self.push_undo();
+        let id = self.live.next_id.max(1);
+        self.live.next_id = id + 1;
+        self.live.forms.push(LiveForm { id, src: src.trim().to_string() });
+        let added = out.marks.len();
+        if out.full_rewrite {
+            self.marks = self.live.session.as_ref().map(|s| s.marks().to_vec()).unwrap_or_default();
+            self.backdrop = backdrop;
+            self.live.mark_form = vec![id; self.marks.len()];
+            self.layers_ok = false;
+            self.ensure_layers();
+        } else {
+            let start = self.marks.len();
+            self.marks.extend(out.marks.iter().cloned());
+            self.live.mark_form.extend(std::iter::repeat(id).take(added));
+            let _ = start;
+            if out.backdrop_changed {
+                self.backdrop = backdrop;
+                self.layers_ok = false;
+                self.ensure_layers();
+            } else if added > 0 {
+                self.draw_incremental(&out.marks);
+            }
+        }
+        self.regen_src();
+        self.live.valid = true;
+        self.sel = None;
+        let total_us = t0.elapsed().as_secs_f64() * 1e6;
+        self.eval_ms = total_us as f32 / 1000.0;
+        self.status = format!(
+            "LIVE F{id} +{added} · {} MARKS · {:.2} MS",
+            self.marks.len(),
+            total_us / 1000.0
+        );
+        self.error = None;
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "added": added,
+            "total": self.marks.len(),
+            "eval_us": eval_us.round() as u64,
+            "total_us": total_us.round() as u64,
+            "backdrop": out.backdrop_changed,
+        }))
+    }
+
+    pub fn ink_replace(&mut self, id: u64, src: &str) -> Result<Value, String> {
+        let t0 = Instant::now();
+        self.ensure_live()?;
+        self.ensure_layers();
+        let form_idx = self
+            .live
+            .forms
+            .iter()
+            .position(|f| f.id == id)
+            .ok_or_else(|| format!("no form {id}"))?;
+        let (out, backdrop) = {
+            let session = self.live.session.as_mut().ok_or("no live session")?;
+            let out = session.eval_form(src)?;
+            (out, session.backdrop().clone())
+        };
+        if out.full_rewrite {
+            return Err("replacement rewrites earlier marks; use a full load".into());
+        }
+        self.push_undo();
+        let mut positions: Vec<usize> = self
+            .live
+            .mark_form
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| **f == id)
+            .map(|(i, _)| i)
+            .collect();
+        let first = positions.first().copied().unwrap_or(self.marks.len());
+        let mut bb = (0, 0, 0, 0);
+        let mut affected = [false; 6];
+        for &i in positions.iter().rev() {
+            affected[layer_of(self.marks[i].role)] = true;
+            bb = union_bounds(bb, mark_bounds(&self.marks[i]));
+            self.marks.remove(i);
+            self.live.mark_form.remove(i);
+        }
+        let added = out.marks.len();
+        let mut insert_at = first.min(self.marks.len());
+        for m in out.marks {
+            bb = union_bounds(bb, mark_bounds(&m));
+            affected[layer_of(m.role)] = true;
+            self.marks.insert(insert_at, m);
+            self.live.mark_form.insert(insert_at, id);
+            insert_at += 1;
+        }
+        positions.clear();
+        self.live.forms[form_idx].src = src.trim().to_string();
+        if out.backdrop_changed {
+            self.backdrop = backdrop;
+            self.layers_ok = false;
+        }
+        self.live.session = None;
+        self.live.valid = false;
+        let layers: Vec<usize> = (0..6).filter(|&l| affected[l]).collect();
+        self.rebuild_layers_for(&layers);
+        if bb.2 > bb.0 && bb.3 > bb.1 {
+            self.compose(bb);
+        }
+        self.regen_src();
+        self.sel = None;
+        let total_us = t0.elapsed().as_secs_f64() * 1e6;
+        self.eval_ms = total_us as f32 / 1000.0;
+        self.status = format!("LIVE F{id} REPLACED · {} MARKS · {:.2} MS", self.marks.len(), total_us / 1000.0);
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "added": added,
+            "total": self.marks.len(),
+            "total_us": total_us.round() as u64,
+        }))
+    }
+
+    pub fn ink_erase(&mut self, id: Option<u64>, mark: Option<usize>) -> Result<Value, String> {
+        let t0 = Instant::now();
+        self.ensure_live()?;
+        self.ensure_layers();
+        let form_id = if let Some(id) = id {
+            id
+        } else if let Some(i) = mark {
+            let f = self.live.mark_form.get(i).copied().unwrap_or(0);
+            if f == 0 {
+                return Err(format!("mark {i} has no provenance"));
+            }
+            f
+        } else {
+            return Err("erase needs id or mark".into());
+        };
+        if !self.live.forms.iter().any(|f| f.id == form_id) {
+            return Err(format!("no form {form_id}"));
+        }
+        self.push_undo();
+        let (removed, _, _) = self.erase_form_inner(form_id);
+        self.regen_src();
+        let total_us = t0.elapsed().as_secs_f64() * 1e6;
+        self.status = format!("LIVE F{form_id} ERASED −{removed} · {} MARKS · {:.2} MS", self.marks.len(), total_us / 1000.0);
+        Ok(json!({
+            "ok": true,
+            "id": form_id,
+            "removed": removed,
+            "total": self.marks.len(),
+            "total_us": total_us.round() as u64,
+        }))
+    }
+
+    pub fn ink_state(&self) -> Value {
+        json!({
+            "ok": true,
+            "marks": self.marks.len(),
+            "forms": self.live.forms.len(),
+            "valid": self.live.valid,
+            "next_id": self.live.next_id,
+            "last_ms": self.eval_ms,
+            "path": self.path,
+            "src_len": self.src.len(),
+            "status": self.status,
+            "error": self.error,
+        })
+    }
+
+    pub fn ink_forms(&self) -> Value {
+        json!({
+            "ok": true,
+            "forms": self.live.forms.iter().map(|f| json!({"id": f.id, "src": f.src})).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Write the current live plate raster to a PNG (full derivation page
+    /// resolution). Used by `inkctl export` and for headless checking.
+    pub fn ink_export(&mut self, path: Option<&str>) -> Result<Value, String> {
+        let p = path.unwrap_or("export/live_form.png").to_string();
+        self.refresh();
+        if let Some(parent) = std::path::Path::new(&p).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        self.img
+            .save(&p)
+            .map_err(|e| format!("save {p}: {e}"))?;
+        Ok(json!({
+            "ok": true,
+            "path": p,
+            "marks": self.marks.len(),
+            "w": IW,
+            "h": IH,
+        }))
     }
 
     // ── engine raster rendering ─────────────────────────────────────────────
@@ -823,16 +1404,16 @@ impl FormDerivation {
         // Keep the source compact: drop points closer than 2.5 units, and cap
         // the knot count (the spline is smooth; 96 knots already read as one
         // continuous pull).
-        let mut thin: Vec<V2> = Vec::with_capacity(raw.len());
-        for p in raw {
-            if thin.last().map(|l| l.sub(p).len() >= 2.5).unwrap_or(true) {
-                thin.push(p);
+        let mut thin: Vec<(V2, f32)> = Vec::with_capacity(raw.len());
+        for (p, pr) in raw {
+            if thin.last().map(|(l, _)| l.sub(p).len() >= 2.5).unwrap_or(true) {
+                thin.push((p, pr));
             }
         }
         if thin.len() > 96 {
             let step = (thin.len() - 1) as f32 / 95.0;
             let last = *thin.last().unwrap();
-            let mut sampled: Vec<V2> = (0..96)
+            let mut sampled: Vec<(V2, f32)> = (0..96)
                 .map(|i| thin[((i as f32 * step).round() as usize).min(thin.len() - 1)])
                 .collect();
             *sampled.last_mut().unwrap() = last;
@@ -841,36 +1422,57 @@ impl FormDerivation {
         if thin.len() < 2 {
             return None;
         }
+        // Pressure envelope: arclength-normalized knots from the actual
+        // stylus pressure (mouse = uniform falloff). Capped at 48 knots.
+        let mut total = 0.0f32;
+        for w in thin.windows(2) {
+            total += w[0].0.sub(w[1].0).len();
+        }
+        let mut knots: Vec<(f32, f32)> = if total > 0.0 {
+            let mut acc = 0.0f32;
+            let mut out: Vec<(f32, f32)> = Vec::with_capacity(thin.len());
+            for (i, (_, pr)) in thin.iter().enumerate() {
+                if i > 0 {
+                    acc += thin[i - 1].0.sub(thin[i].0).len();
+                }
+                out.push((acc / total, *pr));
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        if knots.len() > 48 {
+            let step = (knots.len() - 1) as f32 / 47.0;
+            knots = (0..48)
+                .map(|i| knots[((i as f32 * step).round() as usize).min(knots.len() - 1)])
+                .collect();
+        }
+        if knots.first().map(|(t, _)| *t).unwrap_or(1.0) > 0.01 {
+            let p = knots[0].1.min(0.6);
+            knots.insert(0, (0.0, p));
+        }
+        if knots.last().map(|(t, _)| *t).unwrap_or(0.99) < 0.99 {
+            let p = knots.last().unwrap().1;
+            knots.push((1.0, p));
+        }
+        let pts: Vec<V2> = thin.iter().map(|(p, _)| *p).collect();
         let m = Mark::gesture(
-            Path::open_spline(&thin),
+            Path::open_spline(&pts),
             hand_pen(),
-            solemn_engine::construct::pen::pull(),
+            knots,
             HAND_INK,
             Role::Contour,
             0.9,
             0,
         );
         let line = solemn_engine::construct::inkout::mark_to_ink(&m)?;
-        let mut src = self.src.clone();
-        if !src.ends_with('\n') {
-            src.push('\n');
+        // Live path: evaluate this one form in the persistent session, append
+        // its mark(s), draw only the new geometry, and journal the source.
+        if let Err(e) = self.ink_append(&line) {
+            self.error = Some(e);
+            return None;
         }
-        if !src.contains("; @hand") {
-            src.push_str("\n; @hand - drawn on the canvas in FORM mode; each line is ordinary Ink\n");
-        }
-        src.push_str(&line);
-        src.push('\n');
-        if let Some(path) = &self.path {
-            if let Err(e) = std::fs::write(path, &src) {
-                self.error = Some(format!("cannot write {path}: {e}"));
-                return None;
-            }
-            // Keep hot reload in sync with our own write.
-            self.mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        }
-        self.src = src;
-        self.status = "HAND · APPENDED TO INK".to_string();
-        self.mark_dirty();
+        self.status = "HAND → INK LIVE".to_string();
         Some(line)
     }
 
@@ -894,12 +1496,23 @@ impl FormDerivation {
         if i >= self.marks.len() {
             return;
         }
+        // Persist the erase through form provenance when possible. A form that
+        // emits multiple marks is erased as a whole; live-authored forms emit
+        // one mark each.
+        if self.ensure_live().is_ok() {
+            if let Err(e) = self.ink_erase(None, Some(i)) {
+                self.error = Some(e);
+            }
+            return;
+        }
         self.marks.remove(i);
+        self.live.mark_form.remove(i);
         self.sel = match self.sel {
             Some(s) if s == i => None,
             Some(s) if s > i => Some(s - 1),
             x => x,
         };
+        self.invalidate_all();
     }
 
     /// Clear the canvas at the source level: blank the watched Ink file,
@@ -917,6 +1530,8 @@ impl FormDerivation {
         self.src = blank.to_string();
         self.params.clear();
         self.error = None;
+        self.live = LiveState::default();
+        self.layers_ok = false;
         self.invalidate_all();
         if let Some(path) = self.path.clone() {
             if std::fs::write(&path, blank).is_ok() {
@@ -930,10 +1545,55 @@ impl FormDerivation {
     /// Delete the selected derived mark. This is an immediate plate edit; a
     /// later source reload re-derives from Ink until mark→form provenance
     /// lands and the deletion can be written back to the source form.
+    /// Mark the composite raster stale without touching the layer cache:
+    /// the selected mark is drawn over the cached base, so moving it only
+    /// needs a re-composite, not a rebuild.
+    pub fn invalidate_img(&mut self) {
+        self.img_ok = false;
+    }
+
+    /// After an in-place mark edit (drag or knot move), persist it by
+    /// rewriting its owning form in the journal. Only single-mark forms are
+    /// rewritten; generator forms (`map`, multi-mark passes) keep their edit
+    /// in memory. Undo is not pushed here: the drag already snapshotted.
+    pub fn persist_mark_edit(&mut self, i: usize) -> bool {
+        if self.ensure_live().is_err() {
+            return false;
+        }
+        let Some(&form_id) = self.live.mark_form.get(i) else {
+            return false;
+        };
+        let count = self.live.mark_form.iter().filter(|&&f| f == form_id).count();
+        if count != 1 {
+            return false;
+        }
+        let Some(m) = self.marks.get(i) else {
+            return false;
+        };
+        let Some(line) = solemn_engine::construct::inkout::mark_to_ink(m) else {
+            return false;
+        };
+        let Some(f) = self.live.forms.iter_mut().find(|f| f.id == form_id) else {
+            return false;
+        };
+        f.src = line;
+        self.live.session = None;
+        self.live.valid = false;
+        self.regen_src();
+        self.status = format!("LIVE F{form_id} REWRITTEN · EDIT PERSISTED");
+        true
+    }
+
     pub fn delete_selected(&mut self) {
         let Some(i) = self.sel else {
             return;
         };
+        if self.ensure_live().is_ok() {
+            if let Err(e) = self.ink_erase(None, Some(i)) {
+                self.error = Some(e);
+            }
+            return;
+        }
         self.push_undo();
         self.erase_index(i);
         self.invalidate_all();
@@ -979,28 +1639,56 @@ impl FormDerivation {
         }
     }
 
+    /// Screen-space transform of the plate inside a UI rect: (scale, origin).
+    /// `view_zoom` is relative to fit-to-view; `view_pan` is in screen px.
+    pub fn viewport_transform(&self, ui_rect: Rect) -> (f32, Pos2) {
+        let fit = (ui_rect.width() / FORM_W).min(ui_rect.height() / FORM_H);
+        let scale = fit * self.view_zoom;
+        let ox = ui_rect.min.x + (ui_rect.width() - FORM_W * scale) * 0.5 + self.view_pan.x;
+        let oy = ui_rect.min.y + (ui_rect.height() - FORM_H * scale) * 0.5 + self.view_pan.y;
+        (scale, Pos2::new(ox, oy))
+    }
+
+    /// Zoom the form view around `cursor` without moving the form point under
+    /// the cursor.
+    pub fn zoom_at(&mut self, factor: f32, cursor: Pos2, ui_rect: Rect) {
+        let (s0, o0) = self.viewport_transform(ui_rect);
+        let fx = (cursor.x - o0.x) / s0;
+        let fy = (cursor.y - o0.y) / s0;
+        self.view_zoom = (self.view_zoom * factor).clamp(0.05, 20.0);
+        let fit = (ui_rect.width() / FORM_W).min(ui_rect.height() / FORM_H);
+        let s1 = fit * self.view_zoom;
+        let ox1 = cursor.x - fx * s1;
+        let oy1 = cursor.y - fy * s1;
+        self.view_pan.x = ox1 - ui_rect.min.x - (ui_rect.width() - FORM_W * s1) * 0.5;
+        self.view_pan.y = oy1 - ui_rect.min.y - (ui_rect.height() - FORM_H * s1) * 0.5;
+    }
+
+    /// Reset the form view to fit-to-window.
+    pub fn fit_view(&mut self) {
+        self.view_zoom = 1.0;
+        self.view_pan = Vec2::ZERO;
+    }
+
     /// Convert a screen position into form-page coordinates.
     pub fn screen_to_form_page(&self, ui_rect: Rect, screen: Pos2) -> V2 {
-        let scale = (ui_rect.width() / FORM_W).min(ui_rect.height() / FORM_H);
-        let ox = ui_rect.min.x + (ui_rect.width() - FORM_W * scale) * 0.5;
-        let oy = ui_rect.min.y + (ui_rect.height() - FORM_H * scale) * 0.5;
-        V2::new((screen.x - ox) / scale, (screen.y - oy) / scale)
+        let (scale, o) = self.viewport_transform(ui_rect);
+        V2::new((screen.x - o.x) / scale, (screen.y - o.y) / scale)
     }
 
     /// The form page rect letterboxed inside a UI rect.
     pub fn page_rect_in_ui(&self, ui_rect: Rect) -> Rect {
-        let scale = (ui_rect.width() / FORM_W).min(ui_rect.height() / FORM_H);
-        let ox = ui_rect.min.x + (ui_rect.width() - FORM_W * scale) * 0.5;
-        let oy = ui_rect.min.y + (ui_rect.height() - FORM_H * scale) * 0.5;
+        let (scale, o) = self.viewport_transform(ui_rect);
         Rect::from_min_size(
-            Pos2::new(ox, oy),
+            o,
             egui::vec2(FORM_W * scale, FORM_H * scale),
         )
     }
 
     /// Screen-pixels-per-form-unit inside a UI rect.
     pub fn page_scale(&self, ui_rect: Rect) -> f32 {
-        (ui_rect.width() / FORM_W).min(ui_rect.height() / FORM_H)
+        let (scale, _) = self.viewport_transform(ui_rect);
+        scale
     }
 
     /// Topmost visible mark under a form-page point.

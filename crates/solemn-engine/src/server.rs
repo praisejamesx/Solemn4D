@@ -308,6 +308,14 @@ fn forward(sender: &Sender<Job>, wake: &Wake, name: &str, args: Value) -> Value 
     if sender.send(job).is_err() {
         return json!({ "ok": false, "error": "app is not accepting commands" });
     }
+    // Live Ink ops are synchronous: the caller needs per-form timing, errors,
+    // and stable form ids, not a polled "accepted" acknowledgement.
+    if name.starts_with("ink_") {
+        return match wait.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(_) => json!({ "ok": false, "error": "ink op timed out" }),
+        };
+    }
     // Don't block on egui's repaint loop. Return immediately; client polls GET /scene
     // to observe the result. egui's update loop runs pump_jobs() each frame.
     match wait.try_recv() {
