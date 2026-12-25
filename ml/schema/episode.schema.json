@@ -1,52 +1,152 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://solemn4d.local/schema/episode-0.1.json",
-  "title": "Solemn4D Episode 0.1",
-  "description": "One auditable data record: art episode (static structure or recorded process) or instruction record. Honesty flags separate observed actions from static structure and inferred staging.",
+  "$id": "https://solemn4d.local/schema/episode-0.2.json",
+  "title": "Solemn4D Experience Episode 0.2",
+  "description": "One auditable experience record. Visual assets and instruction records live in the visual_knowledge lane; drawing trajectories (observed, synthetic or user) live in drawing_competence. Honesty flags separate observed human actions, synthetic actions and static structure.",
   "type": "object",
-  "required": ["schema_version", "kind", "episode_id", "created_at", "provenance", "source", "task", "trajectory", "artifacts", "stats", "training_gates"],
+  "required": [
+    "schema_version", "kind", "episode_id", "created_at", "source_class", "dataset_lane",
+    "asset_type", "provenance", "source", "task", "capability_targets", "trajectory",
+    "artifacts", "stats", "training_gates"
+  ],
   "properties": {
-    "schema_version": {"const": "0.1"},
-    "kind": {"enum": ["art_episode", "instruction_record"]},
+    "schema_version": {"const": "0.2"},
+    "kind": {"enum": ["visual_asset", "drawing_trajectory", "instruction_record"]},
     "episode_id": {"type": "string", "minLength": 3},
     "created_at": {"type": "string"},
+    "source_class": {
+      "enum": ["existing_artwork", "drawing_demonstration", "synthetic_demonstration", "user_interaction"]
+    },
+    "dataset_lane": {"enum": ["visual_knowledge", "drawing_competence"]},
+    "asset_type": {"type": "string"},
     "provenance": {"$ref": "#/$defs/provenance"},
     "source": {
       "type": "object",
       "required": ["format", "sha256"],
-      "properties": {"format": {"type": "string"}, "filename": {"type": "string"}, "sha256": {"type": "string"}, "bytes": {"type": "integer"}}
+      "properties": {
+        "format": {"type": "string"},
+        "filename": {"type": "string"},
+        "sha256": {"type": "string"},
+        "bytes": {"type": "integer", "minimum": 0}
+      }
     },
     "task": {
       "type": "object",
-      "properties": {"domain": {"type": "string"}, "intent": {"type": "string"}, "intent_source": {"enum": ["missing", "provided_by_operator", "artist_caption", "auto_captioned", "extracted_instruction"]}}
+      "required": ["domain", "instruction", "intent_source", "constraints", "references"],
+      "properties": {
+        "domain": {"type": "string"},
+        "instruction": {"type": "string"},
+        "intent_source": {
+          "enum": ["missing", "provided_by_operator", "artist_caption", "auto_captioned",
+                   "extracted_instruction", "synthetic_task_spec"]
+        },
+        "constraints": {"type": "object"},
+        "references": {"type": "array"},
+        "note": {"type": "string"}
+      }
+    },
+    "capability_targets": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["visual_understanding", "drawing_policy", "correction_improvement"]}
     },
     "trajectory": {
       "type": "object",
-      "required": ["type", "has_human_process_actions", "has_static_structure", "has_temporal_observation"],
+      "required": [
+        "type", "has_human_process_actions", "has_synthetic_process_actions",
+        "has_static_structure", "has_temporal_observation", "intention",
+        "initial_observation", "steps", "corrections", "final_state", "evaluation"
+      ],
       "properties": {
-        "type": {"enum": ["static_only", "observed_process", "derived_staging", "instruction_only"]},
+        "type": {
+          "enum": ["static_only", "instruction_only", "observed_process", "synthetic_process", "user_process"]
+        },
         "has_human_process_actions": {"type": "boolean"},
+        "has_synthetic_process_actions": {"type": "boolean"},
         "has_static_structure": {"type": "boolean"},
         "has_temporal_observation": {"type": "boolean"},
+        "intention": {"type": "string"},
+        "initial_observation": {"$ref": "#/$defs/observation"},
         "steps": {
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["index", "source", "action"],
+            "required": ["index", "phase", "intention", "action_source", "action", "observation"],
             "properties": {
               "index": {"type": "integer", "minimum": 0},
-              "source": {"enum": ["native_import", "recorded_action", "video_observation", "derived_staging", "synthetic", "human_correction"]},
-              "action": {"type": "object", "required": ["op"]},
-              "action_source": {"enum": ["observed", "inferred", "synthetic"]},
-              "observation": {"type": "object"}
+              "phase": {
+                "enum": ["proportions", "major_forms", "pose", "color_block", "contours",
+                         "details", "correction", "cleanup", "inspection", "other"]
+              },
+              "intention": {"type": "string"},
+              "action_source": {"enum": ["observed", "synthetic", "user", "derived"]},
+              "action": {
+                "type": "object",
+                "required": ["op"],
+                "properties": {
+                  "op": {
+                    "enum": ["add_layer", "draw_paths", "replace_shape", "replace_shapes",
+                             "set_layer_visibility", "delete_layer", "reorder_layer"]
+                  },
+                  "params": {"type": "object"}
+                }
+              },
+              "observation": {"$ref": "#/$defs/observation"},
+              "correction": {"$ref": "#/$defs/correction"}
+            }
+          }
+        },
+        "corrections": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/correction"}
+        },
+        "final_state": {"$ref": "#/$defs/observation"},
+        "evaluation": {
+          "type": "object",
+          "required": ["rubric_version", "evaluator", "human_reviewed", "metrics"],
+          "properties": {
+            "rubric_version": {"type": "string"},
+            "evaluator": {"type": "string"},
+            "human_reviewed": {"type": "boolean"},
+            "notes": {"type": "string"},
+            "metrics": {
+              "type": "object",
+              "properties": {
+                "geometry": {"$ref": "#/$defs/metric"},
+                "proportions": {"$ref": "#/$defs/metric"},
+                "recognizability": {"$ref": "#/$defs/metric"},
+                "visual_quality": {"$ref": "#/$defs/metric"},
+                "editability": {"$ref": "#/$defs/metric"}
+              }
             }
           }
         },
         "note": {"type": "string"}
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"type": {"enum": ["observed_process", "synthetic_process", "user_process"]}},
+            "required": ["type"]
+          },
+          "then": {
+            "properties": {
+              "evaluation": {
+                "required": ["rubric_version", "evaluator", "human_reviewed", "metrics"],
+                "properties": {
+                  "metrics": {
+                    "required": ["geometry", "proportions", "recognizability", "visual_quality", "editability"]
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "artifacts": {
       "type": "object",
+      "required": ["files"],
       "properties": {
         "canonical": {"type": "string"},
         "canonical_sha256": {"type": "string"},
@@ -54,6 +154,7 @@
         "final_sha256": {"type": ["string", "null"]},
         "derived_parts": {"type": ["string", "null"]},
         "pages_index": {"type": "string"},
+        "pages_index_sha256": {"type": "string"},
         "files": {"type": "object", "additionalProperties": {"type": "string"}}
       }
     },
@@ -64,13 +165,44 @@
       "properties": {
         "commercial_training_use": {"type": "boolean"},
         "is_static_structure_only": {"type": "boolean"},
+        "is_instruction_only": {"type": "boolean"},
+        "instruction_only": {"type": "boolean"},
         "has_observed_trajectory": {"type": "boolean"},
+        "has_human_process_actions": {"type": "boolean"},
+        "has_synthetic_process_actions": {"type": "boolean"},
+        "is_synthetic_demonstration": {"type": "boolean"},
+        "is_user_interaction": {"type": "boolean"},
+        "has_scripted_ground_truth_corrections": {"type": "boolean"},
         "needs_instruction_annotation": {"type": "boolean"},
         "needs_human_review": {"type": "boolean"},
+        "human_reviewed": {"type": "boolean"},
         "split_group": {"type": "string"}
       }
-    }
+    },
+    "ingest_notes": {"type": "array", "items": {"type": "string"}},
+    "ingestion_warnings": {"type": "array", "items": {"type": "string"}}
   },
+  "allOf": [
+    {
+      "if": {"properties": {"kind": {"const": "drawing_trajectory"}}, "required": ["kind"]},
+      "then": {
+        "properties": {
+          "dataset_lane": {"const": "drawing_competence"},
+          "trajectory": {
+            "properties": {
+              "type": {"enum": ["observed_process", "synthetic_process", "user_process"]}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"kind": {"enum": ["visual_asset", "instruction_record"]}}, "required": ["kind"]},
+      "then": {
+        "properties": {"dataset_lane": {"const": "visual_knowledge"}}
+      }
+    }
+  ],
   "$defs": {
     "provenance": {
       "type": "object",
@@ -84,13 +216,47 @@
         "attribution": {"type": "string"},
         "license_name": {"type": "string"},
         "license_url": {"type": "string"},
-        "rights_basis": {"enum": ["owned", "public_domain", "cc0", "cc_by", "permissive_license", "cc_by_sa", "noncommercial", "unknown"]},
+        "rights_basis": {
+          "enum": ["owned", "public_domain", "cc0", "cc_by", "permissive_license",
+                   "cc_by_sa", "noncommercial", "unknown"]
+        },
         "rights_notes": {"type": "string"},
         "retrieved_at": {"type": "string"},
         "consent_documented": {"type": "boolean"},
         "source_sha256": {"type": "string"},
-        "source_bytes": {"type": "integer"},
+        "source_bytes": {"type": "integer", "minimum": 0},
         "commercial_training_use": {"type": "boolean"}
+      }
+    },
+    "observation": {
+      "type": "object",
+      "properties": {
+        "render": {"type": ["string", "null"]},
+        "state": {"type": ["string", "null"]},
+        "canonical": {"type": "string"},
+        "pages_index": {"type": "string"}
+      }
+    },
+    "correction": {
+      "type": "object",
+      "required": ["step_index", "reason", "applied"],
+      "properties": {
+        "step_index": {"type": "integer", "minimum": 0},
+        "target_step_index": {"type": ["integer", "null"]},
+        "source_step_index": {"type": ["integer", "null"]},
+        "reason": {"type": "string"},
+        "applied": {"type": "boolean"},
+        "accepted": {"type": ["boolean", "null"]},
+        "accepted_source": {"type": "string"}
+      }
+    },
+    "metric": {
+      "type": "object",
+      "required": ["score", "method"],
+      "properties": {
+        "score": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "method": {"type": "string"},
+        "details": {"type": "object"}
       }
     }
   }

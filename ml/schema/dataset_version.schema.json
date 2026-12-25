@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://solemn4d.local/schema/dataset_version-0.2.json",
+  "title": "Solemn4D Dataset Version 0.2",
+  "description": "Immutable frozen snapshot of a dataset root, with content/artifact hashes, group-safe splits and lane/source counts.",
+  "type": "object",
+  "required": ["schema_version", "kind", "name", "created_at", "content_hash", "episode_count", "counts", "split_policy", "episodes"],
+  "properties": {
+    "schema_version": {"const": "0.2"},
+    "kind": {"const": "dataset_version"},
+    "name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "created_at": {"type": "string"},
+    "content_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "episode_count": {"type": "integer", "minimum": 0},
+    "counts": {
+      "type": "object",
+      "properties": {
+        "by_kind": {"type": "object", "additionalProperties": {"type": "integer"}},
+        "by_dataset_lane": {"type": "object", "additionalProperties": {"type": "integer"}},
+        "by_source_class": {"type": "object", "additionalProperties": {"type": "integer"}},
+        "by_trajectory_type": {"type": "object", "additionalProperties": {"type": "integer"}},
+        "by_rights_basis": {"type": "object", "additionalProperties": {"type": "integer"}},
+        "by_capability": {"type": "object", "additionalProperties": {"type": "integer"}},
+        "by_split": {"type": "object", "additionalProperties": {"type": "integer"}}
+      }
+    },
+    "split_policy": {
+      "type": "object",
+      "required": ["method", "salt", "groups", "group_field", "leakage_rule"],
+      "properties": {
+        "method": {"const": "sha256-bucket-v1"},
+        "salt": {"type": "string"},
+        "groups": {
+          "type": "object",
+          "required": ["train", "val", "test"],
+          "properties": {
+            "train": {"type": "integer"},
+            "val": {"type": "integer"},
+            "test": {"type": "integer"}
+          }
+        },
+        "group_field": {"const": "training_gates.split_group"},
+        "leakage_rule": {"type": "string"}
+      }
+    },
+    "episodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["episode_id", "path", "kind", "source_class", "dataset_lane", "trajectory_type",
+                     "commercial_training_use", "episode_sha256", "artifact_sha256", "split", "split_group"],
+        "properties": {
+          "episode_id": {"type": "string"},
+          "path": {"type": "string"},
+          "kind": {"type": "string"},
+          "source_class": {"type": "string"},
+          "dataset_lane": {"type": "string"},
+          "asset_type": {"type": "string"},
+          "trajectory_type": {"type": ["string", "null"]},
+          "capability_targets": {"type": "array", "items": {"type": "string"}},
+          "rights_basis": {"type": "string"},
+          "commercial_training_use": {"type": "boolean"},
+          "has_observed_trajectory": {"type": "boolean"},
+          "has_human_process_actions": {"type": "boolean"},
+          "has_synthetic_process_actions": {"type": "boolean"},
+          "steps": {"type": "integer", "minimum": 0},
+          "corrections": {"type": "integer", "minimum": 0},
+          "layers": {"type": "integer", "minimum": 0},
+          "shape_count": {"type": "integer", "minimum": 0},
+          "derived_parts": {"type": "integer", "minimum": 0},
+          "episode_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "artifact_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "split": {"enum": ["train", "val", "test"]},
+          "split_group": {"type": "string"}
+        }
+      }
+    }
+  }
+}

@@ -1,10 +1,17 @@
-# Model ↔ canvas contract: ROI part drawing (v0.1)
+# Model ↔ canvas contract: ROI part drawing (v0.2)
 
 The model does **not** emit one giant flat SVG and does not paint pixels. It
 draws one editable part at a time, inside a told region of interest (ROI), and
 the engine renders the result back. That keeps token sequences short enough for
 free T4 GPUs, makes coordinates easier to learn, and makes targeted edits
 native instead of impossible.
+
+This document is the **model-facing policy interface**. The shared canonical
+scene state, replayable action vocabulary, trajectory envelope and product
+logging contract are implemented in `solemn_data/experience.py` (v0.2) and
+described in `../docs/SHARED_DRAWING_REPRESENTATION.md`. The ROI response below
+is converted by the inference adapter into canonical canvas-space actions
+(`draw_paths` / `replace_shapes`); it is not a second scene format.
 
 This contract is the target for both data extraction (`derived/parts.json`)
 and the future free-GPU policy pilot. It is intentionally small enough to
@@ -54,7 +61,7 @@ critic comes only when free-GPU/local inference allows it.
 
 ```json
 {
-  "contract": "roi_part_v0.1",
+  "contract": "roi_part_v0.2",
   "plate": {
     "task_intent": "bust of a young masked cartographer, clean ink + flat colour, 3/4 view",
     "style_tags": ["clean ink", "flat colour", "limited palette"],
@@ -86,7 +93,7 @@ model never sees unbounded pixel coordinates for its output.
 
 ```json
 {
-  "contract": "roi_part_v0.1",
+  "contract": "roi_part_v0.2",
   "layer": {"name": "brow_left", "role": "ink", "blend": "normal", "opacity": 1.0},
   "items": [
     {
@@ -135,15 +142,26 @@ a new crop + complete composite for the next call.
 
 ## 4. Operations for edits and trajectories
 
-Part drawing is the first operation. The action vocabulary for session logs
-and later policies:
+The canonical action vocabulary implemented and replayed by
+`solemn_data/experience.py` today (canvas-space geometry; see
+`SHARED_DRAWING_REPRESENTATION.md`):
 
 | op | meaning | data source |
 |---|---|---|
-| `add_part` / `draw_part` | create layer/part with normalized paths | static layer extraction or recorded strokes |
+| `add_layer` | create an editable layer at a z-index | recorded actions, synthetic, product logs |
+| `draw_paths` | append canvas-space shapes to a vector layer | recorded strokes converted to paths, synthetic, product logs |
+| `replace_shape` / `replace_shapes` | targeted in-place replacement of named shape(s) | corrections, targeted edits, synthetic |
+| `set_layer_visibility` | hide/show a layer | recorded actions, product logs |
+| `delete_layer` | remove a layer (e.g. construction clean-up) | recorded actions, synthetic, product logs |
+| `reorder_layer` | reorder top-level layers | recorded actions, product logs |
+
+Policy/product operations planned on top of the same dispatcher (not yet
+implemented; do not log them as ad-hoc formats):
+
+| op | meaning | data source |
+|---|---|---|
+| `draw_part` / `replace_part` | ROI-normalized part call → create/regenerate one part | policy output + product edit logs |
 | `set_style` | change fill/stroke/width/opacity | recorded actions, or derived |
-| `replace_part` | regenerate one part from a new instruction (ROI call) | product edit logs |
-| `delete_part` / `reorder_part` | remove/re-z part | recorded actions |
 | `transform_part` | move/scale/rotate a layer/part | recorded actions |
 | `accept` / `reject` | human verdict on a generated part/edit | product feedback |
 
@@ -151,10 +169,13 @@ A **targeted edit** is: planner identifies the minimal affected part set (e.g.
 `brow_left`, `brow_right` for "make him angry"); freeze all other parts;
 regenerate only those ROIs with the edit instruction; render; user accepts /
 rejects / draws correction. Each attempt is a preference/trajectory record.
+The synthetic demo already exercises this at shape level: its correction step
+uses `replace_shapes` to change only the raised-arm shapes and leaves every
+other shape untouched.
 
 ## 5. What the data pipeline must supply per example
 
-From static layered/vector art (already started):
+From static layered/vector art (v0.2 working; visual-knowledge lane):
 
 - `target.items` = normalized ROI paths of a layer (from `canonical.json`);
 - `roi_canvas` = padded layer bbox clipped to canvas;
@@ -168,22 +189,38 @@ From static layered/vector art (already started):
 From observed drawing process (Drawpile commands, recorder observations):
 
 - canvas state before/after; actions with timestamps, brush, colour, layer;
-- convert stroke batches to the same ROI/path schema where possible; keep
-  original action log untouched alongside derived training examples;
+- convert stroke batches to the same canonical action vocabulary and ROI/path
+  schema where possible; keep the original action log untouched alongside
+  derived training examples;
 - `trajectory.type: observed_process`, `has_human_process_actions: true` only
-  when commands are truly recorded. Video snapshots are `video_observation`
-  and never labelled as per-stroke actions.
+  when commands are truly recorded. Video snapshots are observed states and
+  never labelled as per-stroke actions;
+- Drawpile `.dprec/.dptxt/.dppr` ingestion is the next pipeline increment; the
+  replay/package path is already implemented and tested with observed/user
+  scripts.
 
-From synthetic data:
+From synthetic data (v0.2 working):
 
-- mark `source: "synthetic"` and `action_source: "synthetic"`; never mix with
-  human-observed counts in evaluation reports.
+- mark `source_class: "synthetic_demonstration"`, `trajectory.type:
+  "synthetic_process"`, `action_source: "synthetic"`; never mix with
+  human-observed counts in evaluation reports;
+- synthetic deterministic checks may score geometry/proportions/editability,
+  but recognizability and visual quality stay `null` until independently rated.
+
+From user interactions (v0.2 replay path tested; real logging blocked until
+paid pilots/consent flow):
+
+- `source_class: "user_interaction"`, `trajectory.type: "user_process"`,
+  `action_source: "user"`;
+- `accepted` is a real human verdict or `null`; never inferred from download or
+  non-correction; preserve consent/retention scope in provenance.
 
 ## 6. Free-GPU training shape (pilot)
 
-- Model: a small permissive text/code LLM first (e.g. Qwen2.5-1.5B-Instruct,
-  Apache-2.0) with 4-bit QLoRA; input = compact request JSON/prompt (intent,
-  part metadata, ROI, limits; text-only v0), output = `PartDrawing` JSON.
+- Model: a small permissive text/code LLM first (candidate:
+  `Qwen2.5-1.5B-Instruct`, model card Apache-2.0; re-verify licence/weights at
+  download) with 4-bit QLoRA; input = compact request JSON/prompt (intent, part
+  metadata, ROI, limits; text-only v0), output = `PartDrawing` JSON.
 - A vision-conditioned variant (VLM with the 600 px context crop) is the next
   step if the text-only policy cannot close the gap; it is heavier on a T4, so
   it is not the first run.
@@ -199,12 +236,19 @@ From synthetic data:
 - Adapters are tiny and checkpointed per run so Kaggle/Colab session limits do
   not lose progress. Datasets and code live in a Kaggle Dataset/Notebook; no
   paid API is required for the pilot.
+- Staged roadmap and gates: `../docs/TRAINING_ROADMAP_2026-12.md`.
 
 ## 7. Mapping to the product and engine
 
-- `canonical.json` is the contract between the data pipeline and any trainer.
-- A thin adapter converts `PartDrawing` ↔ canonical layer → existing mark/Ink/
-  SVG export in Solemn4D (later Rust-native; no need to wait for the GUI).
+- `canonical.json` and trajectory snapshots are the shared scene-state contract
+  between the data pipeline, replay/training environment and future product.
+- A thin adapter converts `PartDrawing` (normalized ROI) → canonical
+  canvas-space action (`draw_paths` / `replace_shapes`) → existing mark/Ink/SVG
+  export in Solemn4D (later Rust-native; no need to wait for the GUI).
+- The Python replay engine in `solemn_data/experience.py` is the first working
+  implementation of the shared contract; the Rust engine is not yet migrated.
+  See `../docs/SHARED_DRAWING_REPRESENTATION.md` for the seam and inference
+  gateway path.
 - Long-term, this ROI/part contract is also the GUI's natural editing unit:
   selection, regeneration, recolouring and undo operate on parts, not on a
   flattened image or one anonymous SVG soup.

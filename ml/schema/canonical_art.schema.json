@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://solemn4d.local/schema/canonical_art-0.1.json",
-  "title": "Solemn4D Canonical Art 0.1",
-  "description": "Static structured art: layers bottom-to-top, vector paths in canvas units. Does not imply observed drawing order.",
+  "$id": "https://solemn4d.local/schema/canonical_art-0.2.json",
+  "title": "Solemn4D Canonical Scene 0.2",
+  "description": "Shared scene-state document: layers bottom-to-top, vector paths in canvas units. Used for static art and for trajectory state snapshots; does not imply observed drawing order unless referenced by a drawing_trajectory episode.",
   "type": "object",
   "required": ["schema_version", "kind", "canvas", "layers", "stats"],
   "properties": {
-    "schema_version": {"const": "0.1"},
+    "schema_version": {"const": "0.2"},
     "kind": {"const": "canonical_art"},
     "canvas": {
       "type": "object",
@@ -26,7 +26,10 @@
     "source_format": {"type": "string"},
     "source_meta": {"type": "object"},
     "warnings": {"type": "array", "items": {"type": "string"}},
-    "stats": {"type": "object", "required": ["layer_count", "shape_count", "segment_count"]}
+    "stats": {
+      "type": "object",
+      "required": ["layer_count", "shape_count", "segment_count"]
+    }
   },
   "$defs": {
     "layer": {
@@ -36,7 +39,9 @@
         "id": {"type": "string", "pattern": "^L[0-9]{4,}$"},
         "name": {"type": "string"},
         "kind": {"enum": ["group", "vector", "raster", "text", "unknown"]},
-        "role": {"enum": ["sketch", "ink", "color", "shading", "background", "mask", "effects", "text", "group", "unknown"]},
+        "role": {
+          "enum": ["sketch", "ink", "color", "shading", "background", "mask", "effects", "text", "group", "unknown"]
+        },
         "role_source": {"type": "string"},
         "visible": {"type": "boolean"},
         "opacity": {"type": "number", "minimum": 0, "maximum": 1},
@@ -72,7 +77,8 @@
             "opacity": {"type": "number", "minimum": 0, "maximum": 1}
           }
         },
-        "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}
+        "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+        "roi_canvas": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}
       }
     },
     "subpath": {

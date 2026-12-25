@@ -2,9 +2,11 @@
 
 Second-pass strategy after the quality audit. Companion files:
 
-- `ml/README.md` — working v0.1 data pipeline + commands + format findings
+- `ml/README.md` — working v0.2 data pipeline + commands + format findings
 - `ml/ACTION_DSL.md` — how the model draws on the canvas (ROI part contract)
-- `ml/schema/*.schema.json` — machine-readable episode/canonical schemas
+- `ml/schema/*.schema.json` — machine-readable episode/canonical/version schemas
+- `docs/TRAINING_ROADMAP_2026-12.md` — four sources, two lanes, capabilities, free-GPU roadmap and gates
+- `docs/SHARED_DRAWING_REPRESENTATION.md` — shared scene/action/observation and inference/logging contract
 - `docs/AUDIT_STRATEGY_2026-12.md` — earlier quality audit and research read
 
 ## 1. Decision in one page
@@ -33,12 +35,16 @@ Second-pass strategy after the quality audit. Companion files:
    sequences (start Qwen2.5-1.5B-Instruct, Apache-2.0). No full 7B SFT, no
    multi-node RLRF, no paid APIs before pilots pay. Revenue/credits come after
    evidence, not before.
-6. **What is already real:** `ml/` is implemented and tested (9 unit tests
-   pass), parses real `.kra`, `.ora`, `.svg`, PDF pages, creates canonical
-   layered/vector packages with provenance/rights gates and ROI parts. A
-   smoke run produced 14 valid packages from 12 real SVG-Stack rows + 2 real
-   Krita fixtures, 13 with vector geometry. Zero are legally cleared for
-   commercial use, and zero are process trajectories — both flags are explicit.
+6. **What is already real:** `ml/` v0.2 is implemented and tested (14 unit
+   tests pass): parses real `.kra`, `.ora`, `.svg`, PDF pages; creates canonical
+   layered/vector packages with provenance/rights gates and ROI parts; replays
+   trajectory scripts into observation/correction packages; generates
+   clearly-labelled synthetic character-construction demos; freezes immutable
+   content-hashed dataset versions with group-safe splits. The earlier v0.1
+   static smoke run produced 14 valid packages from 12 real SVG-Stack rows + 2
+   real Krita fixtures, 13 with vector geometry. Zero were legally cleared for
+   commercial use, and zero were process trajectories — both flags are explicit.
+   No GPU training or paid pilot has happened yet.
 
 ## 2. What we are sure of, and what must be tested
 
@@ -50,7 +56,7 @@ Second-pass strategy after the quality audit. Companion files:
 | Drawpile recordings are the real command-log source | **sure from official docs/source tree; parser not built yet** | `.dprec/.dptxt` command recordings and `.dppr` SQLite+zstd history with snapshots; `drawpile-srv --record` |
 | Krita Recorder captures timelapse snapshots, not stroke commands | **sure** | official Krita Recorder docker docs: snapshots per stroke/interval → MP4 |
 | Open big datasets are commercially usable | **false** | HF API: MMSVG-Icon/Illustration = CC-BY-NC-SA 4.0; LottieGPT = CC-BY-NC-SA 4.0; SVG-Stack exposes no licence field and is The-Stack-derived |
-| Pipeline can package real SVG/KRA/ORA/PDF | **sure (tested now)** | `ml/tests` 9/9 pass; `ml/smoke_data` 14 valid episodes |
+| Pipeline can package real SVG/KRA/ORA/PDF + replay trajectories | **sure (tested now)** | `ml/tests` 14/14 pass; v0.2 synthetic trajectory smoke 3/3 valid; earlier static smoke 14 valid episodes |
 | A small free-GPU policy can draw at the quality bar | **unproven** | first free-GPU pilot; hard gate below |
 | Studios will pay for on-model plates | **unproven** | 10 buyer conversations + 3 paid concierge pilots before building GUI |
 | Owned/consented process data can be acquired | **unproven** | artist/school/studio partnerships; record first 20–50 sessions with written training consent |
@@ -151,7 +157,7 @@ Verified in this pass unless marked. Full details and file-format notes are in
 - Modern drawing books/tutorials are copyrighted; do **not** bulk-scrape them
   for a commercial model. Use public-domain/CC/owned/publisher-licensed
   material, or artists who grant training rights.
-- Even legally clean PDFs are prose + figures, not trajectories. v0.1 ingests
+- Even legally clean PDFs are prose + figures, not trajectories. The pipeline ingests
   pages + text + thumbnails as `instruction_record` with
   `has_human_process_actions: false`. Turn a small number (target ~50–200)
   into verified **principle cards** and rubric criteria (e.g. line hierarchy,
@@ -227,17 +233,25 @@ corrections teach the dynamical drawing skill.
 
 Run: `cd solemn4d/ml; python -m unittest discover -s tests -v`.
 
-- **9/9 tests pass** (SVG path/arc/transform, KRA layer scaling, ORA hierarchy,
-  PDF instruction records, rights gates, package roundtrip, CLI/validate).
-- Real smoke run: 12 `starvector/svg-stack` rows + 2 real KRA fixtures →
-  **14 valid episodes, 13 with vector layers, 36 derived ROI parts**. Rights
-  all `unknown` → **0 commercial-training episodes**; all `static_only` →
-  **0 observed trajectories**. This is the pipeline behaving correctly.
+- **14/14 tests pass** (SVG path/arc/transform, KRA layer scaling, ORA hierarchy,
+  PDF instruction records, rights gates, package roundtrip, CLI/validate,
+  synthetic trajectory replay, targeted correction isolation, source-honesty
+  rejection, observed/user labels, immutable versioning/splits/tamper checks).
+- v0.2 synthetic smoke: 3 generated `drawing_trajectory` packages (12 steps,
+  13 observations, 3 final layers, 46 shapes, 1 targeted arm correction each),
+  all owned/synthetic, 0 counted as human-observed. Synthetic style is
+  diagrammatic and is not a quality benchmark.
+- Earlier v0.1 static smoke run: 12 `starvector/svg-stack` rows + 2 real KRA
+  fixtures → **14 valid episodes, 13 with vector layers, 36 derived ROI parts**.
+  Rights all `unknown` → **0 commercial-training episodes**; all `static_only`
+  → **0 observed trajectories**. Those legacy local packages predate schema 0.2
+  and are reference evidence only.
 - Packaged: canonical layered JSON, authoritative final renders, extracted
   ORA layers, Krita vector layer mapping from points to pixel canvas, manifest,
-  hashes, warnings, ROI-normalised parts, conservative rights gates.
+  hashes, warnings, ROI-normalised parts, conservative rights gates, trajectory
+  observations/corrections/evaluation, immutable version files and dataset pointer.
 - Deliberately not faked: Krita raster layer previews (raw tiles not decoded),
-  stroke order, missing instructions, edit history.
+  stroke order, missing instructions, edit history, human aesthetic scores.
 
 **Next pipeline increments (P0):**
 
@@ -271,7 +285,8 @@ See `ml/ACTION_DSL.md` for full contract. Short version:
 
 ## 8. Immediate execution order (next 10 working days)
 
-1. **Today's state:** pipeline v0.1 + docs done; no GPU needed.
+1. **Today's state:** pipeline v0.2 + shared representation/roadmap docs done;
+   no GPU needed.
 2. **Days 1–2 — process capture path:** add Drawpile command/timelapse ingest;
    install/run Drawpile locally as needed; record or obtain 3–5 consented
    sessions (your own or partner artists) → first real trajectory packages.

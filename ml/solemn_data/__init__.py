@@ -1,8 +1,8 @@
-"""Solemn4D drawing-data package (v0.1).
+"""Solemn4D drawing-experience data package (v0.2).
 
-Purpose: turn heterogeneous art sources into one auditable, model-ready
-canonical representation plus an episode record. Static layered documents are
-never mislabelled as observed drawing trajectories.
+One coherent representation for scene state, drawing actions, trajectories,
+static art, provenance and training/evaluation gates. Static art is never
+mislabelled as an observed drawing trajectory.
 """
 
-SCHEMA_VERSION = "0.1"
+SCHEMA_VERSION = "0.2"
