@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://solemn4d.local/schema/canonical_art-0.1.json",
+  "title": "Solemn4D Canonical Art 0.1",
+  "description": "Static structured art: layers bottom-to-top, vector paths in canvas units. Does not imply observed drawing order.",
+  "type": "object",
+  "required": ["schema_version", "kind", "canvas", "layers", "stats"],
+  "properties": {
+    "schema_version": {"const": "0.1"},
+    "kind": {"const": "canonical_art"},
+    "canvas": {
+      "type": "object",
+      "required": ["width", "height", "unit", "viewBox", "background"],
+      "properties": {
+        "width": {"type": "number", "exclusiveMinimum": 0},
+        "height": {"type": "number", "exclusiveMinimum": 0},
+        "unit": {"type": "string"},
+        "viewBox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+        "background": {"type": "string"}
+      }
+    },
+    "layers": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/layer"}
+    },
+    "source_format": {"type": "string"},
+    "source_meta": {"type": "object"},
+    "warnings": {"type": "array", "items": {"type": "string"}},
+    "stats": {"type": "object", "required": ["layer_count", "shape_count", "segment_count"]}
+  },
+  "$defs": {
+    "layer": {
+      "type": "object",
+      "required": ["id", "name", "kind", "role", "visible", "opacity", "blend"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^L[0-9]{4,}$"},
+        "name": {"type": "string"},
+        "kind": {"enum": ["group", "vector", "raster", "text", "unknown"]},
+        "role": {"enum": ["sketch", "ink", "color", "shading", "background", "mask", "effects", "text", "group", "unknown"]},
+        "role_source": {"type": "string"},
+        "visible": {"type": "boolean"},
+        "opacity": {"type": "number", "minimum": 0, "maximum": 1},
+        "blend": {"type": "string"},
+        "bbox": {"type": ["array", "null"], "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+        "children": {"type": "array", "items": {"$ref": "#/$defs/layer"}},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/item"}},
+        "raster": {"type": "object"},
+        "source": {"type": "object"}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "group"}}}, "then": {"required": ["children"]}},
+        {"if": {"properties": {"kind": {"const": "vector"}}}, "then": {"required": ["items"]}}
+      ]
+    },
+    "item": {
+      "type": "object",
+      "required": ["subpaths", "style"],
+      "properties": {
+        "id": {"type": "string"},
+        "subpaths": {"type": "array", "items": {"$ref": "#/$defs/subpath"}},
+        "style": {
+          "type": "object",
+          "properties": {
+            "fill": {"type": "string"},
+            "fill_opacity": {"type": "number", "minimum": 0, "maximum": 1},
+            "fill_rule": {"type": "string"},
+            "stroke": {"type": "string"},
+            "stroke_width": {"type": "number", "minimum": 0},
+            "stroke_opacity": {"type": "number", "minimum": 0, "maximum": 1},
+            "stroke_linecap": {"type": "string"},
+            "stroke_linejoin": {"type": "string"},
+            "opacity": {"type": "number", "minimum": 0, "maximum": 1}
+          }
+        },
+        "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}
+      }
+    },
+    "subpath": {
+      "type": "object",
+      "required": ["closed", "start", "segments"],
+      "properties": {
+        "closed": {"type": "boolean"},
+        "start": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+        "segments": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"enum": ["L", "C"]},
+              {"type": "array", "items": {"type": "number"}}
+            ]
+          }
+        }
+      }
+    }
+  }
+}

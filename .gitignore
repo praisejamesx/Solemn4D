@@ -6,3 +6,7 @@ app.err.log
 app.out.log
 **/*.rs.bk
 .DS_Store
+# ML data packages: raw/derived art and smoke-test downloads stay local
+/ml/smoke_data/
+/ml/.work/
+/ml/**/__pycache__/

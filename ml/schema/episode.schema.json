@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://solemn4d.local/schema/episode-0.1.json",
+  "title": "Solemn4D Episode 0.1",
+  "description": "One auditable data record: art episode (static structure or recorded process) or instruction record. Honesty flags separate observed actions from static structure and inferred staging.",
+  "type": "object",
+  "required": ["schema_version", "kind", "episode_id", "created_at", "provenance", "source", "task", "trajectory", "artifacts", "stats", "training_gates"],
+  "properties": {
+    "schema_version": {"const": "0.1"},
+    "kind": {"enum": ["art_episode", "instruction_record"]},
+    "episode_id": {"type": "string", "minLength": 3},
+    "created_at": {"type": "string"},
+    "provenance": {"$ref": "#/$defs/provenance"},
+    "source": {
+      "type": "object",
+      "required": ["format", "sha256"],
+      "properties": {"format": {"type": "string"}, "filename": {"type": "string"}, "sha256": {"type": "string"}, "bytes": {"type": "integer"}}
+    },
+    "task": {
+      "type": "object",
+      "properties": {"domain": {"type": "string"}, "intent": {"type": "string"}, "intent_source": {"enum": ["missing", "provided_by_operator", "artist_caption", "auto_captioned", "extracted_instruction"]}}
+    },
+    "trajectory": {
+      "type": "object",
+      "required": ["type", "has_human_process_actions", "has_static_structure", "has_temporal_observation"],
+      "properties": {
+        "type": {"enum": ["static_only", "observed_process", "derived_staging", "instruction_only"]},
+        "has_human_process_actions": {"type": "boolean"},
+        "has_static_structure": {"type": "boolean"},
+        "has_temporal_observation": {"type": "boolean"},
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["index", "source", "action"],
+            "properties": {
+              "index": {"type": "integer", "minimum": 0},
+              "source": {"enum": ["native_import", "recorded_action", "video_observation", "derived_staging", "synthetic", "human_correction"]},
+              "action": {"type": "object", "required": ["op"]},
+              "action_source": {"enum": ["observed", "inferred", "synthetic"]},
+              "observation": {"type": "object"}
+            }
+          }
+        },
+        "note": {"type": "string"}
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "properties": {
+        "canonical": {"type": "string"},
+        "canonical_sha256": {"type": "string"},
+        "final_render": {"type": ["string", "null"]},
+        "final_sha256": {"type": ["string", "null"]},
+        "derived_parts": {"type": ["string", "null"]},
+        "pages_index": {"type": "string"},
+        "files": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "stats": {"type": "object"},
+    "training_gates": {
+      "type": "object",
+      "required": ["commercial_training_use", "has_observed_trajectory"],
+      "properties": {
+        "commercial_training_use": {"type": "boolean"},
+        "is_static_structure_only": {"type": "boolean"},
+        "has_observed_trajectory": {"type": "boolean"},
+        "needs_instruction_annotation": {"type": "boolean"},
+        "needs_human_review": {"type": "boolean"},
+        "split_group": {"type": "string"}
+      }
+    }
+  },
+  "$defs": {
+    "provenance": {
+      "type": "object",
+      "required": ["source_type", "rights_basis", "commercial_training_use"],
+      "properties": {
+        "source_type": {"type": "string"},
+        "source_name": {"type": "string"},
+        "source_url": {"type": "string"},
+        "source_path": {"type": "string"},
+        "author": {"type": "string"},
+        "attribution": {"type": "string"},
+        "license_name": {"type": "string"},
+        "license_url": {"type": "string"},
+        "rights_basis": {"enum": ["owned", "public_domain", "cc0", "cc_by", "permissive_license", "cc_by_sa", "noncommercial", "unknown"]},
+        "rights_notes": {"type": "string"},
+        "retrieved_at": {"type": "string"},
+        "consent_documented": {"type": "boolean"},
+        "source_sha256": {"type": "string"},
+        "source_bytes": {"type": "integer"},
+        "commercial_training_use": {"type": "boolean"}
+      }
+    }
+  }
+}

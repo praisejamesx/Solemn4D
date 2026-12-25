@@ -26,17 +26,25 @@ use std::time::{Duration, Instant};
 /// validation loop for authored art, no app required.
 fn render_cmd(args: &[String]) -> Result<serde_json::Value, String> {
     let (Some(file), Some(out)) = (args.get(1), args.get(2)) else {
-        return Err("render needs <in.ink> <out.png> [w] [h]".into());
+        return Err("render needs <in.ink> <out.png> [w] [h] [param=value ...]".into());
     };
     let src = std::fs::read_to_string(file).map_err(|e| format!("read {file}: {e}"))?;
     let w: f32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1190.0);
     let h: f32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1400.0);
+    let mut overrides: Vec<(String, f32)> = Vec::new();
+    for a in args.iter().skip(5) {
+        if let Some((k, v)) = a.split_once('=') {
+            if let Ok(v) = v.parse::<f32>() {
+                overrides.push((k.to_string(), v));
+            }
+        }
+    }
     let t0 = Instant::now();
     let prog = run_ink_stream(
         &src,
         w,
         h,
-        &[],
+        &overrides,
         &InkOpts { draft: false, cancel: None },
         &mut |_, _| {},
     )
@@ -71,6 +79,7 @@ fn render_cmd(args: &[String]) -> Result<serde_json::Value, String> {
         "out": out,
         "w": w,
         "h": h,
+        "overrides": overrides.iter().map(|(k, v)| (k.clone(), *v)).collect::<std::collections::BTreeMap<_, _>>(),
     }))
 }
 
@@ -196,7 +205,7 @@ fn main() {
             None => Err("raw needs a tool name".into()),
         },
         // Headless render of the live dialect (construct::inklang).
-        //   inkctl render <in.ink> <out.png> [w] [h]
+        //   inkctl render <in.ink> <out.png> [w] [h] [param=value ...]
         "render" => render_cmd(&args),
         "stream" => {
             let Some(path) = args.get(1) else {
